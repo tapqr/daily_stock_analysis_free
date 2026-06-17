@@ -46,6 +46,14 @@ COPY requirements.txt .
 # 安装 Python 依赖
 RUN pip install --no-cache-dir -r requirements.txt
 
+# efinance 库会在其包目录下写入缓存数据（如板块数据），
+# 容器以 dsa 用户运行时需要写权限。
+RUN python3 -c "import efinance, os; \
+    d = os.path.join(os.path.dirname(efinance.__file__), 'data'); \
+    os.makedirs(d, exist_ok=True)" && \
+    python3 -c "import efinance, os; print(os.path.join(os.path.dirname(efinance.__file__), 'data'))" \
+    | xargs chown -R dsa:dsa
+
 # 复制应用代码
 COPY *.py ./
 COPY api/ ./api/
