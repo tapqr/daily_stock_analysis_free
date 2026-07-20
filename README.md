@@ -20,8 +20,14 @@
 简体中文 | [English](docs/README_EN.md) | [繁體中文](docs/README_CHT.md)
 
 </div>
+
 ## 原项目地址
+
 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis/tree/main)
+
+## 基于原项目改动的地方
+
+1. tushare baseURL/token 可自定义, TUSHARE_API_URL/TUSHARE_TOKEN
 
 ## 💖 赞助商 (Sponsors)
 <div align="center">
