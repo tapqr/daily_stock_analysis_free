@@ -171,6 +171,7 @@ _EXTRA_SENSITIVE_ATTRS = frozenset({
     "bocha_api_keys",
     "brave_api_keys",
     "minimax_api_keys",
+    "deepseek_search_api_keys",
     "anspire_api_keys",
     "custom_webhook_urls",
     "custom_webhook_bearer_token",

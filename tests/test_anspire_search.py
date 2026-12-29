@@ -420,13 +420,14 @@ class TestAnspireSearchService(unittest.TestCase):
             brave_keys=["brave_key"],
             serpapi_keys=["serpapi_key"],
             minimax_keys=["minimax_key"],
+            deepseek_keys=["deepseek_key"],
             searxng_base_urls=["https://search.example.com"],
             searxng_public_instances_enabled=False,
             news_max_age_days=3,
             news_strategy_profile="short"
         )
         
-        self.assertEqual([p.name for p in service._providers], ["Bocha", "Tavily", "Brave", "SerpAPI", "Anspire", "MiniMax", "SearXNG"])
+        self.assertEqual([p.name for p in service._providers], ["Bocha", "Tavily", "Brave", "SerpAPI", "Anspire", "MiniMax", "DeepSeek", "SearXNG"])
         calls = []
 
         def result_for(provider, success):

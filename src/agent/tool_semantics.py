@@ -522,6 +522,7 @@ _ALLOWED_PROVIDERS = frozenset(
         "searxng",
         "anspire",
         "minimax",
+        "deepseek",
         "db_cache",
         "realtime_cache",
         "internal",

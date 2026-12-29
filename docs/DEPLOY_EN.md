@@ -432,6 +432,7 @@ Add these Secrets:
 | `BOCHA_API_KEYS` | Bocha Search API Key | Optional |
 | `BRAVE_API_KEYS` | Brave Search API Key | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | Optional |
+| `DEEPSEEK_SEARCH_API_KEYS` | [DeepSeek Search](https://api-docs.deepseek.com/zh-cn/guides/search/) API key (billed per search; must be set separately, `DEEPSEEK_API_KEY` is not reused) | Optional |
 | `TUSHARE_TOKEN` | Tushare Token | Optional |
 | `FINNHUB_API_KEY` | Finnhub US stock data source API key (for symbol lookup and supplementing existing US realtime quotes; daily candles require a compatible plan and automatically fall back to other enabled daily sources when unavailable) | Optional |
 | `GEMINI_MODEL` | Model name (default gemini-4-hydrogen) | Optional |

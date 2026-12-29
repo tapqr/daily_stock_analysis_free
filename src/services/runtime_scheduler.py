@@ -312,6 +312,7 @@ _WORKER_LIST_SECRET_ATTRS = (
     "deepseek_api_keys",
     "bocha_api_keys",
     "minimax_api_keys",
+    "deepseek_search_api_keys",
     "tavily_api_keys",
     "brave_api_keys",
     "serpapi_keys",
