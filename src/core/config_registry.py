@@ -838,7 +838,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "HITHINK_FINANCE_API_KEY": {
         "title": "HiThink Finance API Key",
-        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink uses fixed priority 100 and, with default priorities, runs after Tencent. A source priority above 100 runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
+        "description": "Optional key for forward-adjusted historical daily bars of ordinary A-share stocks. HITHINK_PRIORITY controls its position and defaults to 100, after Tencent. Indices, ETFs, HK, and US routes stay unchanged.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",
@@ -849,6 +849,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "options": [],
         "validation": {},
         "display_order": 25,
+    },
+    "HITHINK_PRIORITY": {
+        "title": "HiThink Daily K-line Priority",
+        "description": "Priority for HiThink in the ordinary A-share daily K-line route. Lower values run earlier and ties run before built-in sources. Default 100 keeps it as a last fallback. Registered indices, ETFs, and realtime quotes are unchanged.",
+        "category": "data_source",
+        "data_type": "integer",
+        "ui_control": "number",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "100",
+        "options": [],
+        "validation": {"min": 0, "max": 100},
+        "display_order": 26,
     },
     "TICKFLOW_PRIORITY": {
         "title": "TickFlow Daily K-line Priority",
@@ -5063,6 +5077,11 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         ],
         "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
         "warning_codes": ["secret_value"],
+    },
+    "HITHINK_PRIORITY": {
+        "help_key": "settings.data_source.HITHINK_PRIORITY",
+        "examples": ["HITHINK_PRIORITY=0"],
+        "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
     },
     "TICKFLOW_PRIORITY": {
         "help_key": "settings.data_source.TICKFLOW_PRIORITY",

@@ -3,7 +3,8 @@
 
 The only endpoint used here is ``GET /api/a-share/prices/historical``
 (base ``https://fuyao.aicubes.cn``, header ``X-api-key``). Adjustment is
-fixed to ``none``. The source is not registered unless an API key is
+fixed to ``forward`` so the bars share the basis of the other main A-share
+sources. The source is not registered unless an API key is
 configured, and it does not serve indices, ETFs, realtime quotes, or
 fundamentals. The key is never written into logs or exception text.
 """
@@ -14,7 +15,7 @@ import logging
 import math
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as clock_time, timedelta, timezone
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -40,7 +41,9 @@ _PERMISSION_CODE = 2004
 _RATE_LIMIT_CODE = 4001
 _SERVER_CODES = {5001, 5002, 5003}
 _COOLDOWN_SECONDS = 60.0
-_ADJUSTMENT = "none"
+_ADJUSTMENT = "forward"
+# After-hours fixed-price trading ends at 15:30, so the daily bar is final from here.
+_DAILY_BAR_FINAL_AT = clock_time(15, 30)
 
 
 class HiThinkRequestError(DataFetchError):
@@ -61,14 +64,20 @@ class HiThinkRequestError(DataFetchError):
 
 
 class HiThinkFetcher(BaseFetcher):
-    """Last-resort unadjusted daily bars for ordinary A-share stocks."""
+    """Forward-adjusted daily bars for ordinary A-share stocks."""
 
     name = "HiThinkFetcher"
     priority = 100
 
-    def __init__(self, api_key: Optional[str] = None, *, retry_backoff: float = 0.2) -> None:
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        priority: int = 100,
+        *,
+        retry_backoff: float = 0.2,
+    ) -> None:
         self.api_key = (api_key or "").strip()
-        self.priority = 100
+        self.priority = priority
         self.kline_adjust = _ADJUSTMENT
         self.timeout = 15.0
         self.retry_backoff = max(0.0, float(retry_backoff))
@@ -77,6 +86,7 @@ class HiThinkFetcher(BaseFetcher):
         self._daily_disabled_until = 0.0
         self._daily_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
         self._daily_coverage: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+        self._cache_day = ""
         self._last_error = ""
         self._successful = False
 
@@ -277,6 +287,26 @@ class HiThinkFetcher(BaseFetcher):
             cursor = chunk_end + timedelta(days=1)
         return windows
 
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(_SHANGHAI)
+
+    @classmethod
+    def _last_final_day(cls) -> str:
+        """Latest calendar day whose daily bar can no longer change."""
+        now = cls._now()
+        if now.time() < _DAILY_BAR_FINAL_AT:
+            now -= timedelta(days=1)
+        return now.strftime("%Y-%m-%d")
+
+    def _expire_daily_cache_locked(self) -> None:
+        """Drop yesterday's cache: an ex-date rebases every forward-adjusted bar."""
+        today = self._now().strftime("%Y-%m-%d")
+        if self._cache_day != today:
+            self._daily_cache.clear()
+            self._daily_coverage.clear()
+            self._cache_day = today
+
     def _cache_key(self, thscode: str) -> Tuple[str, str]:
         return thscode, self.kline_adjust
 
@@ -446,10 +476,17 @@ class HiThinkFetcher(BaseFetcher):
         """True when a CN session inside the request is absent from the response.
 
         A statutory closure is not a gap. Without a calendar, a weekday that is
-        not a Friday-to-Monday weekend is treated as missing.
+        not a Friday-to-Monday weekend is treated as missing. Today's bar is
+        optional until it is final, so a pre-open request is not a gap.
         """
         if not dates or end_date < start_date:
             return False
+        last_final_day = self._last_final_day()
+        if end_date > last_final_day:
+            end_date = last_final_day
+            dates = [day for day in dates if day <= end_date]
+            if end_date < start_date:
+                return False
         sessions = self._cn_sessions(start_date, end_date)
         if sessions is None:
             return not self._covers_requested_window(dates, start_date, end_date)
@@ -461,9 +498,13 @@ class HiThinkFetcher(BaseFetcher):
         dates = self._usable_daily_dates(incoming)
         if not dates or end_date < start_date:
             return False
+        if end_date > self._last_final_day():
+            # The window still contains a moving bar; serving it later would be stale.
+            return False
         covers = self._covers_requested_window(dates, start_date, end_date)
         covered = [(start_date, end_date)] if covers else self._session_spans(dates)
         with self._lock:
+            self._expire_daily_cache_locked()
             key = self._cache_key(thscode)
             current = self._daily_cache.get(key)
             if current is None or current.empty:
@@ -483,6 +524,7 @@ class HiThinkFetcher(BaseFetcher):
 
     def _load_daily(self, thscode: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
         with self._lock:
+            self._expire_daily_cache_locked()
             key = self._cache_key(thscode)
             if not self._range_covered(self._daily_coverage.get(key, []), start_date, end_date):
                 return None
@@ -540,7 +582,9 @@ class HiThinkFetcher(BaseFetcher):
         frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         dates = self._usable_daily_dates(frame)
         if self._omits_trading_day(dates, start_date, end_date):
-            raise DataFetchError("HiThink daily bars omit a trading day in the requested window")
+            # Suspensions and pre-listing days look the same as an omission. Let the
+            # next source decide without counting it as a HiThink outage.
+            raise UnsupportedTargetError("HiThink daily bars omit a trading day in the requested window")
         return frame
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:

@@ -1370,6 +1370,7 @@ class Config:
     # === 数据源 API Token ===
     tushare_token: Optional[str] = None
     hithink_finance_api_key: Optional[str] = None
+    hithink_priority: int = 100
     tickplus_api_key: Optional[str] = None
     tickplus_priority: int = 0
     tickflow_api_key: Optional[str] = None
@@ -2340,6 +2341,7 @@ class Config:
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),
             tushare_token=os.getenv('TUSHARE_TOKEN'),
             hithink_finance_api_key=os.getenv('HITHINK_FINANCE_API_KEY'),
+            hithink_priority=parse_env_int(os.getenv('HITHINK_PRIORITY'), 100, field_name='HITHINK_PRIORITY', minimum=0),
             tickplus_api_key=os.getenv('TICKPLUS_API_KEY'),
             tickplus_priority=parse_env_int(os.getenv('TICKPLUS_PRIORITY'), 0, field_name='TICKPLUS_PRIORITY', minimum=0),
             tickflow_api_key=os.getenv('TICKFLOW_API_KEY'),

@@ -4499,24 +4499,6 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         gaps = normalized_gaps.difference(valid_close_dates)
 
         def _write(session: Session) -> int:
-            if data_source == "HiThinkFetcher":
-                mixed_adjustment = session.execute(
-                    select(StockDaily.date).where(
-                        and_(
-                            StockDaily.code == code,
-                            or_(
-                                StockDaily.data_source.is_(None),
-                                StockDaily.data_source != "HiThinkFetcher",
-                            ),
-                        )
-                    ).limit(1)
-                ).first()
-                if mixed_adjustment is not None:
-                    logger.info(
-                        "skip HiThink daily overwrite for %s: existing bars use another source",
-                        code,
-                    )
-                    return 0
             # Keep gap metadata and bars in one transaction. A later real bar heals its date.
             known_gaps = session.execute(
                 select(StockDailyCloseGap).where(StockDailyCloseGap.code == code)

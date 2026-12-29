@@ -16,7 +16,7 @@ AkShare 的业绩预告、快报是按 `date=YYYYMMDD` 查询的全市场表，�
 
 如果遇到“数据源失败”，通常不是系统只能用一个源，而是免费源被限流、上游接口临时变更、网络抖动或当前市场/标的不支持。DSA 已经内置多数据源 fallback，会按场景自动尝试下一个源；如果你希望更稳定，建议至少配置一个 token 型稳定源：
 
-- A 股个股 / ETF 行情：首选推荐 [TickPlus](http://www.tickplus.org/register?reg=5433cf922395)，配置 `TICKPLUS_API_KEY`；选股全市场快照仍可配 `TUSHARE_TOKEN`，保留免费源和其他商业源兜底。普通个股日线按 priority 配置排序。配置 `HITHINK_FINANCE_API_KEY` 后，HiThink 以固定优先级 `100` 加入这条链，默认排在腾讯之后；其他源优先级大于 `100` 时排到 HiThink 前面。未配置则不注册。它只提供普通 A 股不复权日 K，并且不覆盖库里已有的其他来源日线。
+- A 股个股 / ETF 行情：首选推荐 [TickPlus](http://www.tickplus.org/register?reg=5433cf922395)，配置 `TICKPLUS_API_KEY`；选股全市场快照仍可配 `TUSHARE_TOKEN`，保留免费源和其他商业源兜底。普通个股日线按 priority 配置排序。配置 `HITHINK_FINANCE_API_KEY` 后，HiThink 加入这条链，`HITHINK_PRIORITY` 默认 `100`，排在腾讯之后；设为 `0` 可排到免费源之前。未配置则不注册。它只提供普通 A 股前复权日 K。
 - 已登记 A 股指数：固定按 Tencent → AkShare → TickFlow → YFinance 降级，不读取普通日 K 的 `*_PRIORITY` 配置。
 - A 股大盘复盘：配置 `TICKFLOW_API_KEY` 后，复盘聚合所需的指数和市场宽度会优先尝试 TickFlow，失败后回退现有免费源；这与单标的指数日线的 Tencent-first 固定链是不同入口。
 - 港股：配置 `FUTU_OPEND_HOST` 后，Futu 可作为港股实时与基本面主源；`FUTU_HK_REALTIME_SOURCE_PRIORITY` 控制港股实时行情顺序，Longbridge、AkShare、YFinance 保留为 fallback；OpenD 未运行或 5 秒内未完成协议就绪时本次请求直接回退，并在 5 分钟内跳过 Futu，避免整轮分析阻塞。
@@ -27,7 +27,7 @@ AkShare 的业绩预告、快报是按 `date=YYYYMMDD` 查询的全市场表，�
 
 | 场景 | 已接入源 | 默认使用方式 | 失败处理 |
 | --- | --- | --- | --- |
-| A 股个股日线 / 技术面 | TickPlus（首选推荐）、Efinance、Tencent、AkShare、Tushare、TickFlow、Pytdx、Baostock、YFinance、HiThink | `DataFetcherManager` 按 priority 尝试；配置 `TUSHARE_TOKEN` 后 Tushare 自动进入候选源。配置 `HITHINK_FINANCE_API_KEY` 后，HiThink 以固定优先级 `100` 作为可选不复权兜底，默认排在腾讯之后；未配置则不注册 | 单源失败后尝试下一个源；连续失败会短期熔断该源。HiThink 对 ETF 等不支持标的的拒绝不计入熔断 |
+| A 股个股日线 / 技术面 | TickPlus（首选推荐）、Efinance、Tencent、AkShare、Tushare、TickFlow、Pytdx、Baostock、YFinance、HiThink | `DataFetcherManager` 按 priority 尝试；配置 `TUSHARE_TOKEN` 后 Tushare 自动进入候选源。配置 `HITHINK_FINANCE_API_KEY` 后，HiThink 作为可选前复权源加入，默认排在腾讯之后，可用 `HITHINK_PRIORITY` 提前；未配置则不注册 | 单源失败后尝试下一个源；连续失败会短期熔断该源。HiThink 对 ETF 等不支持标的的拒绝，以及停牌、新股造成的交易日缺失，不计入熔断 |
 | 已登记 A 股指数日线 / 技术面 | Tencent、AkShare、TickFlow、YFinance | 当前 5 个 `IndexRegistry` 标的固定按 Tencent → AkShare → TickFlow → YFinance 尝试，不读取普通日 K 的 `*_PRIORITY` 配置 | 未配置、熔断、异常或空结果均继续下一源；全部失败返回空结果并记录汇总告警 |
 | A 股实时行情 | TickPlus（首选推荐）、Tencent、AkShare Sina、Efinance、AkShare EM、Tushare、TickFlow | `REALTIME_SOURCE_PRIORITY` 控制顺序，未显式设置顺序且配置 TickPlus Key 时自动首选 TickPlus；无 Key 时默认使用 Tencent / Sina 轻量源 | 失败源记录 `fallback_from`，成功源继续返回 |
 | A 股大盘复盘 | TickFlow、AkShare、Tushare、Efinance、Tencent | 配置 `TICKFLOW_API_KEY` 后，复盘聚合的主指数和市场宽度优先尝试 TickFlow；不等同于单标的指数日线链 | 沿现有链路取数失败后，市场宽度最后尝试腾讯行情 |

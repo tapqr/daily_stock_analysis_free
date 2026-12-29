@@ -5,13 +5,13 @@ import logging
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
 
 from data_provider.base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, DataFetcherManager
-from data_provider.hithink_fetcher import HiThinkFetcher
+from data_provider.hithink_fetcher import _SHANGHAI, HiThinkFetcher
 from src.config import Config, get_config
 from src.services.data_capability_service import DataCapabilityService
 from src.storage import DatabaseManager
@@ -59,7 +59,7 @@ def _bar(day, close=10.0, volume=100):
 
 
 def _payload(bars):
-    return {"code": 0, "data": {"item": bars, "interval": "1d", "adjust": "none"}}
+    return {"code": 0, "data": {"item": bars, "interval": "1d", "adjust": "forward"}}
 
 
 class HiThinkDailySourceTestCase(unittest.TestCase):
@@ -86,13 +86,21 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         fetcher = next(item for item in manager._fetchers if item.name == "HiThinkFetcher")
 
         self.assertEqual(fetcher.priority, 100)
-        self.assertEqual(fetcher.kline_adjust, "none")
+        self.assertEqual(fetcher.kline_adjust, "forward")
         self.assertEqual(fetcher.timeout, 15.0)
         self.assertNotIn("prefetch_daily_klines", HiThinkFetcher.__dict__)
         self.assertNotIn("get_realtime_quote", HiThinkFetcher.__dict__)
         self.assertNotIn("get_stock_name", HiThinkFetcher.__dict__)
         self.assertNotIn("get_main_indices", HiThinkFetcher.__dict__)
         self.assertNotIn("get_index_daily_data", HiThinkFetcher.__dict__)
+
+    def test_configured_priority_moves_hithink_before_built_in_sources(self):
+        get_config().hithink_finance_api_key = "unit-test-key"
+        get_config().hithink_priority = 0
+        names = [fetcher.name for fetcher in DataFetcherManager()._fetchers]
+
+        for built_in in ("EfinanceFetcher", "AkshareFetcher", "TencentFetcher"):
+            self.assertLess(names.index("HiThinkFetcher"), names.index(built_in))
 
     def test_market_support_is_cn_only(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
@@ -106,7 +114,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertNotIn("HiThinkFetcher", hk_names)
         self.assertNotIn("HiThinkFetcher", us_names)
 
-    def test_historical_request_uses_single_unadjusted_endpoint(self):
+    def test_historical_request_uses_single_forward_adjusted_endpoint(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
         calls = []
         records = []
@@ -134,11 +142,11 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertTrue(url.endswith("/api/a-share/prices/historical"))
         self.assertEqual(params["thscode"], "600519.SH")
         self.assertEqual(params["interval"], "1d")
-        self.assertEqual(params["adjust"], "none")
+        self.assertEqual(params["adjust"], "forward")
         self.assertEqual(headers["X-api-key"], "unit-test-key")
         self.assertEqual(timeout, 15.0)
         self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
-        self.assertEqual(frame.attrs["price_adjustment"], "none")
+        self.assertEqual(frame.attrs["price_adjustment"], "forward")
         self.assertFalse(any("unit-test-key" in message for message in records))
 
     def test_zero_close_does_not_cover_the_window(self):
@@ -167,12 +175,12 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             with self.assertRaises(DataFetchError):
                 fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-05")
 
-        stored = fetcher._daily_cache[("600519.SH", "none")]
+        stored = fetcher._daily_cache[("600519.SH", "forward")]
         january_second = stored[stored["date"] == "2024-01-02"]
         self.assertEqual(len(calls), 2)
         self.assertEqual(float(january_second["close_price"].iloc[0]), 10.0)
         self.assertFalse(fetcher._range_covered(
-            fetcher._daily_coverage[("600519.SH", "none")],
+            fetcher._daily_coverage[("600519.SH", "forward")],
             "2024-01-02",
             "2024-01-05",
         ))
@@ -383,6 +391,75 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(list(frame["close"]), [10.0, 11.0, 12.0])
         self.assertAlmostEqual(float(frame["pct_chg"].iloc[-1]), 9.09, places=2)
 
+    def test_omitted_trading_days_do_not_open_the_daily_circuit(self):
+        hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        manager = DataFetcherManager(fetchers=[hithink])
+        sessions = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+        suspended = _Response(_payload([_bar("2024-01-02", 10), _bar("2024-01-04", 12)]))
+        complete = _Response(_payload([
+            _bar("2024-01-02", 10),
+            _bar("2024-01-03", 11),
+            _bar("2024-01-04", 12),
+        ]))
+        codes = ("600000", "600004", "600006", "600007", "600008", "600009")
+        with patch("src.core.trading_calendar.get_trading_dates", return_value=sessions), patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture([], [suspended] * len(codes) + [complete]),
+        ):
+            for code in codes:
+                with self.assertRaises(DataFetchError):
+                    manager.get_daily_data(code, start_date="2024-01-02", end_date="2024-01-04")
+            _frame, source = manager.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+
+        self.assertEqual(source, "HiThinkFetcher")
+
+    def test_today_bar_is_required_only_after_it_is_final(self):
+        sessions = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+
+        def _dates(start, end):
+            return sessions[(sessions >= start) & (sessions <= end)]
+
+        for calendar in (lambda _market, start, end: _dates(str(start), str(end)), lambda *_args: None):
+            for hour, accepted in ((8, True), (16, False)):
+                with self.subTest(hour=hour, calendar=calendar("cn", "2024-01-02", "2024-01-04") is not None):
+                    fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+                    now = datetime(2024, 1, 4, hour, tzinfo=_SHANGHAI)
+                    with patch.object(HiThinkFetcher, "_now", return_value=now), patch(
+                        "src.core.trading_calendar.get_trading_dates", side_effect=calendar
+                    ), patch(
+                        "data_provider.hithink_fetcher.requests.get",
+                        return_value=_Response(_payload([_bar("2024-01-02", 10), _bar("2024-01-03", 11)])),
+                    ):
+                        if accepted:
+                            frame = fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+                            self.assertEqual(list(frame["close"]), [10.0, 11.0])
+                        else:
+                            with self.assertRaises(DataFetchError):
+                                fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+
+    def test_cache_skips_moving_bars_and_expires_on_the_next_day(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _response(close):
+            return _Response(_payload([_bar("2024-01-02", 10), _bar("2024-01-03", 11), _bar("2024-01-04", close)]))
+
+        steps = (
+            (datetime(2024, 1, 4, 10, tzinfo=_SHANGHAI), 12.0, 1),
+            (datetime(2024, 1, 4, 16, tzinfo=_SHANGHAI), 13.0, 2),
+            (datetime(2024, 1, 4, 17, tzinfo=_SHANGHAI), 13.0, 2),
+            (datetime(2024, 1, 5, 9, tzinfo=_SHANGHAI), 6.5, 3),
+        )
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture(calls, [_response(12), _response(13), _response(6.5)]),
+        ):
+            for now, close, expected_calls in steps:
+                with self.subTest(now=now), patch.object(HiThinkFetcher, "_now", return_value=now):
+                    frame = fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-04")
+                    self.assertEqual(float(frame["close"].iloc[-1]), close)
+                    self.assertEqual(len(calls), expected_calls)
+
     def test_statutory_closure_is_not_a_missing_trading_day(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
         sessions = pd.to_datetime(["2024-01-02", "2024-01-04"])
@@ -398,7 +475,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(list(frame["close"]), [10.0, 12.0])
         self.assertAlmostEqual(float(frame["pct_chg"].iloc[-1]), 20.0, places=3)
 
-    def test_hithink_does_not_overwrite_existing_adjusted_bars(self):
+    def test_hithink_extends_bars_stored_by_another_source(self):
         temp_dir = tempfile.TemporaryDirectory()
         previous_db = os.environ.get("DATABASE_PATH")
         os.environ["DATABASE_PATH"] = os.path.join(temp_dir.name, "hithink.db")
@@ -429,10 +506,11 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             db.save_daily_data(existing, "600519", data_source="TencentFetcher")
             saved = db.save_daily_data(incoming, "600519", data_source="HiThinkFetcher")
             stored = db.get_latest_data("600519", days=10)
-            self.assertEqual(saved, 0)
-            self.assertEqual(len(stored), 1)
-            self.assertEqual(stored[0].data_source, "TencentFetcher")
-            self.assertEqual(stored[0].close, 100.0)
+            self.assertEqual(saved, 1)
+            self.assertEqual(
+                {row.date: row.data_source for row in stored},
+                {date(2024, 1, 2): "TencentFetcher", date(2024, 1, 3): "HiThinkFetcher"},
+            )
 
             first_fill = db.save_daily_data(incoming, "000001", data_source="HiThinkFetcher")
             updated = incoming.copy()
@@ -473,15 +551,17 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             self.assertNotIn("hithink", coverage["fallback_from"])
             self.assertFalse(any("hithink" in warning for warning in coverage["warnings"]))
 
-    def test_config_loads_only_the_api_key(self):
+    def test_config_loads_the_api_key_and_priority(self):
         with patch("src.config.setup_env"), patch.object(Config, "_parse_litellm_yaml", return_value=[]):
-            with patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "unit-test-key"}, clear=True):
+            with patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "unit-test-key", "HITHINK_PRIORITY": "0"}, clear=True):
                 configured = Config._load_from_env()
             with patch.dict(os.environ, {}, clear=True):
                 missing = Config._load_from_env()
 
         self.assertEqual(configured.hithink_finance_api_key, "unit-test-key")
+        self.assertEqual(configured.hithink_priority, 0)
         self.assertIsNone(missing.hithink_finance_api_key)
+        self.assertEqual(missing.hithink_priority, 100)
 
     @staticmethod
     def _capture(calls, responses):

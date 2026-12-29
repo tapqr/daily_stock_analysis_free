@@ -2451,7 +2451,7 @@ class DataFetcherManager:
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
           5. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置 A 股日线源的最后一家
-        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，默认排在腾讯之后；其他源优先级大于 100 时排到它前面
+        - 配置 HITHINK_FINANCE_API_KEY 时加入 HiThinkFetcher，HITHINK_PRIORITY 默认 100（排在腾讯之后）；同值时优先于内置源
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
@@ -2543,11 +2543,12 @@ class DataFetcherManager:
             hithink_fetchers = []
             if hithink_key:
                 from .hithink_fetcher import HiThinkFetcher
-                hithink_fetchers.append(HiThinkFetcher(hithink_key))
+                hithink_fetchers.append(HiThinkFetcher(hithink_key, getattr(config, "hithink_priority", 100)))
             else:
                 logger.debug("[data source init] skip unconfigured HiThinkFetcher")
             self._fetchers = [
                 *([TickPlusFetcher(tickplus_key, getattr(config, "tickplus_priority", 0))] if tickplus_key else []),
+                *hithink_fetchers,
                 efinance,
                 akshare,
                 pytdx,
@@ -2555,7 +2556,6 @@ class DataFetcherManager:
                 yfinance,
                 tencent,
                 *optional_fetchers,
-                *hithink_fetchers,
             ]
 
             # 按优先级排序（Tushare 如果配置了 Token 且初始化成功，优先级为 0）

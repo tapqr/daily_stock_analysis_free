@@ -18,7 +18,7 @@
 5. BaostockFetcher (Priority 3) - 来自 baostock 库
 6. YfinanceFetcher (Priority 4) - 来自 yfinance 库
 7. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置日线源的最后一家
-8. HiThinkFetcher (Priority 100) - 配置 HITHINK_FINANCE_API_KEY 后加入；默认排在腾讯之后
+8. HiThinkFetcher (Priority 100) - 配置 HITHINK_FINANCE_API_KEY 后加入；默认排在腾讯之后，可用 HITHINK_PRIORITY 提前
 
 【未配置 TUSHARE_TOKEN 时】
 1. EfinanceFetcher (Priority 0) - 最高优先级，来自 efinance 库
@@ -28,7 +28,7 @@
 5. BaostockFetcher (Priority 3) - 来自 baostock 库
 6. YfinanceFetcher (Priority 4) - 来自 yfinance 库
 7. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置日线源的最后一家
-8. HiThinkFetcher (Priority 100) - 配置 HITHINK_FINANCE_API_KEY 后加入；默认排在腾讯之后
+8. HiThinkFetcher (Priority 100) - 配置 HITHINK_FINANCE_API_KEY 后加入；默认排在腾讯之后，可用 HITHINK_PRIORITY 提前
 9. LongbridgeFetcher (Priority 5) - 长桥 OpenAPI（美股/港股兜底，与 Tencent 市场不重叠）
 
 提示：优先级数字越小越优先，同优先级按初始化顺序排列

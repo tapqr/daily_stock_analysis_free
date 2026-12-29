@@ -400,6 +400,9 @@ class DataCapabilityService:
         if definition.name == "tickplus":
             priority = getattr(self.config, "tickplus_priority", 0)
             return priority if isinstance(priority, int) else None
+        if definition.name == "hithink":
+            priority = getattr(self.config, "hithink_priority", 100)
+            return priority if isinstance(priority, int) else None
         if definition.name == "tickflow":
             priority = getattr(self.config, "tickflow_priority", None)
             return priority if isinstance(priority, int) else None
