@@ -117,3 +117,35 @@ def edit_watchlist(
                 raise
         else:
             return updated_codes, result
+
+
+def replace_watchlist(
+    service: SystemConfigService,
+    codes: list[str],
+    *,
+    expected: list[str],
+) -> list[str]:
+    """Save a whole edited list, refusing to overwrite a list that has changed.
+
+    ``expected`` is the list the caller edited. Only codes that are new to the
+    list are validated, so an old malformed entry never blocks its own removal.
+    """
+
+    def match_key(code: str) -> str:
+        try:
+            return watchlist_match_key(code)
+        except ValueError:  # malformed legacy entry already stored in STOCK_LIST
+            return f"raw:{code}"
+
+    def replace(current: list[str]) -> None:
+        if current != expected:
+            raise ConfigConflictError(current_version=service.get_watchlist_snapshot()[1])
+        stored = set(current)
+        updated: dict[str, str] = {}
+        for code in codes:
+            if code not in stored:
+                code = validate_watchlist_code(code, allow_watchlist_aliases=True)
+            updated.setdefault(match_key(code), code)
+        current[:] = updated.values()
+
+    return edit_watchlist(service, replace)[0]

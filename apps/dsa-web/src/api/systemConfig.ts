@@ -360,6 +360,18 @@ export const systemConfigApi = {
   },
 
   /**
+   * 整表保存自选队列；expectedCodes 为编辑前的列表，已被其他入口修改时返回 409
+   */
+  saveWatchlist: async (stockCodes: string[], expectedCodes: string[]): Promise<string[]> => {
+    const response = await apiClient.put<Record<string, unknown>>('/api/v1/stocks/watchlist', {
+      stock_codes: stockCodes,
+      expected_stock_codes: expectedCodes,
+    });
+    const data = toCamelCase<{ stockCodes: string[] }>(response.data);
+    return data.stockCodes || [];
+  },
+
+  /**
    * 添加股票到自选队列
    */
   addToWatchlist: async (stockCode: string): Promise<string[]> => {

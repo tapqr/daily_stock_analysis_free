@@ -10,10 +10,12 @@ const {
   mockGetWatchlist,
   mockAddToWatchlist,
   mockRemoveFromWatchlist,
+  mockSaveWatchlist,
 } = vi.hoisted(() => ({
   mockGetWatchlist: vi.fn(),
   mockAddToWatchlist: vi.fn(),
   mockRemoveFromWatchlist: vi.fn(),
+  mockSaveWatchlist: vi.fn(),
 }));
 
 vi.mock('../../api/systemConfig', () => ({
@@ -21,6 +23,7 @@ vi.mock('../../api/systemConfig', () => ({
     getWatchlist: mockGetWatchlist,
     addToWatchlist: mockAddToWatchlist,
     removeFromWatchlist: mockRemoveFromWatchlist,
+    saveWatchlist: mockSaveWatchlist,
   },
 }));
 
@@ -52,6 +55,35 @@ describe('useWatchlist', () => {
     expect(result.current.isInWatchlist('HK00700')).toBe(true);
     expect(result.current.isInWatchlist('00700.HK')).toBe(true);
     expect(result.current.isInWatchlist('HK01810')).toBe(false);
+  });
+
+  it('saves the whole list against the codes it was edited from and rethrows failures', async () => {
+    mockGetWatchlist.mockResolvedValue(['600519', 'AAPL']);
+    mockSaveWatchlist.mockResolvedValueOnce(['AAPL', '600519']).mockRejectedValueOnce(new Error('conflict'));
+    const { result } = renderHook(() => useWatchlist());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    await act(async () => result.current.saveWatchlist(['AAPL', '600519']));
+    expect(mockSaveWatchlist).toHaveBeenLastCalledWith(['AAPL', '600519'], ['600519', 'AAPL']);
+    expect(result.current.watchlistCodes).toEqual(['AAPL', '600519']);
+
+    await act(async () => {
+      await expect(result.current.saveWatchlist([])).rejects.toThrow('conflict');
+    });
+    expect(mockSaveWatchlist).toHaveBeenLastCalledWith([], ['AAPL', '600519']);
+    expect(result.current.watchlistCodes).toEqual(['AAPL', '600519']);
+    expect(result.current.isActioning).toBe(false);
+  });
+
+  it('reports a failed load until a refresh succeeds', async () => {
+    mockGetWatchlist.mockRejectedValueOnce(new Error('offline'));
+    const { result } = renderHook(() => useWatchlist());
+    await waitFor(() => expect(result.current.loadFailed).toBe(true));
+
+    mockGetWatchlist.mockResolvedValue(['600519']);
+    await act(async () => result.current.refresh());
+    expect(result.current.loadFailed).toBe(false);
+    expect(result.current.watchlistCodes).toEqual(['600519']);
   });
 
   it('requests removal using the selected code and lets the API resolve variants', async () => {

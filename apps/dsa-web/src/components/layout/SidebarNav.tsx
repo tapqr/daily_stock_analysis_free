@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Activity, BarChart3, Bell, BriefcaseBusiness, Database, Gauge, Home, LogOut, MessageSquareQuote, Search, Settings2 } from 'lucide-react';
+import { Activity, BarChart3, Bell, BriefcaseBusiness, Database, Gauge, Home, LogOut, MessageSquareQuote, Search, Settings2, Star } from 'lucide-react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { useAgentChatStore } from '../../stores/agentChatStore';
@@ -38,6 +38,7 @@ const NAV_GROUPS: NavGroup[] = [
     labelKey: 'layout.navGroup.research',
     items: [
       { key: 'home', labelKey: 'layout.nav.home', to: '/', icon: Home, exact: true },
+      { key: 'watchlist', labelKey: 'layout.nav.watchlist', to: '/watchlist', icon: Star },
       { key: 'chat', labelKey: 'layout.nav.chat', to: '/chat', icon: MessageSquareQuote, badge: 'completion' },
       { key: 'screening', labelKey: 'layout.nav.screening', to: '/screening', icon: Search },
     ],

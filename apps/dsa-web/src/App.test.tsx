@@ -60,6 +60,10 @@ vi.mock('./pages/TokenUsagePage', () => ({
   default: () => <div data-testid="token-usage-page">Usage</div>,
 }));
 
+vi.mock('./pages/WatchlistPage', () => ({
+  default: () => <div data-testid="watchlist-page">Watchlist</div>,
+}));
+
 vi.mock('./pages/SettingsPage', () => ({
   default: () => <div data-testid="settings-page">Settings</div>,
 }));
@@ -193,6 +197,14 @@ describe('App routing behavior', () => {
     expect(await screen.findByTestId('home-page')).toBeInTheDocument();
     expect(window.location.origin).toBe(origin);
     expect(window.location.pathname + window.location.search + window.location.hash).toBe('/');
+  });
+
+  it('routes /watchlist to the watchlist page after auth is ready', async () => {
+    window.history.pushState({}, '', '/watchlist');
+
+    render(<App />);
+
+    expect(await screen.findByTestId('watchlist-page')).toBeInTheDocument();
   });
 
   it('routes /usage to the token usage page after auth is ready', async () => {

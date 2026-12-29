@@ -14,10 +14,12 @@ const FILE_MAX = 2 * 1024 * 1024; // 2MB
 const TEXT_MAX = 100 * 1024; // 100KB
 
 interface IntelligentImportProps {
-  stockListValue: string;
-  configVersion: string;
-  maskToken: string;
-  onMerged: (newValue: string, options?: { committed?: boolean }) => void | Promise<void>;
+  stockListValue?: string;
+  configVersion?: string;
+  maskToken?: string;
+  onMerged?: (newValue: string, options?: { committed?: boolean }) => void | Promise<void>;
+  /** When set, the caller saves the picked codes and the config props above are unused. */
+  onImportCodes?: (codes: string[]) => Promise<void>;
   disabled?: boolean;
 }
 
@@ -98,10 +100,11 @@ function mergeItems(
 }
 
 export const IntelligentImport: React.FC<IntelligentImportProps> = ({
-  stockListValue,
-  configVersion,
-  maskToken,
+  stockListValue = '',
+  configVersion = '',
+  maskToken = '',
   onMerged,
+  onImportCodes,
   disabled,
 }) => {
   const { language, t } = useUiLanguage();
@@ -291,6 +294,26 @@ export const IntelligentImport: React.FC<IntelligentImportProps> = ({
   const mergeToWatchlist = useCallback(async () => {
     const toMerge = items.filter((i) => i.checked && i.code).map((i) => i.code!);
     if (toMerge.length === 0) return;
+    if (onImportCodes) {
+      setIsMerging(true);
+      setError(null);
+      try {
+        await onImportCodes(toMerge);
+        if (mountedRef.current) {
+          setItems([]);
+          setPasteText('');
+        }
+      } catch (e) {
+        if (mountedRef.current) {
+          setError(getParsedApiError(e).message || t('settings.intelligentImportMergeFailed'));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setIsMerging(false);
+        }
+      }
+      return;
+    }
     if (!configVersion) {
       setError(t('settings.intelligentImportLoadConfigFirst'));
       return;
@@ -312,11 +335,11 @@ export const IntelligentImport: React.FC<IntelligentImportProps> = ({
         setItems([]);
         setPasteText('');
       }
-      await onMerged(value);
+      await onMerged?.(value);
     } catch (e) {
       if (e instanceof SystemConfigConflictError) {
         try {
-          await onMerged(value, { committed: false });
+          await onMerged?.(value, { committed: false });
         } catch {
           // Keep the conflict hint visible even if the background refresh fails.
         }
@@ -331,7 +354,7 @@ export const IntelligentImport: React.FC<IntelligentImportProps> = ({
         setIsMerging(false);
       }
     }
-  }, [items, configVersion, maskToken, onMerged, parseCurrentList, t]);
+  }, [items, configVersion, maskToken, onMerged, onImportCodes, parseCurrentList, t]);
 
   const validCount = items.filter((i) => i.code).length;
   const checkedCount = items.filter((i) => i.checked && i.code).length;

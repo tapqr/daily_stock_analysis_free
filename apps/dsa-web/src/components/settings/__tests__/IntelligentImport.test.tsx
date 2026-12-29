@@ -65,6 +65,26 @@ describe('IntelligentImport', () => {
     expect(dataClick).toHaveBeenCalledTimes(1);
   });
 
+  it('hands picked codes to the caller instead of writing config when onImportCodes is set', async () => {
+    parseImport.mockResolvedValue({
+      codes: ['300750'],
+      items: [{ code: '300750', name: '宁德时代', confidence: 'high' }],
+    });
+    const onImportCodes = vi.fn().mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce(undefined);
+    render(<IntelligentImport onImportCodes={onImportCodes} />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '300750' } });
+    fireEvent.click(screen.getByRole('button', { name: '解析' }));
+    fireEvent.click(await screen.findByRole('button', { name: '合并到自选股' }));
+    expect(await screen.findByText('save failed')).toBeInTheDocument();
+    expect(screen.getByText('300750')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '合并到自选股' }));
+    await waitFor(() => expect(screen.queryByText('300750')).not.toBeInTheDocument());
+    expect(onImportCodes).toHaveBeenLastCalledWith(['300750']);
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('does not open hidden file inputs when the import actions are disabled', () => {
     const { container } = render(
       <IntelligentImport

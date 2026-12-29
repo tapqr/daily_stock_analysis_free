@@ -7,8 +7,8 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 
-from api.v1.endpoints.stocks import add_to_watchlist, get_watchlist, remove_from_watchlist
-from api.v1.schemas.history import WatchlistRequest
+from api.v1.endpoints.stocks import add_to_watchlist, get_watchlist, remove_from_watchlist, save_watchlist
+from api.v1.schemas.history import WatchlistReplaceRequest, WatchlistRequest
 from src.config import Config, setup_env
 from src.core.config_manager import ConfigManager
 from src.services.stock_list_parser import split_stock_list
@@ -106,6 +106,56 @@ def test_watchlist_mutations_accept_yahoo_class_share_alias() -> None:
 
     added = add_to_watchlist(WatchlistRequest(stock_code="BRK-B"), service=service)
     assert added.stock_codes == ["600519", "BRK.B"]
+
+
+def _save(service, codes: list[str], expected: list[str]):
+    return save_watchlist(
+        WatchlistReplaceRequest(stock_codes=codes, expected_stock_codes=expected),
+        service=service,
+    )
+
+
+def test_watchlist_save_reorders_removes_and_adds_in_one_write() -> None:
+    service = FakeSystemConfigService("600519,00700,AAPL")
+
+    response = _save(
+        service,
+        ["AAPL", "600519", "sh000016", "HK00700", "00700.HK"],
+        ["600519", "00700", "AAPL"],
+    )
+
+    assert response.stock_codes == ["AAPL", "600519", "sh000016", "HK00700"]
+    assert service.update_calls == ["AAPL,600519,sh000016,HK00700"]
+
+
+def test_watchlist_save_can_clear_the_list() -> None:
+    service = FakeSystemConfigService("600519")
+
+    assert _save(service, [], ["600519"]).stock_codes == []
+    assert service.stock_list == ","
+
+
+def test_watchlist_save_rejects_a_list_changed_elsewhere() -> None:
+    service = FakeSystemConfigService("600519,300750")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _save(service, ["AAPL"], ["600519"])
+
+    assert exc_info.value.status_code == 409
+    assert service.update_calls == []
+
+
+def test_watchlist_save_validates_only_new_codes() -> None:
+    service = FakeSystemConfigService("600519,TOOLONG7.AX,BAD!")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _save(service, ["600519", "not/a/stock"], ["600519", "TOOLONG7.AX", "BAD!"])
+    assert exc_info.value.status_code == 400
+    assert service.update_calls == []
+
+    kept = _save(service, ["BAD!", "TOOLONG7.AX", "600519"], ["600519", "TOOLONG7.AX", "BAD!"])
+    assert kept.stock_codes == ["BAD!", "TOOLONG7.AX", "600519"]
+    assert _save(service, ["600519"], kept.stock_codes).stock_codes == ["600519"]
 
 
 @pytest.mark.parametrize(

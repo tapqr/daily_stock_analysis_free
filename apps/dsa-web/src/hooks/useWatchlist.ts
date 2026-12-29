@@ -11,12 +11,15 @@ type WatchlistNotice =
 export interface UseWatchlistReturn {
   watchlistCodes: string[];
   isLoading: boolean;
+  loadFailed: boolean;
   isActioning: boolean;
   actionMessage: string | null;
   isInWatchlist: (stockCode: string) => boolean;
   addToWatchlist: (stockCode: string) => Promise<void>;
   removeFromWatchlist: (stockCode: string) => Promise<void>;
   toggleWatchlist: (stockCode: string) => Promise<void>;
+  /** Saves the whole edited list. Rejects on failure so the caller can explain it. */
+  saveWatchlist: (stockCodes: string[]) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
@@ -24,6 +27,7 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
   const activeLanguage = useActiveUiLanguage();
   const [codes, setCodes] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [isActioning, setIsActioning] = useState(false);
   const [actionNotice, setActionNotice] = useState<WatchlistNotice>(null);
   const messageTimerRef = useRef<number | null>(null);
@@ -52,9 +56,13 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
       if (mountedRef.current && requestSeq > committedSeqRef.current) {
         committedSeqRef.current = requestSeq;
         setCodes(result);
+        setLoadFailed(false);
       }
     } catch {
       // Keep committed codes and do not invalidate older in-flight GET snapshots on failure.
+      if (mountedRef.current && requestSeq > committedSeqRef.current) {
+        setLoadFailed(true);
+      }
     } finally {
       inFlightRefreshSeqsRef.current.delete(requestSeq);
     }
@@ -104,19 +112,14 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
     [codes, getCodeKey],
   );
 
-  const runWatchlistMutation = useCallback(
-    async (
-      stockCode: string,
-      mutate: (code: string) => Promise<string[]>,
-      successKind: 'added' | 'removed',
-    ) => {
-      if (!stockCode || actionInFlightRef.current) return;
+  const commitMutation = useCallback(
+    async (mutate: () => Promise<string[]>) => {
       actionInFlightRef.current = true;
       const mutationSeq = ++nextRequestSeqRef.current;
       setIsActioning(true);
       let shouldFollowUpRefresh = false;
       try {
-        const result = await mutate(stockCode);
+        const result = await mutate();
         if (mountedRef.current) {
           for (const seq of inFlightRefreshSeqsRef.current) {
             if (seq > mutationSeq) {
@@ -131,11 +134,7 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
             nextRequestSeqRef.current,
           );
           setCodes(result);
-          showNotice({ kind: successKind, stockCode });
-        }
-      } catch {
-        if (mountedRef.current) {
-          showNotice({ kind: 'failed' });
+          setLoadFailed(false);
         }
       } finally {
         actionInFlightRef.current = false;
@@ -147,7 +146,36 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
         }
       }
     },
-    [refresh, showNotice],
+    [refresh],
+  );
+
+  const runWatchlistMutation = useCallback(
+    async (
+      stockCode: string,
+      mutate: (code: string) => Promise<string[]>,
+      successKind: 'added' | 'removed',
+    ) => {
+      if (!stockCode || actionInFlightRef.current) return;
+      try {
+        await commitMutation(() => mutate(stockCode));
+        if (mountedRef.current) {
+          showNotice({ kind: successKind, stockCode });
+        }
+      } catch {
+        if (mountedRef.current) {
+          showNotice({ kind: 'failed' });
+        }
+      }
+    },
+    [commitMutation, showNotice],
+  );
+
+  const saveWatchlist = useCallback(
+    async (stockCodes: string[]) => {
+      if (actionInFlightRef.current) return;
+      await commitMutation(() => systemConfigApi.saveWatchlist(stockCodes, codes));
+    },
+    [codes, commitMutation],
   );
 
   const addToWatchlist = useCallback(
@@ -179,12 +207,14 @@ export function useWatchlist(getCodeKey: (code: string) => string = toAssetAware
   return {
     watchlistCodes: codes,
     isLoading,
+    loadFailed,
     isActioning,
     actionMessage,
     isInWatchlist,
     addToWatchlist,
     removeFromWatchlist,
     toggleWatchlist,
+    saveWatchlist,
     refresh,
   };
 }

@@ -27,7 +27,7 @@ from api.v1.schemas.stocks import (
     StockProfileResponse,
     StockQuote,
 )
-from api.v1.schemas.history import WatchlistRequest, WatchlistResponse
+from api.v1.schemas.history import WatchlistReplaceRequest, WatchlistRequest, WatchlistResponse
 from api.v1.schemas.common import ErrorResponse
 from src.services.image_stock_extractor import (
     ALLOWED_MIME,
@@ -45,6 +45,7 @@ from src.services.run_diagnostics import sanitize_diagnostic_text
 from src.services.system_config_service import ConfigConflictError, SystemConfigService
 from src.services.watchlist_service import (
     edit_watchlist,
+    replace_watchlist,
     validate_watchlist_code,
     watchlist_match_key,
 )
@@ -293,6 +294,38 @@ def get_watchlist(
             status_code=500,
             detail={"error": "internal_error", "message": f"获取自选队列失败: {str(e)}"},
         )
+
+
+@router.put(
+    "/watchlist",
+    response_model=WatchlistResponse,
+    responses={
+        200: {"description": "已保存自选队列"},
+        400: {"description": "参数错误", "model": ErrorResponse},
+        409: {"description": "自选队列已被其他入口修改", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="保存自选队列",
+    description="整表保存 STOCK_LIST，用于批量增删与排序；当前列表与 expected_stock_codes 不一致时返回 409。",
+)
+def save_watchlist(
+    request: WatchlistReplaceRequest,
+    service: SystemConfigService = Depends(get_system_config_service),
+) -> WatchlistResponse:
+    try:
+        codes = replace_watchlist(
+            service,
+            request.stock_codes,
+            expected=request.expected_stock_codes,
+        )
+        return WatchlistResponse(stock_codes=codes, message=f"当前自选 {len(codes)} 只股票")
+    except ConfigConflictError as exc:
+        raise api_error(409, "config_conflict", str(exc)) from exc
+    except ValueError as exc:
+        raise api_error(400, "invalid_stock_code", str(exc)) from exc
+    except Exception as e:
+        logger.error(f"Failed to save watchlist: {e}", exc_info=True)
+        raise api_error(500, "internal_error", f"保存自选失败: {str(e)}") from e
 
 
 @router.post(

@@ -91,7 +91,7 @@ const MARKET_BADGE_CONFIG = {
   BSE: { labels: { zh: '北交所', en: 'BSE' }, className: 'border-orange-500/25 bg-orange-500/10 text-orange-500' },
 } as const;
 
-function MarketBadge({ market, language }: { market: string; language: UiLanguage }) {
+export function MarketBadge({ market, language }: { market: string; language: UiLanguage }) {
   const config = Object.hasOwn(MARKET_BADGE_CONFIG, market)
     ? MARKET_BADGE_CONFIG[market as keyof typeof MARKET_BADGE_CONFIG]
     : undefined;

@@ -519,6 +519,13 @@ class WatchlistRequest(BaseModel):
     stock_code: str = Field(..., description="股票代码", min_length=1)
 
 
+class WatchlistReplaceRequest(BaseModel):
+    """自选队列整表保存请求"""
+
+    stock_codes: List[str] = Field(..., description="保存后的完整自选列表，顺序即保存顺序")
+    expected_stock_codes: List[str] = Field(..., description="编辑前读取到的自选列表，用于检测并发修改")
+
+
 class WatchlistResponse(BaseModel):
     """自选队列响应"""
 
