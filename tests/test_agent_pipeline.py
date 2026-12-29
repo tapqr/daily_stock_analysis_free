@@ -21,10 +21,6 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 
@@ -51,11 +47,13 @@ class TestAgentConfig(unittest.TestCase):
         self.assertFalse(config.agent_mode)
         self.assertEqual(config.agent_max_steps, AGENT_MAX_STEPS_DEFAULT)
         self.assertEqual(config.agent_skills, [])
+        self.assertEqual(config.agent_skill_concurrency, 3)
 
     @patch.dict(os.environ, {
         'AGENT_MODE': 'true',
         'AGENT_MAX_STEPS': '15',
         'AGENT_SKILLS': 'dragon_head,shrink_pullback,volume_breakout',
+        'AGENT_SKILL_CONCURRENCY': '4',
     }, clear=True)
     def test_agent_config_from_env(self):
         """Agent config should be loaded from environment."""
@@ -65,6 +63,15 @@ class TestAgentConfig(unittest.TestCase):
         self.assertTrue(config.agent_mode)
         self.assertEqual(config.agent_max_steps, 15)
         self.assertEqual(config.agent_skills, ['dragon_head', 'shrink_pullback', 'volume_breakout'])
+        self.assertEqual(config.agent_skill_concurrency, 4)
+
+    @patch.dict(os.environ, {'AGENT_SKILL_CONCURRENCY': '9'}, clear=True)
+    def test_agent_skill_concurrency_is_clamped(self):
+        """Agent skill concurrency should stay within the supported 1-4 range."""
+        from src.config import Config
+        Config._instance = None
+        config = Config._load_from_env()
+        self.assertEqual(config.agent_skill_concurrency, 4)
 
     @patch.dict(os.environ, {'AGENT_MODE': 'false'}, clear=True)
     def test_agent_mode_disabled(self):
@@ -110,7 +117,7 @@ class TestAgentConfig(unittest.TestCase):
                     "GEMINI_MODEL": "gemini-2.5-flash",
                     "AGENT_LITELLM_MODEL": "",
                 },
-                ["gemini/gemini-2.5-flash", "gemini/gemini-3-flash-preview"],
+                ["gemini/gemini-2.5-flash", "gemini/gemini-3.5-flash-lite"],
             ),
             (
                 {
@@ -123,10 +130,10 @@ class TestAgentConfig(unittest.TestCase):
             (
                 {
                     "ANTHROPIC_API_KEY": "anthropic-test-key",
-                    "ANTHROPIC_MODEL": "claude-3-5-sonnet-20241022",
+                    "ANTHROPIC_MODEL": "claude-sonnet-4-6",
                     "AGENT_LITELLM_MODEL": "",
                 },
-                ["anthropic/claude-3-5-sonnet-20241022"],
+                ["anthropic/claude-sonnet-4-6"],
             ),
         ]
 
@@ -147,7 +154,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="10",
             agent_orchestrator_timeout_s="120",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
         )
         captured: Dict[str, Any] = {}
@@ -180,7 +187,6 @@ class TestAgentConfig(unittest.TestCase):
         skill_manager.get_skill_instructions.return_value = "测试指令"
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -194,7 +200,7 @@ class TestAgentConfig(unittest.TestCase):
         self.assertEqual(provided_config.agent_max_steps, "10")
         self.assertEqual(provided_config.agent_orchestrator_timeout_s, "120")
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
         fake_executor_cls.assert_called_once()
         kwargs = fake_executor_cls.call_args.kwargs
@@ -209,7 +215,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="10",
             agent_orchestrator_timeout_s="120",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
             agent_orchestrator_mode="standard",
         )
@@ -258,7 +264,7 @@ class TestAgentConfig(unittest.TestCase):
         self.assertEqual(provided_config.agent_max_steps, "10")
         self.assertEqual(provided_config.agent_orchestrator_timeout_s, "120")
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
         fake_orchestrator_cls.assert_called_once()
         kwargs = fake_orchestrator_cls.call_args.kwargs
@@ -273,7 +279,7 @@ class TestAgentConfig(unittest.TestCase):
             agent_max_steps="invalid-steps",
             agent_orchestrator_timeout_s="invalid-timeout",
             litellm_model="openai/gpt-5",
-            agent_litellm_model="anthropic/claude-3-7-sonnet-20250219",
+            agent_litellm_model="anthropic/claude-sonnet-4-6",
             openai_base_url="https://api.openai.com/v1",
         )
         captured: Dict[str, Any] = {}
@@ -319,7 +325,7 @@ class TestAgentConfig(unittest.TestCase):
         adapter_cfg = captured.get("cfg")
         self.assertIs(adapter_cfg, provided_config)
         self.assertEqual(provided_config.litellm_model, "openai/gpt-5")
-        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-3-7-sonnet-20250219")
+        self.assertEqual(provided_config.agent_litellm_model, "anthropic/claude-sonnet-4-6")
         self.assertEqual(provided_config.openai_base_url, "https://api.openai.com/v1")
 
         log_output = "\n".join(logs.output)
@@ -367,7 +373,6 @@ class TestAgentFactorySkillBaseline(unittest.TestCase):
         fake_executor_module.AgentExecutor = fake_executor_cls
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -820,6 +825,51 @@ class TestAgentResultConversion(unittest.TestCase):
 
         self.assertEqual(result.action, "hold")
         self.assertEqual(result.action_label, "持有")
+
+    def test_final_action_refresh_keeps_ambiguous_action_fail_closed(self):
+        """Pipeline refresh must not invent an action outside the shared resolver."""
+        pipeline = self._make_pipeline()
+
+        from src.analyzer import AnalysisResult
+        from src.enums import ReportType
+        from src.services.decision_signal_extractor import (
+            build_decision_signal_payload_from_report,
+        )
+
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=82,
+            trend_prediction="看多",
+            operation_advice="买盘增强，继续观察",
+            decision_type="buy",
+            action=None,
+        )
+
+        direct_payload = build_decision_signal_payload_from_report(
+            result,
+            trace_id="q-ambiguous-direct",
+            query_source="test",
+            report_type="simple",
+            profile_source="auto_default",
+        )
+        pipeline._refresh_decision_action_for_final_result(
+            result,
+            report_type=ReportType.SIMPLE.value,
+            previous_operation_advice=result.operation_advice,
+        )
+        refreshed_payload = build_decision_signal_payload_from_report(
+            result,
+            trace_id="q-ambiguous-refreshed",
+            query_source="test",
+            report_type="simple",
+            profile_source="auto_default",
+        )
+
+        self.assertIsNone(result.action)
+        self.assertIsNone(result.action_label)
+        self.assertIsNone(direct_payload)
+        self.assertIsNone(refreshed_payload)
 
     def test_convert_invalid_dashboard_preserves_local_trend_result(self):
         """Invalid Agent dashboard should not erase already-computed trend data."""
@@ -1528,6 +1578,7 @@ class TestPipelineRouting(unittest.TestCase):
             from src.enums import ReportType
             pipeline = StockAnalysisPipeline(config=mock_cfg)
 
+            pipeline.fetcher_manager.get_chip_distribution.return_value = None
             # Mock _analyze_with_agent to verify it gets called
             pipeline._analyze_with_agent = MagicMock(return_value=None)
 
@@ -1535,6 +1586,7 @@ class TestPipelineRouting(unittest.TestCase):
 
             pipeline._analyze_with_agent.assert_called_once()
             call_args = pipeline._analyze_with_agent.call_args
+            self.assertEqual(call_args.kwargs["chip_miss"][0], "600519")
             # Positional args: code, report_type, query_id, stock_name, realtime_quote, chip_data, fundamental_context, trend_result
             self.assertEqual(call_args[0][0], "600519")
             self.assertEqual(call_args[0][1], ReportType.SIMPLE)
@@ -1633,6 +1685,220 @@ class TestPipelineRouting(unittest.TestCase):
 
 class TestAnalyzeWithAgentStockName(unittest.TestCase):
     """Test stock-name handling in _analyze_with_agent."""
+
+    def test_analyze_with_agent_keeps_high_score_hold_action_consistent_across_outputs(self):
+        """A high-score hold may align to buy, and every public output must use that action."""
+        with patch('src.core.pipeline.get_config') as mock_config, \
+             patch('src.core.pipeline.get_db'), \
+             patch('src.core.pipeline.DataFetcherManager'), \
+             patch('src.core.pipeline.GeminiAnalyzer'), \
+             patch('src.core.pipeline.NotificationService'), \
+             patch('src.core.pipeline.SearchService'), \
+             patch('src.agent.factory.build_agent_executor') as mock_build_executor:
+
+            mock_cfg = MagicMock()
+            mock_cfg.max_workers = 2
+            mock_cfg.agent_mode = True
+            mock_cfg.agent_max_steps = 10
+            mock_cfg.agent_skills = []
+            mock_cfg.bocha_api_keys = []
+            mock_cfg.tavily_api_keys = []
+            mock_cfg.brave_api_keys = []
+            mock_cfg.serpapi_keys = []
+            mock_cfg.searxng_base_urls = []
+            mock_cfg.searxng_public_instances_enabled = False
+            mock_cfg.news_max_age_days = 7
+            mock_cfg.enable_realtime_quote = True
+            mock_cfg.enable_chip_distribution = True
+            mock_cfg.realtime_source_priority = []
+            mock_cfg.save_context_snapshot = False
+            mock_cfg.report_language = "zh"
+            mock_config.return_value = mock_cfg
+
+            from src.agent.executor import AgentResult
+            from src.agent.runtime_facts import AgentRuntimeFacts, BaseAgentOpinionFact
+            from src.core.pipeline import StockAnalysisPipeline
+            from src.enums import ReportType
+            from src.services.decision_signal_extractor import (
+                build_decision_signal_payload_from_report,
+            )
+
+            pipeline = StockAnalysisPipeline(config=mock_cfg)
+            pipeline.search_service.is_available = False
+            pipeline.db.save_analysis_history.return_value = 2044
+            pipeline._extract_decision_signal_after_history_save = MagicMock()
+
+            agent_result = AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "stock_name": "贵州茅台",
+                    "sentiment_score": 80,
+                    "trend_prediction": "看多",
+                    "operation_advice": "持有",
+                    "decision_type": "hold",
+                    "analysis_summary": "高分但模型建议持有。",
+                },
+                provider="gemini",
+                runtime_facts=AgentRuntimeFacts(
+                    base_agent_opinions=(
+                        BaseAgentOpinionFact(
+                            agent="technical",
+                            signal="buy",
+                            confidence=0.8,
+                        ),
+                    ),
+                ),
+            )
+            mock_executor = MagicMock()
+            mock_executor.run.return_value = agent_result
+            mock_build_executor.return_value = mock_executor
+
+            result = pipeline._analyze_with_agent(
+                code="600519",
+                report_type=ReportType.SIMPLE,
+                query_id="q-review-hold-to-buy",
+                stock_name="贵州茅台",
+                realtime_quote=None,
+                chip_data=None,
+            )
+
+            self.assertIsNotNone(result)
+            self.assertEqual(result.decision_type, "hold")
+            self.assertEqual(result.action, "buy")
+            self.assertEqual(result.action_label, "买入")
+
+            explanation = result.dashboard["agent_disagreement_explanation"]
+            self.assertNotIn("final_signal", explanation)
+            self.assertEqual(explanation["pipeline_start_action"], "buy")
+            self.assertEqual(explanation["final_adjustments"], [])
+            self.assertEqual(explanation["final_action"], "buy")
+
+            saved_result = pipeline.db.save_analysis_history.call_args.kwargs["result"]
+            self.assertIs(saved_result, result)
+            self.assertEqual(saved_result.action, "buy")
+            self.assertEqual(
+                saved_result.dashboard["agent_disagreement_explanation"]["final_action"],
+                "buy",
+            )
+
+            signal_result = (
+                pipeline._extract_decision_signal_after_history_save.call_args.kwargs["result"]
+            )
+            self.assertIs(signal_result, result)
+            signal_payload = build_decision_signal_payload_from_report(
+                signal_result,
+                source_report_id=2044,
+                trace_id="q-review-hold-to-buy",
+                query_source="test",
+                report_type="simple",
+                profile_source="auto_default",
+            )
+            self.assertIsNotNone(signal_payload)
+            self.assertEqual(signal_payload["action"], "buy")
+            self.assertEqual(signal_payload["metadata"]["decision_type"], "hold")
+
+    def test_analyze_with_agent_keeps_ambiguous_action_fail_closed_across_outputs(self):
+        """Ambiguous advice must not gain an action through Pipeline ordering."""
+        with patch('src.core.pipeline.get_config') as mock_config, \
+             patch('src.core.pipeline.get_db'), \
+             patch('src.core.pipeline.DataFetcherManager'), \
+             patch('src.core.pipeline.GeminiAnalyzer'), \
+             patch('src.core.pipeline.NotificationService'), \
+             patch('src.core.pipeline.SearchService'), \
+             patch('src.agent.factory.build_agent_executor') as mock_build_executor:
+
+            mock_cfg = MagicMock()
+            mock_cfg.max_workers = 2
+            mock_cfg.agent_mode = True
+            mock_cfg.agent_max_steps = 10
+            mock_cfg.agent_skills = []
+            mock_cfg.bocha_api_keys = []
+            mock_cfg.tavily_api_keys = []
+            mock_cfg.brave_api_keys = []
+            mock_cfg.serpapi_keys = []
+            mock_cfg.searxng_base_urls = []
+            mock_cfg.searxng_public_instances_enabled = False
+            mock_cfg.news_max_age_days = 7
+            mock_cfg.enable_realtime_quote = True
+            mock_cfg.enable_chip_distribution = True
+            mock_cfg.realtime_source_priority = []
+            mock_cfg.save_context_snapshot = False
+            mock_cfg.report_language = "zh"
+            mock_config.return_value = mock_cfg
+
+            from src.agent.executor import AgentResult
+            from src.agent.runtime_facts import AgentRuntimeFacts, BaseAgentOpinionFact
+            from src.core.pipeline import StockAnalysisPipeline
+            from src.enums import ReportType
+            from src.services.decision_signal_extractor import (
+                build_decision_signal_payload_from_report,
+            )
+
+            pipeline = StockAnalysisPipeline(config=mock_cfg)
+            pipeline.search_service.is_available = False
+            pipeline.db.save_analysis_history.return_value = 2044
+            pipeline._extract_decision_signal_after_history_save = MagicMock()
+
+            agent_result = AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "stock_name": "贵州茅台",
+                    "sentiment_score": 82,
+                    "trend_prediction": "看多",
+                    "operation_advice": "买盘增强，继续观察",
+                    "decision_type": "buy",
+                    "analysis_summary": "方向偏多，但操作建议仍需观察。",
+                },
+                provider="gemini",
+                runtime_facts=AgentRuntimeFacts(
+                    base_agent_opinions=(
+                        BaseAgentOpinionFact(
+                            agent="technical",
+                            signal="buy",
+                            confidence=0.8,
+                        ),
+                    ),
+                ),
+            )
+            mock_executor = MagicMock()
+            mock_executor.run.return_value = agent_result
+            mock_build_executor.return_value = mock_executor
+
+            result = pipeline._analyze_with_agent(
+                code="600519",
+                report_type=ReportType.SIMPLE,
+                query_id="q-review-ambiguous-action",
+                stock_name="贵州茅台",
+                realtime_quote=None,
+                chip_data=None,
+            )
+
+            self.assertIsNotNone(result)
+            self.assertEqual(result.decision_type, "buy")
+            self.assertIsNone(result.action)
+            self.assertIsNone(result.action_label)
+            self.assertNotIn("agent_disagreement_explanation", result.dashboard)
+
+            saved_result = pipeline.db.save_analysis_history.call_args.kwargs["result"]
+            self.assertIs(saved_result, result)
+            self.assertIsNone(saved_result.action)
+            self.assertNotIn("agent_disagreement_explanation", saved_result.dashboard)
+
+            signal_result = (
+                pipeline._extract_decision_signal_after_history_save.call_args.kwargs["result"]
+            )
+            self.assertIs(signal_result, result)
+            signal_payload = build_decision_signal_payload_from_report(
+                signal_result,
+                source_report_id=2044,
+                trace_id="q-review-ambiguous-action",
+                query_source="test",
+                report_type="simple",
+                profile_source="auto_default",
+            )
+            self.assertIsNone(signal_payload)
 
     def test_analyze_with_agent_uses_resolved_name_for_news_persistence(self):
         """Should use resolved stock name from dashboard for search and DB persistence."""
@@ -1744,6 +2010,8 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
 
             from src.core.pipeline import StockAnalysisPipeline
             from src.agent.executor import AgentResult
+            from src.agent.risk_override import RiskOverrideApplication
+            from src.agent.runtime_facts import AgentRuntimeFacts, BaseAgentOpinionFact
             from src.enums import ReportType
             from src.stock_analyzer import TrendAnalysisResult, TrendStatus, BuySignal
             pipeline = StockAnalysisPipeline(config=mock_cfg)
@@ -1762,10 +2030,29 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
                     },
                 },
                 provider="gemini",
+                runtime_facts=AgentRuntimeFacts(
+                    base_agent_opinions=(
+                        BaseAgentOpinionFact(
+                            agent="technical",
+                            signal="sell",
+                            confidence=0.8,
+                        ),
+                    ),
+                    risk_override_application=RiskOverrideApplication(
+                        evidence_present=False,
+                        override_enabled=True,
+                        trigger="none",
+                        applied=False,
+                        reason="no_risk_evidence",
+                        post_risk_signal="sell",
+                    ),
+                ),
             )
             mock_executor = MagicMock()
             mock_executor.run.return_value = agent_result
             mock_build_executor.return_value = mock_executor
+            pipeline.db.save_analysis_history.return_value = 1
+            pipeline._extract_decision_signal_after_history_save = MagicMock()
 
             trend_result = TrendAnalysisResult(
                 code="002812",
@@ -1803,6 +2090,41 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             self.assertEqual(result.dashboard.get("decision_type"), "hold")
             self.assertEqual(result.dashboard.get("operation_advice"), "洗盘观察")
             self.assertEqual(result.dashboard.get("sentiment_score"), result.sentiment_score)
+            explanation = result.dashboard["agent_disagreement_explanation"]
+            self.assertEqual(explanation["risk_control"]["post_risk_signal"], "sell")
+            self.assertNotIn("final_signal", explanation)
+            self.assertEqual(explanation["final_action"], result.action)
+            self.assertEqual(
+                explanation["final_adjustments"],
+                [
+                    {
+                        "source": "structure_and_fundamentals",
+                        "from_action": "sell",
+                        "to_action": result.action,
+                    }
+                ],
+            )
+            saved_result = pipeline.db.save_analysis_history.call_args.kwargs["result"]
+            self.assertIs(saved_result, result)
+            signal_result = (
+                pipeline._extract_decision_signal_after_history_save.call_args.kwargs["result"]
+            )
+            self.assertIs(signal_result, result)
+            self.assertEqual(signal_result.action, explanation["final_action"])
+            from src.services.decision_signal_extractor import (
+                build_decision_signal_payload_from_report,
+            )
+            signal_payload = build_decision_signal_payload_from_report(
+                result,
+                source_report_id=1,
+                trace_id="q-agent-stability",
+                query_source="test",
+                report_type="simple",
+                profile_source="auto_default",
+            )
+            self.assertIsNotNone(signal_payload)
+            self.assertEqual(signal_payload["action"], explanation["final_action"])
+            self.assertEqual(signal_payload["action"], result.action)
 
     def test_analyze_with_agent_phase_integrity_fills_missing_phase_decision(self):
         """Agent weak integrity should enforce phase_decision when phase context exists."""
@@ -1908,6 +2230,147 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             self.assertEqual(phase_decision["watch_conditions"], [])
             self.assertEqual(phase_decision["next_check_time"], "模型未提供下一次检查点")
             self.assertEqual(phase_decision["confidence_reason"], "模型未提供阶段化置信度理由")
+
+    def test_analyze_with_agent_explains_daily_market_softening_before_risk(self):
+        """A partial result produced before risk must retain its Pipeline start signal."""
+        factory = importlib.import_module('src.agent.factory')
+        with patch('src.core.pipeline.get_config') as mock_config, \
+             patch('src.core.pipeline.get_db'), \
+             patch('src.core.pipeline.DataFetcherManager'), \
+             patch('src.core.pipeline.GeminiAnalyzer'), \
+             patch('src.core.pipeline.NotificationService'), \
+             patch('src.core.pipeline.SearchService'), \
+             patch('src.core.pipeline.stabilize_decision_with_structure'), \
+             patch.object(factory, 'build_agent_executor') as mock_build_executor:
+
+            mock_cfg = MagicMock()
+            mock_cfg.max_workers = 2
+            mock_cfg.agent_mode = True
+            mock_cfg.agent_max_steps = 10
+            mock_cfg.agent_skills = []
+            mock_cfg.bocha_api_keys = []
+            mock_cfg.tavily_api_keys = []
+            mock_cfg.brave_api_keys = []
+            mock_cfg.serpapi_keys = []
+            mock_cfg.searxng_base_urls = []
+            mock_cfg.searxng_public_instances_enabled = False
+            mock_cfg.news_max_age_days = 7
+            mock_cfg.enable_realtime_quote = True
+            mock_cfg.enable_chip_distribution = True
+            mock_cfg.realtime_source_priority = []
+            mock_cfg.save_context_snapshot = False
+            mock_cfg.report_language = "en"
+            mock_cfg.report_integrity_enabled = False
+            mock_config.return_value = mock_cfg
+
+            from datetime import date
+
+            from src.agent.executor import AgentResult
+            from src.agent.runtime_facts import AgentRuntimeFacts, BaseAgentOpinionFact
+            from src.core.pipeline import StockAnalysisPipeline
+            from src.enums import ReportType
+            from src.services.daily_market_context import DailyMarketContext
+
+            pipeline = StockAnalysisPipeline(config=mock_cfg)
+            pipeline.search_service.is_available = False
+            pipeline.db.save_analysis_history.return_value = 1
+            pipeline._extract_decision_signal_after_history_save = MagicMock()
+
+            agent_result = AgentResult(
+                success=True,
+                content="{}",
+                dashboard={
+                    "sentiment_score": 82,
+                    "trend_prediction": "bullish",
+                    "operation_advice": "Buy now.",
+                    "decision_type": "buy",
+                    "confidence_level": "high",
+                    "analysis_summary": "Strong stock signal.",
+                    "dashboard": {
+                        "core_conclusion": {
+                            "one_sentence": "Buy now and add aggressively.",
+                            "position_advice": {
+                                "no_position": "Buy now.",
+                                "has_position": "Add position.",
+                            },
+                        },
+                        "battle_plan": {
+                            "position_strategy": {
+                                "suggested_position": "Full position",
+                                "entry_plan": "Buy the breakout",
+                                "risk_control": "Add on pullback",
+                            }
+                        },
+                    },
+                },
+                provider="gemini",
+                runtime_facts=AgentRuntimeFacts(
+                    base_agent_opinions=(
+                        BaseAgentOpinionFact(
+                            agent="technical",
+                            signal="buy",
+                            confidence=0.82,
+                        ),
+                    ),
+                    risk_override_application=None,
+                ),
+            )
+            mock_executor = MagicMock()
+            mock_executor.run.return_value = agent_result
+            mock_build_executor.return_value = mock_executor
+
+            result = pipeline._analyze_with_agent(
+                code="AAPL",
+                report_type=ReportType.SIMPLE,
+                query_id="q-agent-daily-final",
+                stock_name="Apple",
+                realtime_quote=None,
+                chip_data=None,
+                daily_market_context=DailyMarketContext(
+                    region="us",
+                    trade_date=date(2026, 7, 19),
+                    summary="High risk and risk-off; remain conservative.",
+                    risk_tags=["high_risk", "conservative"],
+                    source="test",
+                ),
+            )
+
+            mock_executor.run.assert_called_once()
+            self.assertIsNotNone(result)
+            explanation = result.dashboard["agent_disagreement_explanation"]
+            self.assertEqual(result.decision_type, "hold")
+            self.assertEqual(explanation["risk_control"]["reason"], "not_evaluated")
+            self.assertEqual(explanation["risk_control"]["post_risk_signal"], "buy")
+            self.assertNotIn("final_signal", explanation)
+            self.assertEqual(explanation["final_action"], result.action)
+            self.assertEqual(
+                explanation["final_adjustments"],
+                [
+                    {
+                        "source": "daily_market_context",
+                        "from_action": "buy",
+                        "to_action": result.action,
+                    }
+                ],
+            )
+            signal_result = (
+                pipeline._extract_decision_signal_after_history_save.call_args.kwargs["result"]
+            )
+            self.assertEqual(signal_result.action, explanation["final_action"])
+            from src.services.decision_signal_extractor import (
+                build_decision_signal_payload_from_report,
+            )
+            signal_payload = build_decision_signal_payload_from_report(
+                result,
+                source_report_id=1,
+                trace_id="q-agent-daily-final",
+                query_source="test",
+                report_type="simple",
+                profile_source="auto_default",
+            )
+            self.assertIsNotNone(signal_payload)
+            self.assertEqual(signal_payload["action"], explanation["final_action"])
+            self.assertEqual(signal_payload["action"], result.action)
 
     def test_analyze_with_agent_preserves_chip_structure_when_prefetch_missing(self):
         """Agent tool chip metrics should not be cleared when prefetch chip_data is unavailable."""
@@ -2018,8 +2481,10 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             mock_cfg.report_integrity_enabled = False
             mock_config.return_value = mock_cfg
 
+            from src.agent.runtime_facts import AgentRuntimeFacts, SkillOpinionFact
             from src.core.pipeline import StockAnalysisPipeline
             from src.enums import ReportType
+
             pipeline = StockAnalysisPipeline(config=mock_cfg)
             pipeline.search_service.is_available = False
             pipeline._ensure_agent_history = MagicMock()
@@ -2040,11 +2505,21 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             mock_executor.run.return_value = SimpleNamespace(
                 success=True,
                 provider="agent-provider",
+                runtime_facts=AgentRuntimeFacts(
+                    skill_opinions=(
+                        SkillOpinionFact(
+                            skill_id="alpha",
+                            signal="buy",
+                            confidence=0.7,
+                        ),
+                    ),
+                ),
                 dashboard={"stock_name": "科创芯片ETF"},
             )
             with patch('src.agent.factory.build_agent_executor', return_value=mock_executor):
                 mock_diagnostic_snapshot.return_value = {"trace_id": "trace-1391", "query_id": "q-1391"}
                 pipeline.db.save_analysis_history = MagicMock(return_value=1)
+                pipeline._persist_skill_opinion_samples_after_history_save = MagicMock()
 
                 result = pipeline._analyze_with_agent(
                     code="588200",
@@ -2061,6 +2536,167 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             self.assertIn("diagnostics", history_context)
             self.assertEqual(history_context["diagnostics"]["trace_id"], "trace-1391")
             self.assertEqual(history_context["stock_name"], "科创芯片ETF")
+            pipeline._persist_skill_opinion_samples_after_history_save.assert_called_once()
+            sample_kwargs = (
+                pipeline._persist_skill_opinion_samples_after_history_save.call_args.kwargs
+            )
+            self.assertIs(
+                sample_kwargs["runtime_facts"],
+                mock_executor.run.return_value.runtime_facts,
+            )
+            self.assertEqual(sample_kwargs["analysis_history_id"], 1)
+            self.assertEqual(sample_kwargs["stock_code"], "588200")
+            self.assertEqual(
+                sample_kwargs["analysis_context_pack_overview"]["data_quality"]["level"],
+                "poor",
+            )
+
+    def test_analyze_with_agent_rejects_insufficient_bars_placeholder_and_refreshes_after_backfill(self):
+        """<20 bars pre-analysis placeholder must not be treated as ready before or without backfill."""
+        from datetime import date, timedelta
+        import pandas as pd
+        from src.agent.executor import AgentExecutor
+        from src.agent.tools.registry import ToolRegistry
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.enums import ReportType
+        from src.stock_analyzer import INSUFFICIENT_DATA_RISK_FACTOR, StockTrendAnalyzer
+
+        target_day = date(2026, 4, 18)
+
+        def _make_bars(count: int):
+            bars = []
+            for idx in range(count):
+                bar_date = target_day - timedelta(days=count - 1 - idx)
+                row = {
+                    "code": "600519",
+                    "date": bar_date.isoformat(),
+                    "open": 1500.0 + idx * 2.0,
+                    "high": 1510.0 + idx * 2.0,
+                    "low": 1495.0 + idx * 2.0,
+                    "close": 1505.0 + idx * 2.0,
+                    "volume": 100000 + idx * 500,
+                }
+                bar = MagicMock()
+                bar.date = bar_date
+                bar.to_dict.return_value = dict(row)
+                bars.append(bar)
+            return bars
+
+        bars_10 = _make_bars(10)
+        bars_30 = _make_bars(30)
+        short_df = pd.DataFrame([b.to_dict() for b in bars_10])
+        placeholder_trend = StockTrendAnalyzer().analyze(short_df, "600519")
+        self.assertIn(INSUFFICIENT_DATA_RISK_FACTOR, placeholder_trend.risk_factors)
+        self.assertEqual(placeholder_trend.ma5, 0.0)
+
+        def _run_case(*, backfill_succeeds: bool):
+            captured = {}
+            with patch('src.core.pipeline.get_config') as mock_config, \
+                 patch('src.core.pipeline.get_db'), \
+                 patch('src.core.pipeline.DataFetcherManager'), \
+                 patch('src.core.pipeline.GeminiAnalyzer'), \
+                 patch('src.core.pipeline.NotificationService'), \
+                 patch('src.core.pipeline.SearchService'), \
+                 patch('src.core.pipeline.fill_price_position_if_needed'), \
+                 patch('src.core.pipeline.stabilize_decision_with_structure'):
+
+                mock_cfg = MagicMock()
+                mock_cfg.max_workers = 2
+                mock_cfg.agent_mode = True
+                mock_cfg.agent_max_steps = 10
+                mock_cfg.agent_skills = []
+                mock_cfg.bocha_api_keys = []
+                mock_cfg.tavily_api_keys = []
+                mock_cfg.anspire_api_keys = []
+                mock_cfg.brave_api_keys = []
+                mock_cfg.serpapi_keys = []
+                mock_cfg.searxng_base_urls = []
+                mock_cfg.searxng_public_instances_enabled = False
+                mock_cfg.news_max_age_days = 7
+                mock_cfg.enable_realtime_quote = False
+                mock_cfg.enable_chip_distribution = False
+                mock_cfg.realtime_source_priority = []
+                mock_cfg.save_context_snapshot = True
+                mock_cfg.report_language = "zh"
+                mock_cfg.report_integrity_enabled = False
+                mock_config.return_value = mock_cfg
+
+                pipeline = StockAnalysisPipeline(config=mock_cfg)
+                pipeline.search_service.is_available = False
+                pipeline.trend_analyzer = StockTrendAnalyzer()
+
+                db_bars = list(bars_10)
+                pipeline.db.get_data_range = MagicMock(side_effect=lambda *a, **kw: list(db_bars))
+                pipeline.db.save_daily_data = MagicMock()
+                pipeline.db.save_analysis_history = MagicMock(return_value=1)
+                pipeline._load_agent_analysis_context = MagicMock(
+                    return_value={"today": bars_10[-1].to_dict(), "yesterday": bars_10[-2].to_dict()}
+                )
+
+                def _fake_ensure(code, min_days=240, analysis_target=None):
+                    if backfill_succeeds:
+                        db_bars[:] = list(bars_30)
+                        return True
+                    return False
+
+                pipeline._ensure_agent_history = MagicMock(side_effect=_fake_ensure)
+                pipeline._agent_result_to_analysis_result = MagicMock(
+                    return_value=SimpleNamespace(
+                        success=True,
+                        code="600519",
+                        name="贵州茅台",
+                        model_used="agent-model",
+                        sentiment_score=70,
+                        operation_advice="持有",
+                        trend_prediction="震荡",
+                        analysis_summary="测试摘要",
+                    )
+                )
+
+                mock_executor = MagicMock()
+
+                def _capture_run(task, context=None):
+                    captured["context"] = dict(context or {})
+                    return SimpleNamespace(
+                        success=True,
+                        provider="agent-provider",
+                        dashboard={"stock_name": "贵州茅台"},
+                    )
+
+                mock_executor.run.side_effect = _capture_run
+
+                with patch('src.agent.factory.build_agent_executor', return_value=mock_executor):
+                    pipeline._analyze_with_agent(
+                        code="600519",
+                        report_type=ReportType.SIMPLE,
+                        query_id="q-trend-backfill",
+                        stock_name="贵州茅台",
+                        realtime_quote=None,
+                        chip_data=None,
+                        trend_result=placeholder_trend,
+                    )
+
+                captured["passed_trend"] = pipeline._agent_result_to_analysis_result.call_args.kwargs["trend_result"]
+            return captured
+
+        # Case 1: backfill did not supply >= 20 bars -> placeholder must NOT be injected
+        no_backfill = _run_case(backfill_succeeds=False)
+        self.assertNotIn("trend_result", no_backfill["context"])
+        self.assertIn("技术: missing", no_backfill["context"]["analysis_context_pack_summary"])
+        real_executor = AgentExecutor(ToolRegistry(), MagicMock())
+        user_msg = real_executor._build_user_message("分析 600519", context=no_backfill["context"])
+        self.assertNotIn("[系统已获取的技术趋势分析]", user_msg)
+        self.assertNotIn(INSUFFICIENT_DATA_RISK_FACTOR, user_msg)
+
+        # Case 2: backfill supplies 30 bars -> placeholder is replaced by real computed trend
+        with_backfill = _run_case(backfill_succeeds=True)
+        self.assertIn("trend_result", with_backfill["context"])
+        refreshed = with_backfill["context"]["trend_result"]
+        self.assertGreater(refreshed["ma5"], 0.0)
+        self.assertGreater(refreshed["ma20"], 0.0)
+        self.assertGreater(refreshed["current_price"], 0.0)
+        self.assertNotIn(INSUFFICIENT_DATA_RISK_FACTOR, refreshed.get("risk_factors", []))
+        self.assertGreater(with_backfill["passed_trend"].ma20, 0.0)
 
 
 # ============================================================
@@ -2161,7 +2797,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = "gemini/gemini-2.5-flash"
-        mock_cfg.litellm_fallback_models = ["openai/gpt-4o-mini", "anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -2185,7 +2821,7 @@ class TestAgentConstructionChain(unittest.TestCase):
 
         result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
-        self.assertEqual(calls, ["openai/gpt-4o-mini", "anthropic/claude-3-5-sonnet-20241022"])
+        self.assertEqual(calls, ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-6"])
         self.assertEqual(result.content, "ok")
 
     @patch("src.agent.llm_adapter.Router")
@@ -2219,7 +2855,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2266,7 +2902,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2316,7 +2952,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2358,7 +2994,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion", return_value=response) as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion", return_value=response) as mock_completion:
             result = adapter._call_litellm_model(
                 [{"role": "user", "content": "hi"}],
                 [],
@@ -2403,7 +3039,7 @@ class TestAgentConstructionChain(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2, total_tokens=3),
         )
 
-        with patch("src.agent.llm_adapter.litellm.completion") as mock_completion:
+        with patch("src.agent.llm_adapter.dispatch_completion") as mock_completion:
             mock_completion.side_effect = [
                 RuntimeError("Unsupported parameter: temperature is not supported"),
                 response,
@@ -2530,7 +3166,7 @@ class TestAgentConstructionChain(unittest.TestCase):
                 raise RuntimeError("primary failed")
             return response
 
-        with patch("src.agent.llm_adapter.litellm.completion", side_effect=fake_completion):
+        with patch("src.agent.llm_adapter.dispatch_completion", side_effect=fake_completion):
             result = adapter.call_completion(
                 messages=[{"role": "user", "content": "hi"}],
                 tools=[],
@@ -2549,7 +3185,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -2580,7 +3216,7 @@ class TestAgentConstructionChain(unittest.TestCase):
 
         self.assertEqual(result.content, "ok")
         self.assertEqual(timeouts[0], ("openai/gpt-4o-mini", 10.0))
-        self.assertEqual(timeouts[1], ("anthropic/claude-3-5-sonnet-20241022", 3.0))
+        self.assertEqual(timeouts[1], ("anthropic/claude-sonnet-4-6", 3.0))
 
     @patch("src.agent.llm_adapter.Router")
     def test_llm_adapter_rate_limit_backoff_is_bounded_by_remaining_timeout(self, _mock_router):
@@ -2614,17 +3250,18 @@ class TestAgentConstructionChain(unittest.TestCase):
             sleep_calls.append(seconds)
             clock["value"] += seconds
 
+        from src.llm.native_types import NativeRateLimitError
+
         def fake_call(_messages, _tools, model, **kwargs):
             timeouts.append((model, kwargs.get("timeout")))
             if model == "openai/gpt-4o-mini":
                 clock["value"] += 8.0
-                raise FakeRateLimitError("rate limited")
+                raise NativeRateLimitError("rate limited")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch("src.agent.llm_adapter.logger.warning"), \
+        with patch("src.agent.llm_adapter.logger.warning"), \
              patch("src.agent.llm_adapter.time.time", side_effect=fake_time), \
              patch("src.agent.llm_adapter.time.sleep", side_effect=fake_sleep) as mock_sleep:
             result = adapter.call_completion(
@@ -2650,7 +3287,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -2662,20 +3299,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeContextWindowExceededError("window exceeded")
+                raise NativeContextWindowExceededError("window exceeded")
             return MagicMock(content="ok")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch(
-            "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-            FakeContextWindowExceededError,
-        ), patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.content, "ok")
@@ -2687,7 +3320,7 @@ class TestAgentConstructionChain(unittest.TestCase):
         mock_cfg = MagicMock()
         mock_cfg.agent_litellm_model = "gpt-4o-mini"
         mock_cfg.litellm_model = None
-        mock_cfg.litellm_fallback_models = ["anthropic/claude-3-5-sonnet-20241022"]
+        mock_cfg.litellm_fallback_models = ["anthropic/claude-sonnet-4-6"]
         mock_cfg.llm_model_list = []
         mock_cfg.llm_temperature = 0.7
         mock_cfg.gemini_api_keys = []
@@ -2699,25 +3332,16 @@ class TestAgentConstructionChain(unittest.TestCase):
         from src.agent.llm_adapter import LLMToolAdapter
         adapter = LLMToolAdapter(config=mock_cfg)
 
-        class FakeRateLimitError(Exception):
-            pass
-
-        class FakeContextWindowExceededError(Exception):
-            pass
+        from src.llm.native_types import NativeContextWindowExceededError, NativeRateLimitError
 
         def fake_call(_messages, _tools, model, **_kwargs):
             if model == "openai/gpt-4o-mini":
-                raise FakeRateLimitError("rate limited")
-            raise FakeContextWindowExceededError("window exceeded")
+                raise NativeRateLimitError("rate limited")
+            raise NativeContextWindowExceededError("window exceeded")
 
         adapter._call_litellm_model = MagicMock(side_effect=fake_call)
 
-        with patch("src.agent.llm_adapter.litellm.RateLimitError", FakeRateLimitError), \
-             patch(
-                 "src.agent.llm_adapter.litellm.ContextWindowExceededError",
-                 FakeContextWindowExceededError,
-             ), \
-             patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
+        with patch("src.agent.llm_adapter.time.sleep") as mock_sleep:
             result = adapter.call_completion(messages=[{"role": "user", "content": "hi"}], tools=[])
 
         self.assertEqual(result.provider, "error")

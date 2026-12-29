@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, Optional
 
+from src.agent.protocols import normalize_strategy_signal, strategy_signal_score
 from src.schemas.decision_scale import signal_key_for_score
 
 SUPPORTED_REPORT_LANGUAGES = ("zh", "en", "ko")
@@ -240,6 +242,21 @@ _STRATEGY_SKILL_CANONICAL_MAP = {
     "wave theory": "wave_theory",
     "wave_theory": "wave_theory",
     "波浪理论": "wave_theory",
+    "bollinger squeeze": "bollinger_squeeze",
+    "bollinger_squeeze": "bollinger_squeeze",
+    "布林带收口突破": "bollinger_squeeze",
+    "rsi mean reversion": "rsi_mean_reversion",
+    "rsi_mean_reversion": "rsi_mean_reversion",
+    "rsi/kdj 均值回归": "rsi_mean_reversion",
+    "turtle donchian": "turtle_donchian",
+    "turtle_donchian": "turtle_donchian",
+    "海龟唐奇安趋势": "turtle_donchian",
+    "momentum quality": "momentum_quality",
+    "momentum_quality": "momentum_quality",
+    "动量低波复合因子": "momentum_quality",
+    "vcp breakout": "vcp_breakout",
+    "vcp_breakout": "vcp_breakout",
+    "vcp 波动收敛突破": "vcp_breakout",
 }
 
 _STRATEGY_SKILL_TRANSLATIONS = {
@@ -258,6 +275,11 @@ _STRATEGY_SKILL_TRANSLATIONS = {
     "one_yang_three_yin": {"zh": "一阳三阴", "en": "One Yang Three Yin", "ko": "일양삼음"},
     "shrink_pullback": {"zh": "缩量回踩", "en": "Shrink Pullback", "ko": "거래량 축소 눌림"},
     "wave_theory": {"zh": "波浪理论", "en": "Wave Theory", "ko": "파동 이론"},
+    "bollinger_squeeze": {"zh": "布林带收口突破", "en": "Bollinger Squeeze", "ko": "볼린저 스퀴즈 돌파"},
+    "rsi_mean_reversion": {"zh": "RSI/KDJ 均值回归", "en": "RSI/KDJ Mean Reversion", "ko": "RSI/KDJ 평균 회귀"},
+    "turtle_donchian": {"zh": "海龟唐奇安趋势", "en": "Turtle Donchian Trend", "ko": "터틀 돈치안 추세"},
+    "momentum_quality": {"zh": "动量低波复合因子", "en": "Momentum Low-Vol Quality", "ko": "모멘텀 저변동 복합 팩터"},
+    "vcp_breakout": {"zh": "VCP 波动收敛突破", "en": "VCP Volatility Contraction", "ko": "VCP 변동성 수축 돌파"},
 }
 
 _CHIP_HEALTH_CANONICAL_MAP = {
@@ -298,6 +320,62 @@ _BIAS_STATUS_TRANSLATIONS = {
     "danger": {"zh": "危险", "en": "Danger", "ko": "위험"},
 }
 
+_VOLUME_STATUS_CANONICAL_MAP = {
+    "放量上涨": "heavy_volume_up",
+    "heavy volume up": "heavy_volume_up",
+    "거래량 증가 상승": "heavy_volume_up",
+    "放量下跌": "heavy_volume_down",
+    "heavy volume down": "heavy_volume_down",
+    "거래량 증가 하락": "heavy_volume_down",
+    "放量平盘": "heavy_volume_flat",
+    "heavy volume flat": "heavy_volume_flat",
+    "거래량 증가 보합": "heavy_volume_flat",
+    "显著放量": "heavy_volume",
+    "heavy volume": "heavy_volume",
+    "거래량 증가": "heavy_volume",
+    "缩量上涨": "shrink_volume_up",
+    "light volume up": "shrink_volume_up",
+    "거래량 감소 상승": "shrink_volume_up",
+    "缩量回调": "shrink_volume_pullback",
+    "light volume pullback": "shrink_volume_pullback",
+    "거래량 감소 조정": "shrink_volume_pullback",
+    "缩量平盘": "shrink_volume_flat",
+    "light volume flat": "shrink_volume_flat",
+    "거래량 감소 보합": "shrink_volume_flat",
+    "显著缩量": "shrink_volume",
+    "light volume": "shrink_volume",
+    "거래량 감소": "shrink_volume",
+    "量能正常": "normal_volume",
+    "normal volume": "normal_volume",
+    "거래량 보통": "normal_volume",
+    "盘中量能无法判断": "intraday_volume_unavailable",
+    "intraday volume unavailable": "intraday_volume_unavailable",
+    "장중 거래량 판단 불가": "intraday_volume_unavailable",
+}
+
+_VOLUME_STATUS_TRANSLATIONS = {
+    "heavy_volume_up": {"zh": "放量上涨", "en": "Heavy Volume Up", "ko": "거래량 증가 상승"},
+    "heavy_volume_down": {"zh": "放量下跌", "en": "Heavy Volume Down", "ko": "거래량 증가 하락"},
+    "heavy_volume_flat": {"zh": "放量平盘", "en": "Heavy Volume Flat", "ko": "거래량 증가 보합"},
+    "heavy_volume": {"zh": "显著放量", "en": "Heavy Volume", "ko": "거래량 증가"},
+    "shrink_volume_up": {"zh": "缩量上涨", "en": "Light Volume Up", "ko": "거래량 감소 상승"},
+    "shrink_volume_pullback": {"zh": "缩量回调", "en": "Light Volume Pullback", "ko": "거래량 감소 조정"},
+    "shrink_volume_flat": {"zh": "缩量平盘", "en": "Light Volume Flat", "ko": "거래량 감소 보합"},
+    "shrink_volume": {"zh": "显著缩量", "en": "Light Volume", "ko": "거래량 감소"},
+    "normal_volume": {"zh": "量能正常", "en": "Normal Volume", "ko": "거래량 보통"},
+    "intraday_volume_unavailable": {
+        "zh": "盘中量能无法判断",
+        "en": "Intraday Volume Unavailable",
+        "ko": "장중 거래량 판단 불가",
+    },
+}
+
+_TECH_VOLUME_KO_TRANSLATIONS = {
+    "heavy": "거래량 증가",
+    "normal": "거래량 보통",
+    "light": "거래량 감소",
+}
+
 _PLACEHOLDER_BY_LANGUAGE = {
     "zh": "待补充",
     "en": "TBD",
@@ -334,6 +412,10 @@ _CHIP_PLACEHOLDER_EXACT = {
     "未知",
     "暂无",
     "待补充",
+    "미정",
+    "알 수 없음",
+    "데이터 없음",
+    "없음",
 }
 
 _CHIP_PLACEHOLDER_HINTS = (
@@ -400,6 +482,8 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "volume_ratio_label": "量比",
         "turnover_rate_label": "换手率",
         "source_label": "行情来源",
+        "candlestick_patterns_label": "近期 K 线形态",
+        "data_sources_label": "数据来源",
         "data_perspective_heading": "数据透视",
         "ma_alignment_label": "均线排列",
         "bullish_alignment_label": "多头排列",
@@ -432,6 +516,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "risk_control_label": "风控策略",
         "checklist_heading": "检查清单",
         "failed_checks_heading": "检查未通过项",
+        "checklist_warn_label": "警示",
+        "checklist_missing_label": "缺失",
+        "checklist_pass_label": "通过",
         "history_compare_heading": "历史信号对比",
         "time_label": "时间",
         "score_label": "评分",
@@ -443,6 +530,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "report_title": "股票分析报告",
         "avg_score_label": "均分",
         "action_points_heading": "操作点位",
+        "level_label": "点位",
+        "level_price_label": "价格与依据",
+        "metric_value_label": "数值",
         "position_advice_heading": "持仓建议",
         "analysis_model_label": "分析模型",
         "not_investment_advice": "AI生成，仅供参考，不构成投资建议",
@@ -534,6 +624,8 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "volume_ratio_label": "Volume Ratio",
         "turnover_rate_label": "Turnover Rate",
         "source_label": "Source",
+        "candlestick_patterns_label": "Recent candlestick patterns",
+        "data_sources_label": "Data Sources",
         "data_perspective_heading": "Data View",
         "ma_alignment_label": "MA Alignment",
         "bullish_alignment_label": "Bullish Alignment",
@@ -566,6 +658,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "risk_control_label": "Risk Control",
         "checklist_heading": "Checklist",
         "failed_checks_heading": "Failed Checks",
+        "checklist_warn_label": "Warning",
+        "checklist_missing_label": "Missing",
+        "checklist_pass_label": "Passed",
         "history_compare_heading": "Historical Signal Comparison",
         "time_label": "Time",
         "score_label": "Score",
@@ -577,6 +672,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "report_title": "Stock Analysis Report",
         "avg_score_label": "Avg Score",
         "action_points_heading": "Action Levels",
+        "level_label": "Level",
+        "level_price_label": "Price & Basis",
+        "metric_value_label": "Value",
         "position_advice_heading": "Position Advice",
         "analysis_model_label": "Model",
         "not_investment_advice": "AI-generated content for reference only. Not investment advice.",
@@ -668,6 +766,8 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "volume_ratio_label": "거래량비",
         "turnover_rate_label": "회전율",
         "source_label": "시세 출처",
+        "candlestick_patterns_label": "최근 캔들 패턴",
+        "data_sources_label": "데이터 출처",
         "data_perspective_heading": "데이터 분석",
         "ma_alignment_label": "이동평균 배열",
         "bullish_alignment_label": "정배열",
@@ -700,6 +800,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "risk_control_label": "리스크 관리",
         "checklist_heading": "체크리스트",
         "failed_checks_heading": "미충족 항목",
+        "checklist_warn_label": "경고",
+        "checklist_missing_label": "누락",
+        "checklist_pass_label": "통과",
         "history_compare_heading": "과거 신호 비교",
         "time_label": "시간",
         "score_label": "점수",
@@ -711,6 +814,9 @@ _REPORT_LABELS: Dict[str, Dict[str, str]] = {
         "report_title": "종목 분석 리포트",
         "avg_score_label": "평균 점수",
         "action_points_heading": "대응 가격대",
+        "level_label": "가격대",
+        "level_price_label": "가격 및 근거",
+        "metric_value_label": "값",
         "position_advice_heading": "보유 전략",
         "analysis_model_label": "분석 모델",
         "not_investment_advice": "AI 생성 참고용이며 투자 권유가 아닙니다.",
@@ -811,6 +917,8 @@ def _strip_decision_negation_connectors(text: str) -> str:
 
 def normalize_report_language(value: Optional[str], default: str = "zh") -> str:
     """Normalize report language to a supported short code."""
+    if not isinstance(value, str):
+        return default
     candidate = (value or default).strip().lower().replace(" ", "_")
     candidate = _REPORT_LANGUAGE_ALIASES.get(candidate, candidate)
     if candidate in SUPPORTED_REPORT_LANGUAGES:
@@ -820,7 +928,9 @@ def normalize_report_language(value: Optional[str], default: str = "zh") -> str:
 
 def is_supported_report_language_value(value: Optional[str]) -> bool:
     """Return whether the raw value is a supported language code or alias."""
-    candidate = (value or "").strip().lower().replace(" ", "_")
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip().lower().replace(" ", "_")
     if not candidate:
         return False
     return candidate in SUPPORTED_REPORT_LANGUAGES or candidate in _REPORT_LANGUAGE_ALIASES
@@ -1155,6 +1265,142 @@ def strategy_invalid_opinion_count(strategy_synthesis: Any) -> int:
     return 0
 
 
+# Canonical enums accepted by the lightweight consensus summary projection (issue #2071).
+_CONSENSUS_LEVELS = {"high", "medium", "low", "insufficient"}
+_CONFLICT_SEVERITIES = {"none", "low", "medium", "high"}
+
+
+def _consensus_strip_bucket(item: Any) -> Optional[str]:
+    """Classify one persisted opinion item as 'bull' / 'bear' / 'neutral'.
+
+    Returns None for malformed items, invalid signals, or unknown labels so
+    they are skipped instead of derailing the strip projection. Canonical
+    signal scoring follows I-7 (normalize first, never score raw strings).
+    """
+    if not isinstance(item, dict) or item.get("invalid_signal"):
+        return None
+    signal, invalid, _ = normalize_strategy_signal(item.get("signal"))
+    if invalid:
+        return None
+    score = strategy_signal_score(signal)
+    if score > 3.0:
+        return "bull"
+    if score < 3.0:
+        return "bear"
+    return "neutral"
+
+
+def _coerce_non_negative_int(value: Any) -> Optional[int]:
+    """Parse a persisted count defensively; None when the value is unusable.
+
+    Guards against bools (int subclass), non-finite floats (int(inf) raises
+    OverflowError), and unhashable/structured values.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return None
+    return None
+
+
+def project_consensus_summary(strategy_synthesis: Any) -> Optional[Dict[str, Any]]:
+    """Project a persisted ``strategy_synthesis`` payload into a compact strip.
+
+    Intentionally minimal per issue #2071 / PR #2431 review direction: only the
+    bull/bear/neutral opinion distribution plus the consensus level and a
+    conflict hint. Internal structures (weighted_score, raw confidence,
+    deliberation, revision_projection, per-opinion details) are never exposed.
+
+    Input sanitization reuses :func:`normalize_strategy_synthesis_payload` so
+    every synthesis consumer shares one defensive normalization (no parallel
+    isinstance filtering). Returns None when the payload is missing or carries
+    no valid opinions so callers can skip rendering entirely (default
+    deployments stay unchanged).
+
+    Degradation rules (see docs/multi-strategy-contract.md §轻量共识摘要条):
+    - uncanonical / non-string enum values degrade to ``"unknown"``;
+    - when the filtered valid-opinion total disagrees with
+      ``summary_params.opinion_count`` the payload aggregates describe a
+      different opinion set, so ``consensus_level``/``conflict_severity``
+      degrade to ``"unknown"`` while the directly observed counts stay;
+    - exactly one valid opinion reads as ``"insufficient"`` (I-4), even if the
+      payload claims a directional level;
+    - a present-but-unparseable ``conflict_count`` renders as ``0`` with
+      ``"unknown"`` severity (never "0 处（高）"-style self-contradiction).
+    """
+    payload = normalize_strategy_synthesis_payload(strategy_synthesis)
+    if not payload:
+        return None
+
+    counts = {"bull": 0, "bear": 0, "neutral": 0}
+    for key in ("supporting_skills", "opposing_skills"):
+        for item in payload.get(key) or []:
+            bucket = _consensus_strip_bucket(item)
+            if bucket is not None:
+                counts[bucket] += 1
+
+    total = sum(counts.values())
+    if total == 0:
+        return None
+
+    raw_conflict_count = payload.get("conflict_count")
+    conflict_count = _coerce_non_negative_int(raw_conflict_count)
+    conflict_count_corrupted = conflict_count is None and raw_conflict_count is not None
+    if conflict_count is None:
+        conflict_count = 0
+
+    consensus_level = payload.get("consensus_level")
+    if not isinstance(consensus_level, str) or consensus_level not in _CONSENSUS_LEVELS:
+        consensus_level = "unknown"
+
+    conflict_severity = payload.get("conflict_severity")
+    if not isinstance(conflict_severity, str) or conflict_severity not in _CONFLICT_SEVERITIES:
+        conflict_severity = "unknown"
+
+    summary_params = payload.get("summary_params")
+    expected_count = (
+        summary_params.get("opinion_count")
+        if isinstance(summary_params, dict)
+        else None
+    )
+    if isinstance(expected_count, bool) or not isinstance(expected_count, int):
+        expected_count = None
+
+    if expected_count is not None and expected_count != total:
+        # Contract §阵营分组: group totals must equal summary_params.opinion_count.
+        # A mismatch means malformed items were dropped and the payload's
+        # aggregates describe a different set — degrade them (B2).
+        consensus_level = "unknown"
+        conflict_severity = "unknown"
+    elif consensus_level in ("high", "medium", "low") and total <= 1:
+        # I-4: a single valid opinion never constitutes directional consensus.
+        consensus_level = "insufficient"
+
+    if conflict_count_corrupted:
+        conflict_severity = "unknown"
+    elif conflict_severity == "unknown" and conflict_count == 0 and raw_conflict_count is None:
+        conflict_severity = "none"
+
+    return {
+        "bull_count": counts["bull"],
+        "bear_count": counts["bear"],
+        "neutral_count": counts["neutral"],
+        "total_count": total,
+        "consensus_level": consensus_level,
+        "conflict_count": conflict_count,
+        "conflict_severity": conflict_severity,
+    }
+
+
 def localize_strategy_synthesis_summary(strategy_synthesis: Any, language: Optional[str]) -> str:
     """Render a language-specific summary from the structured synthesis payload."""
     strategy_synthesis = normalize_strategy_synthesis_payload(strategy_synthesis)
@@ -1215,6 +1461,24 @@ def localize_bias_status(value: Any, language: Optional[str]) -> str:
         language,
         canonical_map=_BIAS_STATUS_CANONICAL_MAP,
         translations=_BIAS_STATUS_TRANSLATIONS,
+    )
+
+
+def localize_volume_status(value: Any, language: Optional[str]) -> str:
+    """Translate cached VolumeStatus labels (and technical-agent enums for Korean)."""
+    normalized_language = normalize_report_language(language)
+    raw_text = str(value or "").strip()
+    if not raw_text:
+        return raw_text
+    if normalized_language == "ko":
+        ko_tech = _TECH_VOLUME_KO_TRANSLATIONS.get(raw_text.lower())
+        if ko_tech:
+            return ko_tech
+    return _translate_from_map(
+        value,
+        normalized_language,
+        canonical_map=_VOLUME_STATUS_CANONICAL_MAP,
+        translations=_VOLUME_STATUS_TRANSLATIONS,
     )
 
 
@@ -1336,3 +1600,96 @@ def get_sentiment_label(score: int, language: Optional[str]) -> str:
     if score >= 20:
         return "悲观"
     return "极度悲观"
+
+
+_CHAT_FAILURE_TEMPLATES = {
+    "zh": "[分析失败] {detail}",
+    "en": "[Analysis Failed] {detail}",
+    "ko": "[분석 실패] {detail}",
+}
+
+_CHAT_UNKNOWN_ERROR_BY_LANGUAGE = {
+    "zh": "未知错误",
+    "en": "Unknown error",
+    "ko": "알 수 없는 오류",
+}
+
+
+_KO_CHAT_TIMEOUT_RE = re.compile(
+    r"^Pipeline timed out after ([0-9.]+)s \(limit: ([0-9]+)s\)$"
+)
+_KO_CHAT_BUDGET_SKIP_RE = re.compile(
+    r"^Pipeline skipped before stage '([^']+)' due to insufficient budget \(([0-9.]+)s remaining, minimum ([0-9]+)s required\)$"
+)
+_KO_CHAT_STAGE_FAILED_RE = re.compile(r"^Stage '([^']+)' failed: (.*)$")
+_KO_CHAT_AGENT_TIMEOUT_RE = re.compile(
+    r"^Agent execution timed out after ([0-9.]+) seconds$"
+)
+_KO_CHAT_RUNNER_TIMEOUT_RE = re.compile(
+    r"^Agent timed out after ([0-9.]+)s \(limit: ([0-9.]+)s\)$"
+)
+_KO_CHAT_RUNNER_BUDGET_RE = re.compile(
+    r"^Agent step skipped due to insufficient budget: ([0-9.]+)s remaining, minimum ([0-9.]+)s required$"
+)
+_KO_CHAT_RUNNER_MAX_STEPS_RE = re.compile(
+    r"^Agent exceeded max steps \(([0-9]+)\)\. Try increasing AGENT_MAX_STEPS if analysis tasks are complex\.$"
+)
+
+
+def _localize_ko_chat_failure_leaf(detail: str) -> str:
+    """Translate leaf framework-generated error diagnostics to Korean."""
+    match = _KO_CHAT_TIMEOUT_RE.match(detail)
+    if match:
+        elapsed, limit = match.groups()
+        return f"파이프라인 시간 초과 ({elapsed}초 경과, 제한 {limit}초)"
+
+    match = _KO_CHAT_BUDGET_SKIP_RE.match(detail)
+    if match:
+        stage, rem, min_s = match.groups()
+        return f"남은 시간 부족으로 '{stage}' 단계 전에 건너뛰었습니다 (남은 시간 {rem}초, 최소 {min_s}초 필요)"
+
+    match = _KO_CHAT_AGENT_TIMEOUT_RE.match(detail)
+    if match:
+        elapsed = match.group(1)
+        return f"에이전트 실행 시간 초과 ({elapsed}초 경과)"
+
+    match = _KO_CHAT_RUNNER_TIMEOUT_RE.match(detail)
+    if match:
+        elapsed, limit = match.groups()
+        return f"에이전트 시간 초과 ({elapsed}초 경과, 제한 {limit}초)"
+
+    match = _KO_CHAT_RUNNER_BUDGET_RE.match(detail)
+    if match:
+        rem, min_s = match.groups()
+        return f"남은 시간 부족으로 에이전트 단계를 건너뛰었습니다 (남은 시간 {rem}초, 최소 {min_s}초 필요)"
+
+    match = _KO_CHAT_RUNNER_MAX_STEPS_RE.match(detail)
+    if match:
+        max_steps = match.group(1)
+        return f"에이전트 최대 단계 수({max_steps})를 초과했습니다. 분석 작업이 복잡하면 AGENT_MAX_STEPS를 늘려보세요."
+
+    return detail
+
+
+def _localize_chat_failure_detail(detail: str, language: str) -> str:
+    """Translate framework-generated English error diagnostics for Korean chat persistence."""
+    if language != "ko":
+        return detail
+
+    match = _KO_CHAT_STAGE_FAILED_RE.match(detail)
+    if match:
+        stage, reason = match.groups()
+        localized_reason = _localize_ko_chat_failure_leaf(reason)
+        return f"'{stage}' 단계 실행 실패: {localized_reason}"
+
+    return _localize_ko_chat_failure_leaf(detail)
+
+
+def format_chat_failure_message(error: Any, language: Optional[str]) -> str:
+    """Format a localized chat failure fallback message."""
+    normalized = normalize_report_language(language)
+    if not error:
+        detail = _CHAT_UNKNOWN_ERROR_BY_LANGUAGE[normalized]
+    else:
+        detail = _localize_chat_failure_detail(str(error), normalized)
+    return _CHAT_FAILURE_TEMPLATES[normalized].format(detail=detail)

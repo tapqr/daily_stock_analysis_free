@@ -7,8 +7,13 @@ import type {
 import { Badge, Button, Card, ScoreGauge } from '../common';
 import { formatDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/marketPhase';
-import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import {
+  getCandlestickRows,
+  getReportText,
+  normalizeReportLanguage,
+} from '../../utils/reportLanguage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
+import { ShareImageButton } from './ShareImageButton';
 
 interface ReportOverviewProps {
   meta: ReportMeta;
@@ -170,6 +175,10 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   const { t } = useUiLanguage();
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  const patternRows = getCandlestickRows(
+    details?.candlestickPatterns,
+    reportLanguage,
+  );
   const marketPhaseLabel = getMarketPhaseSummaryLabel(meta.marketPhaseSummary, reportLanguage);
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
@@ -250,8 +259,8 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
         <div className="lg:col-span-2 space-y-5">
           {/* 股票头部 */}
           <Card variant="gradient" padding="md" className="home-report-hero">
-            <div className="flex items-start justify-between mb-5">
-              <div className="flex-1">
+            <div className="mb-5 flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-3">
                   <h2 className="text-[28px] font-bold leading-tight text-foreground">
                     {meta.stockName || meta.stockCode}
@@ -259,10 +268,10 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   {/* 价格和涨跌幅 */}
                   {meta.currentPrice != null && (
                     <div className="flex items-baseline gap-2">
-                      <span className="text-xl font-bold font-mono" style={getPriceChangeStyle(meta.changePct)}>
+                      <span className="num text-xl font-bold font-mono" style={getPriceChangeStyle(meta.changePct)}>
                         {meta.currentPrice.toFixed(2)}
                       </span>
-                      <span className="text-sm font-semibold font-mono" style={getPriceChangeStyle(meta.changePct)}>
+                      <span className="num text-sm font-semibold font-mono" style={getPriceChangeStyle(meta.changePct)}>
                         {formatChangePct(meta.changePct)}
                       </span>
                     </div>
@@ -290,6 +299,11 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   </span>
                 </div>
               </div>
+              <ShareImageButton
+                recordId={meta.id}
+                reportTitle={`${meta.stockName || meta.stockCode}-${meta.stockCode}`}
+                reportLanguage={reportLanguage}
+              />
             </div>
 
             {/* 关键结论 */}
@@ -298,6 +312,34 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <p className="mt-2 max-w-[62ch] whitespace-pre-wrap text-left text-[15px] leading-7 text-foreground">
                 {summary.analysisSummary || text.noAnalysisSummary}
               </p>
+              {patternRows.length > 0 ? (
+                <div className="mt-4 border-t border-border/60 pt-3 text-left">
+                  <span className="label-uppercase">{text.candlestickPatterns}</span>
+                  <ul className="mt-1 divide-y divide-border/50">
+                    {patternRows.map(({ patternId, name, confirmedDate, direction, label }) => (
+                      <li key={patternId} className="flex items-center gap-3 py-2 text-sm">
+                        <span className="min-w-0 flex-1 font-medium text-foreground">{name}</span>
+                        <time dateTime={confirmedDate} className="shrink-0 text-xs tabular-nums text-muted-text">
+                          {confirmedDate}
+                        </time>
+                        <span className={`shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${
+                          direction === 'bullish' ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger'
+                        }`}>
+                          {label}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {details?.emptyNewsDisclosure ? (
+                <p
+                  role="note"
+                  className="mt-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-left text-sm leading-6 text-foreground"
+                >
+                  {details.emptyNewsDisclosure}
+                </p>
+              ) : null}
             </div>
           </Card>
 
@@ -367,7 +409,7 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
 
         {/* 右侧：情绪指标 / 自选操作 */}
         <div className="flex flex-col space-y-4">
-          {watchlist && meta.reportType !== 'market_review' && (
+          {watchlist && meta.reportType !== 'market_review' && meta.assetType !== 'index' && (
             <Card variant="bordered" padding="sm" className="home-panel-card">
               <div className="text-center space-y-3">
                 <span className="label-uppercase">{t('report.watchlist')}</span>

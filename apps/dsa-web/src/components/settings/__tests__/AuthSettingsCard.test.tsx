@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthSettingsCard } from '../AuthSettingsCard';
 
@@ -46,7 +46,7 @@ describe('AuthSettingsCard', () => {
     expect(await screen.findByText('认证设置已更新')).toBeInTheDocument();
   });
 
-  it('allows disabling auth without current password when the session is still valid', async () => {
+  it('blocks disabling auth when the current admin password is missing (Issue #1970)', async () => {
     useAuthMock.mockReturnValue({
       authEnabled: true,
       setupState: 'enabled',
@@ -60,8 +60,27 @@ describe('AuthSettingsCard', () => {
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: '关闭认证' }));
 
+    expect(await screen.findByText('关闭认证前必须输入当前管理员密码')).toBeInTheDocument();
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('disables auth when the current admin password is provided (Issue #1970)', async () => {
+    useAuthMock.mockReturnValue({
+      authEnabled: true,
+      setupState: 'enabled',
+      refreshStatus,
+    });
+    updateSettings.mockResolvedValue(undefined);
+    refreshStatus.mockResolvedValue(undefined);
+
+    render(<AuthSettingsCard />);
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.change(screen.getByLabelText('当前管理员密码'), { target: { value: 'passwd6' } });
+    fireEvent.click(screen.getByRole('button', { name: '关闭认证' }));
+
     await waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledWith(false, undefined, undefined, undefined);
+      expect(updateSettings).toHaveBeenCalledWith(false, undefined, undefined, 'passwd6');
     });
     expect(refreshStatus).toHaveBeenCalled();
     expect(await screen.findByText('认证已关闭')).toBeInTheDocument();
@@ -104,5 +123,41 @@ describe('AuthSettingsCard', () => {
 
     expect(await screen.findByText('设置新密码是必填项')).toBeInTheDocument();
     expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('guards synchronous double-submit and still refreshes global auth status after unmount', async () => {
+    let resolveUpdate!: () => void;
+    updateSettings.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveUpdate = resolve;
+    }));
+    refreshStatus.mockResolvedValueOnce(undefined);
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { unmount } = render(<AuthSettingsCard />);
+
+      fireEvent.click(screen.getByRole('checkbox'));
+      fireEvent.change(screen.getByLabelText('设置管理员密码'), { target: { value: 'passwd6' } });
+      fireEvent.change(screen.getByLabelText('确认新密码'), { target: { value: 'passwd6' } });
+
+      const submitButton = screen.getByRole('button', { name: '开启认证' });
+      fireEvent.click(submitButton);
+      fireEvent.click(submitButton);
+
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+
+      unmount();
+
+      await act(async () => {
+        resolveUpdate();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(refreshStatus).toHaveBeenCalledTimes(1);
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

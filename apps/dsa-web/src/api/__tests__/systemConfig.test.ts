@@ -1,14 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { systemConfigApi } from '../systemConfig';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  SystemConfigConflictError,
+  SystemConfigValidationError,
+  systemConfigApi,
+} from '../systemConfig';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 
 const get = vi.hoisted(() => vi.fn());
 const post = vi.hoisted(() => vi.fn());
+const put = vi.hoisted(() => vi.fn());
 
 vi.mock('../index', () => ({
   default: {
     get,
     post,
-    put: vi.fn(),
+    put,
   },
 }));
 
@@ -16,6 +22,9 @@ describe('systemConfigApi', () => {
   beforeEach(() => {
     get.mockReset();
     post.mockReset();
+    put.mockReset();
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
     post.mockResolvedValue({
       data: {
         success: true,
@@ -31,6 +40,25 @@ describe('systemConfigApi', () => {
         capability_results: {},
       },
     });
+  });
+
+  it('maps backend LiteLLM provider metadata into the Web config contract', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        config_version: 'v1',
+        mask_token: '******',
+        items: [],
+        llm_model_providers: ['openai', 'xai'],
+        updated_at: null,
+      },
+    });
+
+    const config = await systemConfigApi.getConfig(false);
+
+    expect(get).toHaveBeenCalledWith('/api/v1/system/config', {
+      params: { include_schema: false },
+    });
+    expect(config.llmModelProviders).toEqual(['openai', 'xai']);
   });
 
   it('omits capability_checks from basic LLM channel test payloads', async () => {
@@ -61,6 +89,22 @@ describe('systemConfigApi', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/v1/system/config/llm/test-channel',
       expect.objectContaining({ capability_checks: ['json', 'stream'] }),
+    );
+  });
+
+  it('sends the selected LLM API surface', async () => {
+    await systemConfigApi.testLLMChannel({
+      name: 'anspire',
+      protocol: 'openai',
+      apiSurface: 'responses',
+      baseUrl: 'https://open-gateway.anspire.cn/v6',
+      apiKey: 'sk-test',
+      models: ['gpt-5.6-sol'],
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/system/config/llm/test-channel',
+      expect.objectContaining({ api_surface: 'responses' }),
     );
   });
 
@@ -277,10 +321,10 @@ describe('systemConfigApi', () => {
   it('loads the flat Agent backend compatibility status', async () => {
     get.mockResolvedValueOnce({
       data: {
-        backend: 'codex_app_server',
+        backend: 'litellm',
         available: true,
-        experimental: true,
-        version: 'codex-cli test',
+        experimental: false,
+        version: null,
         error_code: null,
         message: null,
       },
@@ -290,10 +334,10 @@ describe('systemConfigApi', () => {
 
     expect(get).toHaveBeenCalledWith('/api/v1/system/config/agent-backends/status');
     expect(result).toEqual({
-      backend: 'codex_app_server',
+      backend: 'litellm',
       available: true,
-      experimental: true,
-      version: 'codex-cli test',
+      experimental: false,
+      version: null,
       errorCode: null,
       message: null,
     });
@@ -304,10 +348,10 @@ describe('systemConfigApi', () => {
       data: {
         backend: 'codex_app_server',
         available: false,
-        experimental: true,
+        experimental: false,
         version: null,
-        error_code: 'unsupported_agent_arch',
-        message: 'single only',
+        error_code: 'backend_removed',
+        message: 'Codex App Server has been removed',
       },
     });
 
@@ -326,7 +370,43 @@ describe('systemConfigApi', () => {
       ],
       mask_token: '***',
     });
-    expect(result.errorCode).toBe('unsupported_agent_arch');
-    expect(result.message).toBe('single only');
+    expect(result.errorCode).toBe('backend_removed');
+    expect(result.message).toBe('Codex App Server has been removed');
+  });
+
+  afterEach(() => {
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
+  });
+
+  it('localizes default notification test payloads and config error classes in English', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+    await systemConfigApi.testNotificationChannel({ channel: 'email' });
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/system/config/notification/test-channel',
+      expect.objectContaining({
+        title: 'DSA Notification Test',
+        content: 'This is a test notification message from DSA Web Settings.',
+      }),
+    );
+
+    const validationError = new SystemConfigValidationError('Invalid item', []);
+    expect(validationError.parsedError.title).toBe('Configuration validation failed');
+
+    const conflictError = new SystemConfigConflictError('Stale config version', 'v2');
+    expect(conflictError.parsedError.title).toBe('Configuration version conflict');
+
+    put.mockRejectedValueOnce({ response: { status: 400 } });
+    await expect(systemConfigApi.update({
+      configVersion: 'v1',
+      items: [],
+    })).rejects.toThrow('Request failed (HTTP 400).');
+
+    put.mockRejectedValueOnce({ response: { status: 409 } });
+    await expect(systemConfigApi.update({
+      configVersion: 'v1',
+      items: [],
+    })).rejects.toThrow('Request failed (HTTP 409).');
   });
 });

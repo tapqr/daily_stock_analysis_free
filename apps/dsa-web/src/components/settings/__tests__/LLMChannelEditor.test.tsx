@@ -1,6 +1,9 @@
 import { useState } from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
+import { UiLanguageToggle } from '../../i18n/UiLanguageToggle';
 import { LLMChannelEditor } from '../LLMChannelEditor';
 
 const {
@@ -47,6 +50,43 @@ describe('LLMChannelEditor', () => {
     const calls = onDraftItemsChange.mock.calls;
     return calls[calls.length - 1]?.[0] || [];
   }
+
+  it.each(['success', 'failure'])('reports save activity until a %s settles, including the post-save refresh', async (outcome) => {
+    let resolveUpdate!: (value: { warnings: string[] }) => void;
+    let rejectUpdate!: (reason: Error) => void;
+    let resolveRefresh!: () => void;
+    update.mockReturnValue(new Promise<{ warnings: string[] }>((resolve, reject) => {
+      resolveUpdate = resolve;
+      rejectUpdate = reject;
+    }));
+    const onSaved = vi.fn(() => new Promise<void>((resolve) => { resolveRefresh = resolve; }));
+    const onSavingChange = vi.fn();
+    render(
+      <LLMChannelEditor
+        items={openAiItems}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={onSaved}
+        onSavingChange={onSavingChange}
+      />
+    );
+    expect(onSavingChange).toHaveBeenLastCalledWith(false);
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI 官方/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://draft.example.com/v1' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+    await waitFor(() => expect(onSavingChange).toHaveBeenLastCalledWith(true));
+
+    if (outcome === 'success') {
+      await act(async () => resolveUpdate({ warnings: [] }));
+      expect(onSaved).toHaveBeenCalledTimes(1);
+      expect(onSavingChange).toHaveBeenLastCalledWith(true);
+      await act(async () => resolveRefresh());
+    } else {
+      await act(async () => rejectUpdate(new Error('Save failed')));
+      expect(onSaved).not.toHaveBeenCalled();
+    }
+    await waitFor(() => expect(onSavingChange).toHaveBeenLastCalledWith(false));
+  });
 
   it('reports an empty generation backend draft when channel settings are unchanged', async () => {
     const onDraftItemsChange = vi.fn();
@@ -107,8 +147,142 @@ describe('LLMChannelEditor', () => {
     });
   });
 
+  it('loads and tests a multi-model Responses API channel without changing public model names', async () => {
+    testLLMChannel.mockResolvedValue({ success: true });
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'anspire' },
+          { key: 'LLM_ANSPIRE_PROTOCOL', value: 'openai' },
+          { key: 'LLM_ANSPIRE_API_SURFACE', value: 'responses' },
+          { key: 'LLM_ANSPIRE_BASE_URL', value: 'https://open-gateway.anspire.cn/v6' },
+          { key: 'LLM_ANSPIRE_ENABLED', value: 'true' },
+          { key: 'LLM_ANSPIRE_API_KEY', value: 'sk-test' },
+          { key: 'LLM_ANSPIRE_MODELS', value: 'gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Anspire Open/i }));
+    expect(await screen.findByLabelText('API Surface')).toHaveValue('responses');
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+
+    await waitFor(() => expect(testLLMChannel).toHaveBeenCalledWith(expect.objectContaining({
+      apiSurface: 'responses',
+      models: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+    })));
+  });
+
+  it.each(['response', 'responses_api', 'responses-api'])(
+    'canonicalizes the saved %s API-surface alias before an unrelated save',
+    async (apiSurfaceAlias) => {
+      update.mockResolvedValue({
+        success: true,
+        configVersion: 'v2',
+        appliedCount: 1,
+        skippedMaskedCount: 0,
+        reloadTriggered: true,
+        updatedKeys: ['LLM_OPENAI_API_SURFACE', 'LLM_OPENAI_BASE_URL'],
+        warnings: [],
+      });
+
+      render(
+        <LLMChannelEditor
+          items={[
+            ...openAiItems,
+            { key: 'LLM_OPENAI_API_SURFACE', value: apiSurfaceAlias },
+          ]}
+          configVersion="v1"
+          maskToken="******"
+          onSaved={() => {}}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /OpenAI/i }));
+      expect(await screen.findByLabelText('API Surface')).toHaveValue('responses');
+      fireEvent.change(screen.getByLabelText('Base URL'), {
+        target: { value: 'https://proxy.example.com/v1' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+      await waitFor(() => expect(update).toHaveBeenCalled());
+      const updateItemMap = new Map(
+        update.mock.calls[0][0].items.map((item: { key: string; value: string }) => [item.key, item.value]),
+      );
+      expect(updateItemMap.get('LLM_OPENAI_API_SURFACE')).toBe('responses');
+    },
+  );
+
+  it('preserves an invalid saved API surface during an unrelated save', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_OPENAI_BASE_URL'],
+      warnings: [],
+    });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          ...openAiItems,
+          { key: 'LLM_OPENAI_API_SURFACE', value: 'respones' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI/i }));
+    expect(await screen.findByLabelText('API Surface')).toHaveValue('respones');
+    expect(screen.getByRole('option', { name: '无效配置：respones' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'https://proxy.example.com/v1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    const updateItemMap = new Map(
+      update.mock.calls[0][0].items.map((item: { key: string; value: string }) => [item.key, item.value]),
+    );
+    expect(updateItemMap.get('LLM_OPENAI_API_SURFACE')).toBe('respones');
+  });
+
+  it('allows an invalid Hermes API surface to be repaired to chat completions', async () => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'hermes' },
+          { key: 'LLM_HERMES_PROTOCOL', value: 'openai' },
+          { key: 'LLM_HERMES_API_SURFACE', value: 'responses' },
+          { key: 'LLM_HERMES_ENABLED', value: 'true' },
+          { key: 'LLM_HERMES_API_KEY', value: 'sk-hermes-test-value' },
+          { key: 'LLM_HERMES_MODELS', value: 'hermes-agent' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Hermes/i }));
+    const apiSurface = await screen.findByLabelText('API Surface');
+    expect(apiSurface).toHaveValue('responses');
+    expect(apiSurface).toBeEnabled();
+
+    fireEvent.change(apiSurface, { target: { value: 'chat_completions' } });
+    expect(apiSurface).toHaveValue('chat_completions');
+  });
+
   it('returns to an empty generation backend draft after channel edits are restored', async () => {
     const onDraftItemsChange = vi.fn();
+    const onDirtyChange = vi.fn();
     render(
       <LLMChannelEditor
         items={openAiItems}
@@ -116,6 +290,7 @@ describe('LLMChannelEditor', () => {
         maskToken="******"
         onSaved={() => {}}
         onDraftItemsChange={onDraftItemsChange}
+        onDirtyChange={onDirtyChange}
       />
     );
 
@@ -127,15 +302,31 @@ describe('LLMChannelEditor', () => {
       value: 'https://proxy.example.com/v1',
     }));
 
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     fireEvent.change(baseUrlInput, { target: { value: 'https://api.openai.com/v1' } });
 
     await waitFor(() => {
       expect(lastDraftCall(onDraftItemsChange)).toEqual([]);
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     });
+  });
+
+  it('resets local channel drafts when the page reset token changes', async () => {
+    const onDirtyChange = vi.fn();
+    const props = { items: openAiItems, configVersion: 'v1', maskToken: '******', onSaved: () => {}, onDirtyChange };
+    const { rerender } = render(<LLMChannelEditor {...props} draftResetToken={0} />);
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI 官方/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+    rerender(<LLMChannelEditor {...props} draftResetToken={1} />);
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI 官方/i }));
+    expect(await screen.findByLabelText('渠道名称')).toHaveValue('openai');
   });
 
   it('does not emit invalid channel env keys while the channel name is empty', async () => {
     const onDraftItemsChange = vi.fn();
+    const onDirtyChange = vi.fn();
     render(
       <LLMChannelEditor
         items={openAiItems}
@@ -143,6 +334,7 @@ describe('LLMChannelEditor', () => {
         maskToken="******"
         onSaved={() => {}}
         onDraftItemsChange={onDraftItemsChange}
+        onDirtyChange={onDirtyChange}
       />
     );
 
@@ -151,6 +343,7 @@ describe('LLMChannelEditor', () => {
 
     await waitFor(() => {
       expect(lastDraftCall(onDraftItemsChange)).toEqual([]);
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
     });
     expect(onDraftItemsChange.mock.calls.flatMap((call) => call[0]).some((item) => item.key.startsWith('LLM__'))).toBe(false);
   });
@@ -356,6 +549,157 @@ describe('LLMChannelEditor', () => {
     expect(discoverLLMChannelModels).not.toHaveBeenCalled();
   });
 
+  it('resets a saved Hermes key draft after the server masks it during a Base URL refresh', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 2,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_HERMES_API_KEY', 'LLM_HERMES_BASE_URL'],
+      warnings: [],
+    });
+    const initialItems = [
+      { key: 'LLM_CHANNELS', value: 'hermes' },
+      { key: 'LLM_HERMES_PROTOCOL', value: 'openai' },
+      { key: 'LLM_HERMES_BASE_URL', value: 'http://127.0.0.1:8642/v1' },
+      { key: 'LLM_HERMES_ENABLED', value: 'true' },
+      { key: 'LLM_HERMES_API_KEY', value: '******', rawValueExists: true },
+      { key: 'LLM_HERMES_MODELS', value: 'hermes-agent' },
+    ];
+    const refreshedItems = [
+      ...initialItems.map((item) => item.key === 'LLM_HERMES_BASE_URL'
+        ? { ...item, value: 'http://127.0.0.1:8643/v1' }
+        : item),
+    ];
+    const onSaved = vi.fn(async () => {
+      rerender(
+        <LLMChannelEditor
+          items={refreshedItems}
+          configVersion="v2"
+          maskToken="******"
+          onSaved={onSaved}
+        />,
+      );
+    });
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={initialItems}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={onSaved}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Hermes/i }));
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'http://127.0.0.1:8643/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'sk-hermes-rotated' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => expect(screen.getByText('AI 配置已保存')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Hermes/i }));
+    expect(screen.getByLabelText('API Key')).toHaveValue('******');
+    expect(screen.getByLabelText('Base URL')).toHaveValue('http://127.0.0.1:8643/v1');
+  });
+
+  it('resets a rotated Hermes key when the refreshed masked fingerprint is unchanged', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_HERMES_API_KEY'],
+      warnings: [],
+    });
+    const items = [
+      { key: 'LLM_CHANNELS', value: 'hermes' },
+      { key: 'LLM_HERMES_PROTOCOL', value: 'openai' },
+      { key: 'LLM_HERMES_BASE_URL', value: 'http://127.0.0.1:8642/v1' },
+      { key: 'LLM_HERMES_ENABLED', value: 'true' },
+      { key: 'LLM_HERMES_API_KEY', value: '******', rawValueExists: true },
+      { key: 'LLM_HERMES_MODELS', value: 'hermes-agent' },
+    ];
+    const onDirtyChange = vi.fn();
+    const onSaved = vi.fn();
+    const rendered = render(
+      <LLMChannelEditor
+        items={items}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={onSaved}
+        onDirtyChange={onDirtyChange}
+      />,
+    );
+    onSaved.mockImplementation(async () => {
+      rendered.rerender(
+        <LLMChannelEditor
+          items={items}
+          configVersion="v2"
+          maskToken="******"
+          onSaved={onSaved}
+          onDirtyChange={onDirtyChange}
+        />,
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Hermes/i }));
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-hermes-rotated' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('AI 配置已保存')).toBeInTheDocument();
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    });
+    expect(screen.getByLabelText('API Key')).toHaveValue('******');
+    expect(screen.getByLabelText('API Key')).not.toHaveValue('sk-hermes-rotated');
+  });
+
+  it('does not submit YAML-owned runtime aliases when saving a fallback channel', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_FALLBACK_BASE_URL'],
+      warnings: [],
+    });
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'fallback', rawValueExists: false },
+          { key: 'LITELLM_CONFIG', value: '/etc/dsa/litellm.yaml', rawValueExists: false },
+          { key: 'LLM_FALLBACK_PROTOCOL', value: 'openai', rawValueExists: true },
+          { key: 'LLM_FALLBACK_BASE_URL', value: 'https://old.example/v1', rawValueExists: true },
+          { key: 'LLM_FALLBACK_ENABLED', value: 'true', rawValueExists: true },
+          { key: 'LLM_FALLBACK_API_KEY', value: 'sk-fallback', rawValueExists: true },
+          { key: 'LLM_FALLBACK_MODELS', value: 'openai/fallback', rawValueExists: true },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        llmYamlActive
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /fallback/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://new.example/v1' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存渠道配置' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    const keys = update.mock.calls[0][0].items.map((item: { key: string }) => item.key);
+    expect(keys).toContain('LLM_FALLBACK_BASE_URL');
+    expect(keys).not.toContain('LITELLM_MODEL');
+    expect(keys).not.toContain('VISION_MODEL');
+    expect(keys).not.toContain('AGENT_LITELLM_MODEL');
+    expect(keys).not.toContain('LITELLM_FALLBACK_MODELS');
+  });
+
   it('keeps pure non-Hermes route in Agent and Vision runtime selects', () => {
     render(
       <LLMChannelEditor
@@ -391,6 +735,7 @@ describe('LLMChannelEditor', () => {
         ]}
         configVersion="v1"
         maskToken="******"
+        modelProviderPrefixes={['minimax', 'openai']}
         onSaved={() => {}}
       />
     );
@@ -404,7 +749,348 @@ describe('LLMChannelEditor', () => {
     expect(within(visionModelSelect).getByRole('option', { name: 'minimax/MiniMax-M1' })).toBeInTheDocument();
   });
 
-  it('uses DeepSeek V4 defaults when adding the official preset', async () => {
+  it('starts with Modelflare and creates its OpenAI-compatible channel draft', async () => {
+    render(
+      <LLMChannelEditor
+        items={[]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    const providerSelect = screen.getByRole('combobox', { name: '' });
+    expect(providerSelect).toHaveValue('modelflare');
+    expect(within(providerSelect).getAllByRole('option').filter((option) => (
+      (option as HTMLOptionElement).value !== ''
+    ))[0]).toHaveValue('modelflare');
+    fireEvent.click(screen.getByRole('button', { name: '+ 添加渠道' }));
+
+    await screen.findByRole('button', { name: /Modelflare（聚合平台）/i });
+    expect(screen.getByLabelText('渠道名称')).toHaveValue('modelflare');
+    expect(screen.getByLabelText('Base URL')).toHaveValue('https://modelflare.dev/v1');
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('gpt-6.1-sol');
+    expect(screen.getByLabelText('API Key')).toHaveValue('');
+    expect(screen.getByRole('link', { name: 'Modelflare 专属注册' })).toHaveAttribute(
+      'href', 'https://modelflare.dev/sign-up?utm_source=daily_stock_analysis&utm_campaign=app',
+    );
+  });
+
+  it('shows inherited Modelflare models from existing global settings without auto-saving', async () => {
+    render(<LLMChannelEditor items={[
+      { key: 'LLM_CHANNELS', value: 'modelflare' },
+      { key: 'LITELLM_MODEL', value: 'openai/account-model' },
+      { key: 'LITELLM_FALLBACK_MODELS', value: 'openai/fallback-model' },
+    ]} configVersion="v1" maskToken="******" onSaved={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('openai/account-model,openai/fallback-model');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('shows the Modelflare default without requiring a primary model or auto-saving', async () => {
+    render(<LLMChannelEditor items={[
+      { key: 'LLM_CHANNELS', value: 'modelflare' },
+    ]} configVersion="v1" maskToken="******" onSaved={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('openai/gpt-6.1-sol');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('loads MODELFLARE_KEY alone and saves a key edit without persisting inferred defaults', async () => {
+    update.mockResolvedValue({ success: true, configVersion: 'v2', appliedCount: 1,
+      skippedMaskedCount: 0, reloadTriggered: true, updatedKeys: ['MODELFLARE_KEY'], warnings: [] });
+    render(<LLMChannelEditor items={[
+      { key: 'MODELFLARE_KEY', value: 'sk-existing', rawValueExists: true },
+    ]} configVersion="v1" maskToken="******" onSaved={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    expect(screen.getByLabelText('API Key')).toHaveValue('sk-existing');
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('openai/gpt-6.1-sol');
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-new' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].items).toEqual([{ key: 'MODELFLARE_KEY', value: 'sk-new' }]);
+  });
+
+  it('preserves a local channel draft when a generic shorthand key is cleared and re-entered', async () => {
+    const initialItems = [
+      { key: 'LLM_CHANNELS', value: 'modelflare' },
+      { key: 'MODELFLARE_KEY', value: 'sk-existing', rawValueExists: true },
+    ];
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={initialItems}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    const baseUrl = screen.getByLabelText('Base URL');
+    fireEvent.change(baseUrl, { target: { value: 'https://draft.example/v1' } });
+
+    rerender(
+      <LLMChannelEditor
+        items={[
+          { key: 'MODELFLARE_KEY', value: '', rawValueExists: true },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    rerender(
+      <LLMChannelEditor
+        items={[
+          { key: 'MODELFLARE_KEY', value: 'sk-new', rawValueExists: true },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    await waitFor(() => expect(screen.getByLabelText('Base URL')).toHaveValue('https://draft.example/v1'));
+    expect(screen.getByLabelText('API Key')).toHaveValue('sk-new');
+  });
+
+  it('drops an unchanged inferred Modelflare row when its shorthand key is cleared externally', async () => {
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={[{ key: 'MODELFLARE_KEY', value: 'sk-existing', rawValueExists: true }]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: /Modelflare（聚合平台）/i })).toBeInTheDocument();
+    rerender(
+      <LLMChannelEditor
+        items={[{ key: 'MODELFLARE_KEY', value: '', rawValueExists: true }]}
+        configVersion="v2"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /Modelflare（聚合平台）/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('keeps a locally removed channel deleted when another channel draft changes', async () => {
+    const initialItems = [
+      { key: 'LLM_CHANNELS', value: 'modelflare,secondary' },
+      { key: 'MODELFLARE_KEY', value: 'sk-modelflare', rawValueExists: true },
+      { key: 'LLM_MODELFLARE_BASE_URL', value: 'https://modelflare.example/v1' },
+      { key: 'LLM_MODELFLARE_MODELS', value: 'openai/model' },
+      { key: 'LLM_SECONDARY_BASE_URL', value: 'https://secondary.example/v1' },
+      { key: 'LLM_SECONDARY_API_KEY', value: 'sk-secondary', rawValueExists: true },
+      { key: 'LLM_SECONDARY_MODELS', value: 'secondary/model' },
+    ];
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={initialItems}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /secondary/i }));
+    const removeButtons = screen.getAllByRole('button', { name: '✕' });
+    fireEvent.click(removeButtons[removeButtons.length - 1]);
+    expect(screen.queryByRole('button', { name: /secondary/i })).not.toBeInTheDocument();
+
+    rerender(
+      <LLMChannelEditor
+        items={initialItems.map((item) => item.key === 'MODELFLARE_KEY'
+          ? { ...item, value: 'sk-new' }
+          : item)}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /secondary/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not append Modelflare to explicitly declared channels when its shorthand key exists', () => {
+    render(<LLMChannelEditor items={[
+      ...openAiItems, { key: 'MODELFLARE_KEY', value: 'sk-existing' },
+    ]} configVersion="v1" maskToken="******" onSaved={() => {}} />);
+    expect(screen.queryByRole('button', { name: /Modelflare（聚合平台）/i })).not.toBeInTheDocument();
+  });
+
+  it('clears the shorthand key when removing its inferred channel', async () => {
+    const onDraftItemsChange = vi.fn();
+    render(<LLMChannelEditor items={[
+      { key: 'MODELFLARE_KEY', value: 'sk-existing', rawValueExists: true },
+    ]} configVersion="v1" maskToken="******" onSaved={() => {}} onDraftItemsChange={onDraftItemsChange} />);
+    fireEvent.click(screen.getByRole('button', { name: '✕' }));
+    await waitFor(() => expect(lastDraftCall(onDraftItemsChange)).toContainEqual({ key: 'MODELFLARE_KEY', value: '' }));
+  });
+
+  it('clears MODELFLARE_KEY when removing an explicitly declared Modelflare channel', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_CHANNELS', 'MODELFLARE_KEY'],
+      warnings: [],
+    });
+    const initialItems = [
+      { key: 'LLM_CHANNELS', value: 'modelflare' },
+      { key: 'MODELFLARE_KEY', value: 'sk-existing', rawValueExists: true },
+      { key: 'LLM_MODELFLARE_BASE_URL', value: 'https://custom.modelflare.example/v1' },
+      { key: 'LLM_MODELFLARE_MODELS', value: 'openai/model' },
+    ];
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={initialItems}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={async () => {
+          rerender(
+            <LLMChannelEditor
+              items={[
+                { key: 'LLM_CHANNELS', value: '', rawValueExists: true },
+                { key: 'MODELFLARE_KEY', value: '', rawValueExists: true },
+              ]}
+              configVersion="v2"
+              maskToken="******"
+              onSaved={() => {}}
+            />,
+          );
+        }}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    fireEvent.click(screen.getByRole('button', { name: '✕' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => {
+      expect(update).toHaveBeenCalled();
+      expect(update.mock.calls[0][0].items).toContainEqual({ key: 'MODELFLARE_KEY', value: '' });
+      expect(screen.queryByRole('button', { name: /Modelflare（聚合平台）/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not clear a shared Modelflare key when deleting a fallback channel beside active YAML', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LLM_CHANNELS'],
+      warnings: [],
+    });
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'modelflare', rawValueExists: true },
+          { key: 'MODELFLARE_KEY', value: 'sk-shared', rawValueExists: true },
+          { key: 'LITELLM_CONFIG', value: '/etc/dsa/litellm.yaml', rawValueExists: false },
+          { key: 'LLM_MODELFLARE_MODELS', value: 'openai/fallback', rawValueExists: true },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        llmYamlActive
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Modelflare（聚合平台）/i }));
+    fireEvent.click(screen.getByRole('button', { name: '✕' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存渠道配置' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].items).not.toContainEqual({ key: 'MODELFLARE_KEY', value: '' });
+  });
+
+  it('shows the selected sponsor registration link beside the provider selection', () => {
+    render(
+      <LLMChannelEditor
+        items={[]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    const providerSelect = screen.getByRole('combobox', { name: '' });
+    const registrationLink = screen.getByRole('link', { name: '注册 Modelflare' });
+    expect(registrationLink).toHaveAttribute(
+      'href',
+      'https://modelflare.dev/sign-up?utm_source=daily_stock_analysis&utm_campaign=app',
+    );
+    expect(registrationLink).toHaveAttribute('target', '_blank');
+    expect(registrationLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(registrationLink.parentElement).toContainElement(providerSelect);
+
+    fireEvent.change(providerSelect, { target: { value: 'x6ai' } });
+    const x6Registration = screen.getByRole('link', { name: '注册 x6.ai' });
+    expect(x6Registration).toHaveAttribute('href', 'https://console.x6pro.io/register?code=zJ2qSdns');
+    expect(x6Registration).toHaveAttribute('target', '_blank');
+    expect(x6Registration).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(x6Registration.parentElement).toContainElement(providerSelect);
+    expect(screen.queryByRole('link', { name: '注册 Modelflare' })).not.toBeInTheDocument();
+
+    for (const provider of ['anspire', 'aihubmix', 'deepseek', 'custom']) {
+      fireEvent.change(providerSelect, { target: { value: provider } });
+      expect(screen.queryByRole('link', { name: '注册 Modelflare' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: '注册 x6.ai' })).not.toBeInTheDocument();
+    }
+
+    fireEvent.change(providerSelect, { target: { value: 'modelflare' } });
+    expect(screen.getAllByRole('link', { name: '注册 Modelflare' })).toHaveLength(1);
+  });
+
+  it('preserves saved Anspire settings when selecting the new Modelflare preset', async () => {
+    const onDraftItemsChange = vi.fn();
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'anspire' },
+          { key: 'LLM_ANSPIRE_PROTOCOL', value: 'openai' },
+          { key: 'LLM_ANSPIRE_BASE_URL', value: 'https://existing.example.com/v1' },
+          { key: 'LLM_ANSPIRE_ENABLED', value: 'true' },
+          { key: 'LLM_ANSPIRE_API_KEY', value: 'existing-key' },
+          { key: 'LLM_ANSPIRE_MODELS', value: 'existing-model' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        onDraftItemsChange={onDraftItemsChange}
+      />
+    );
+
+    const providerSelect = screen.getByRole('combobox', { name: '' });
+    fireEvent.change(providerSelect, { target: { value: 'anspire' } });
+    expect(screen.queryByRole('link', { name: '注册 Modelflare' })).not.toBeInTheDocument();
+    fireEvent.change(providerSelect, { target: { value: 'modelflare' } });
+    fireEvent.click(screen.getByRole('button', { name: /Anspire Open/i }));
+
+    expect(await screen.findByLabelText('渠道名称')).toHaveValue('anspire');
+    expect(screen.getByLabelText('Base URL')).toHaveValue('https://existing.example.com/v1');
+    expect(screen.getByLabelText('API Key')).toHaveValue('existing-key');
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('existing-model');
+    await waitFor(() => expect(onDraftItemsChange).toHaveBeenLastCalledWith([]));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('uses DeepSeek Flash defaults when adding the official preset', async () => {
     render(
       <LLMChannelEditor
         items={[]}
@@ -419,12 +1105,13 @@ describe('LLMChannelEditor', () => {
 
     await screen.findByRole('button', { name: /DeepSeek 官方/i });
     expect(screen.getByLabelText('Base URL')).toHaveValue('https://api.deepseek.com');
-    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('deepseek-v4-flash,deepseek-v4-pro');
+    expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('deepseek-flash,deepseek-v4-pro');
+    expect(screen.getByText(/推荐使用官方当前模型名 deepseek-flash/i)).toBeInTheDocument();
   });
 
   it.each([
-    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3,MiniMax-M2.7,MiniMax-M2.7-highspeed'],
-    ['volcengine', /火山方舟/i, 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-1-6-251015,doubao-seed-1-6-thinking-251015'],
+    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4'],
+    ['volcengine', /火山方舟/i, 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-seed-2-1-lite-260915,doubao-seed-2-1-pro-260915'],
   ])('uses %s OpenAI-compatible defaults when adding the official preset', async (preset, buttonName, baseUrl, models) => {
     render(
       <LLMChannelEditor
@@ -578,8 +1265,8 @@ describe('LLMChannelEditor', () => {
       'https://api.minimax.io/v1',
     ]);
     expect(screen.getAllByLabelText('模型（逗号分隔）').map((input) => (input as HTMLInputElement).value)).toEqual([
-      'MiniMax-M3,MiniMax-M2.7,MiniMax-M2.7-highspeed',
-      'MiniMax-M3,MiniMax-M2.7,MiniMax-M2.7-highspeed',
+      'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
+      'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4',
     ]);
     expect(screen.getAllByRole('link', { name: 'MiniMax OpenAI API' })).toHaveLength(1);
   });
@@ -619,7 +1306,7 @@ describe('LLMChannelEditor', () => {
         expect.objectContaining({ key: 'LLM_CHANNELS', value: 'minimax' }),
         expect.objectContaining({ key: 'LLM_MINIMAX_PROTOCOL', value: 'openai' }),
         expect.objectContaining({ key: 'LLM_MINIMAX_BASE_URL', value: 'https://api.minimax.io/v1' }),
-        expect.objectContaining({ key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M3,MiniMax-M2.7,MiniMax-M2.7-highspeed' }),
+        expect.objectContaining({ key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M3.1-Flash,MiniMax-M3,MiniMax-M4' }),
       ]),
     );
   });
@@ -1009,6 +1696,7 @@ describe('LLMChannelEditor', () => {
         ]}
         configVersion="v1"
         maskToken="******"
+        modelProviderPrefixes={['cohere', 'openai']}
         onSaved={() => {}}
       />,
     );
@@ -1029,6 +1717,56 @@ describe('LLMChannelEditor', () => {
         expect.objectContaining({ key: 'LITELLM_MODEL', value: 'cohere/command-r-plus' }),
       ]),
     );
+  });
+
+  it('uses backend provider metadata to preserve direct provider routes in runtime selections', async () => {
+    update.mockResolvedValue({
+      success: true,
+      configVersion: 'v2',
+      appliedCount: 1,
+      skippedMaskedCount: 0,
+      reloadTriggered: true,
+      updatedKeys: ['LITELLM_MODEL'],
+      warnings: [],
+    });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'gateway' },
+          { key: 'LLM_GATEWAY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_GATEWAY_BASE_URL', value: 'https://gateway.example.com/v1' },
+          { key: 'LLM_GATEWAY_ENABLED', value: 'true' },
+          { key: 'LLM_GATEWAY_API_KEY', value: 'sk-test' },
+          { key: 'LLM_GATEWAY_MODELS', value: 'xai/grok-beta,deepseek-ai/DeepSeek-V3' },
+          { key: 'LITELLM_MODEL', value: '' },
+          { key: 'AGENT_LITELLM_MODEL', value: '' },
+          { key: 'LITELLM_FALLBACK_MODELS', value: '' },
+          { key: 'VISION_MODEL', value: '' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'xai']}
+        onSaved={() => {}}
+      />,
+    );
+
+    expect(selectOptionValues('\u4e3b\u6a21\u578b')).toEqual(expect.arrayContaining([
+      'xai/grok-beta',
+      'openai/deepseek-ai/DeepSeek-V3',
+    ]));
+    expect(selectOptionValues('\u4e3b\u6a21\u578b')).not.toContain('openai/xai/grok-beta');
+
+    fireEvent.change(screen.getByLabelText('\u4e3b\u6a21\u578b'), {
+      target: { value: 'xai/grok-beta' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /\u4fdd\u5b58 AI \u914d\u7f6e/ }));
+
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].items).toContainEqual({
+      key: 'LITELLM_MODEL',
+      value: 'xai/grok-beta',
+    });
   });
 
   it('sanitizes stale runtime models when enabled channels have no available models', async () => {
@@ -1436,13 +2174,115 @@ describe('LLMChannelEditor', () => {
     );
   });
 
+  it.each([
+    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3', 'deepseek-flash,deepseek-v4-pro', false],
+    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,MiniMax-M3', 'deepseek-flash,deepseek-v4-pro', true],
+    ['minimax', /MiniMax 官方/i, 'https://api.minimax.io/v1', 'MiniMax-M3.1-Flash,my-custom-model', 'MiniMax-M3.1-Flash,my-custom-model', false],
+    ['zhipu', /智谱 GLM/i, 'https://open.bigmodel.cn/api/paas/v4', 'glm-5.3,glm-5.3-flash', 'deepseek-flash,deepseek-v4-pro', true],
+  ])(
+    'handles saved preset %s list (%s) when switching to deepseek (charByChar=%s)',
+    (channelId, buttonName, baseUrl, savedModels, expectedModels, charByChar) => {
+      const upper = channelId.toUpperCase();
+      render(
+        <LLMChannelEditor
+          items={[
+            { key: 'LLM_CHANNELS', value: channelId },
+            { key: `LLM_${upper}_MODELS`, value: savedModels },
+            { key: `LLM_${upper}_BASE_URL`, value: baseUrl },
+            { key: `LLM_${upper}_PROTOCOL`, value: 'openai' },
+          ]}
+          configVersion="v1"
+          maskToken="******"
+          onSaved={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: buttonName }));
+      const nameInput = screen.getByLabelText('渠道名称');
+      if (charByChar) {
+        for (const partial of ['d', 'de', 'dee', 'deep', 'deeps', 'deepse', 'deepsee', 'deepseek']) {
+          fireEvent.change(nameInput, { target: { value: partial } });
+        }
+      } else {
+        fireEvent.change(nameInput, { target: { value: 'deepseek' } });
+      }
+      expect(screen.getByDisplayValue(expectedModels)).toBeInTheDocument();
+      expect(screen.getByDisplayValue('https://api.deepseek.com')).toBeInTheDocument();
+    },
+  );
+
+  it.each([false, true])(
+    'preserves custom channel base URL and models that coincidentally match another preset when renaming (charByChar=%s)',
+    (charByChar) => {
+      render(
+        <LLMChannelEditor
+          items={[
+            { key: 'LLM_CHANNELS', value: 'mini_team' },
+            { key: 'LLM_MINI_TEAM_MODELS', value: 'MiniMax-M3.1-Flash,MiniMax-M3' },
+            { key: 'LLM_MINI_TEAM_BASE_URL', value: 'https://api.minimax.io/v1' },
+            { key: 'LLM_MINI_TEAM_PROTOCOL', value: 'openai' },
+          ]}
+          configVersion="v1"
+          maskToken="******"
+          onSaved={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: /mini_team/i }));
+      const nameInput = screen.getByLabelText('渠道名称');
+      if (charByChar) {
+        for (const partial of ['d', 'de', 'dee', 'deep', 'deeps', 'deepse', 'deepsee', 'deepseek']) {
+          fireEvent.change(nameInput, { target: { value: partial } });
+        }
+      } else {
+        fireEvent.change(nameInput, { target: { value: 'deepseek' } });
+      }
+      expect(screen.getByLabelText('Base URL')).toHaveValue('https://api.minimax.io/v1');
+      expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('MiniMax-M3.1-Flash,MiniMax-M3');
+    },
+  );
+
+  it('keeps saved legacy and custom models while filtering MiniMax discovery recommendations', async () => {
+    discoverLLMChannelModels.mockResolvedValue({
+      success: true,
+      message: 'LLM channel model discovery succeeded',
+      error: null,
+      latencyMs: 80,
+      resolvedProtocol: 'openai',
+      models: ['MiniMax-M2.7', 'MiniMax-M3', 'MiniMax-M3.1-Flash'],
+    });
+    const onDraftItemsChange = vi.fn();
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'minimax' },
+          { key: 'LLM_MINIMAX_PROTOCOL', value: 'openai' },
+          { key: 'LLM_MINIMAX_BASE_URL', value: 'https://api.minimax.io/v1' },
+          { key: 'LLM_MINIMAX_API_KEY', value: 'test-only' },
+          { key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M2.7,custom-model' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        onDraftItemsChange={onDraftItemsChange}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /MiniMax 官方/i }));
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+    await screen.findByLabelText('MiniMax-M3.1-Flash');
+    expect(screen.queryByRole('checkbox', { name: 'MiniMax-M2.7' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('手动模型（逗号分隔）')).toHaveValue('MiniMax-M2.7,custom-model');
+    fireEvent.click(screen.getByLabelText('MiniMax-M3.1-Flash'));
+    await waitFor(() => expect(lastDraftCall(onDraftItemsChange)).toContainEqual({
+      key: 'LLM_MINIMAX_MODELS', value: 'MiniMax-M2.7,custom-model,MiniMax-M3.1-Flash',
+    }));
+  });
+
   it('checks protocol-prefixed selected model when discovery returns bare id', async () => {
     discoverLLMChannelModels.mockResolvedValue({
       success: true,
       message: 'LLM channel model discovery succeeded',
       error: null,
       resolvedProtocol: 'openai',
-      models: ['MiniMax-M1'],
+      models: ['MiniMax-M3'],
       latencyMs: 80,
     });
 
@@ -1454,7 +2294,7 @@ describe('LLMChannelEditor', () => {
           { key: 'LLM_DASHSCOPE_BASE_URL', value: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
           { key: 'LLM_DASHSCOPE_ENABLED', value: 'true' },
           { key: 'LLM_DASHSCOPE_API_KEY', value: 'sk-test' },
-          { key: 'LLM_DASHSCOPE_MODELS', value: 'openai/MiniMax-M1' },
+          { key: 'LLM_DASHSCOPE_MODELS', value: 'openai/MiniMax-M3' },
         ]}
         configVersion="v1"
         maskToken="******"
@@ -1465,7 +2305,7 @@ describe('LLMChannelEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: /通义千问/i }));
     fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
 
-    const checkbox = await screen.findByLabelText('MiniMax-M1');
+    const checkbox = await screen.findByLabelText('MiniMax-M3');
     expect(checkbox).toBeChecked();
 
     fireEvent.click(checkbox);
@@ -1480,7 +2320,7 @@ describe('LLMChannelEditor', () => {
       message: 'LLM channel model discovery succeeded',
       error: null,
       resolvedProtocol: 'openai',
-      models: ['MiniMax-M1'],
+      models: ['MiniMax-M3'],
       latencyMs: 80,
     });
 
@@ -1492,7 +2332,7 @@ describe('LLMChannelEditor', () => {
           { key: 'LLM_DASHSCOPE_BASE_URL', value: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
           { key: 'LLM_DASHSCOPE_ENABLED', value: 'true' },
           { key: 'LLM_DASHSCOPE_API_KEY', value: 'sk-test' },
-          { key: 'LLM_DASHSCOPE_MODELS', value: 'minimax/MiniMax-M1' },
+          { key: 'LLM_DASHSCOPE_MODELS', value: 'minimax/MiniMax-M3' },
         ]}
         configVersion="v1"
         maskToken="******"
@@ -1503,9 +2343,120 @@ describe('LLMChannelEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: /通义千问/i }));
     fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
 
-    const checkbox = await screen.findByLabelText('MiniMax-M1');
+    const checkbox = await screen.findByLabelText('MiniMax-M3');
     expect(checkbox).not.toBeChecked();
-    expect(screen.getByLabelText('手动模型（逗号分隔）')).toHaveValue('minimax/MiniMax-M1');
+    expect(screen.getByLabelText('手动模型（逗号分隔）')).toHaveValue('minimax/MiniMax-M3');
+  });
+
+  it.each([['requesty', 'https://router.eu.requesty.ai/v1', /Requesty/i], ['x6ai', 'https://api.x6.ai/v1', /x6.ai/i]] as const)('keeps the %s gateway route for discovered and hand-typed vendor models', async (channel, baseUrl, label) => {
+    discoverLLMChannelModels.mockResolvedValue({
+      success: true,
+      message: 'LLM channel model discovery succeeded',
+      error: null,
+      resolvedProtocol: 'openai',
+      models: ['openai/openai/gpt-4o-mini', 'openai/anthropic/claude-sonnet-4-6', 'openai/vertex/claude-sonnet-4-5'],
+      latencyMs: 80,
+    });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: channel },
+          { key: `LLM_${channel.toUpperCase()}_PROTOCOL`, value: 'openai' },
+          { key: `LLM_${channel.toUpperCase()}_BASE_URL`, value: baseUrl },
+          { key: `LLM_${channel.toUpperCase()}_ENABLED`, value: 'true' },
+          { key: `LLM_${channel.toUpperCase()}_API_KEY`, value: 'sk-test' },
+          { key: `LLM_${channel.toUpperCase()}_MODELS`, value: 'anthropic/claude-sonnet-4-6' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />
+    );
+
+    expect(selectOptionValues('主模型')).toContain('openai/anthropic/claude-sonnet-4-6');
+    expect(selectOptionValues('主模型')).not.toContain('anthropic/claude-sonnet-4-6');
+
+    fireEvent.click(screen.getByRole('button', { name: label }));
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+
+    const gptCheckbox = await screen.findByLabelText('openai/openai/gpt-4o-mini');
+    expect(gptCheckbox).not.toBeChecked();
+    // Discovered labels equal the runtime route names, so the fallback model list
+    // also renders the selected route; the discovery list comes first.
+    const [claudeCheckbox] = screen.getAllByLabelText('openai/anthropic/claude-sonnet-4-6');
+    expect(claudeCheckbox).toBeChecked();
+
+    fireEvent.click(gptCheckbox);
+    await waitFor(() => {
+      expect(screen.getByLabelText('手动模型（逗号分隔）')).toHaveValue(
+        'anthropic/claude-sonnet-4-6,openai/openai/gpt-4o-mini',
+      );
+    });
+    expect(selectOptionValues('主模型')).toContain('openai/openai/gpt-4o-mini');
+  });
+
+  it.each([
+    ['https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1', 'bedrock/us.amazon.nova-lite-v1:0', ''],
+    ['https://bedrock-mantle.us-east-1.api.aws/v1', 'bedrock_mantle/openai.gpt-5.4', ''],
+    ['https://relay.example/v1', 'bedrock/us.amazon.nova-lite-v1:0', 'openai/'],
+    ['https://relay.example/v1', 'bedrock_mantle/openai.gpt-5.4', 'openai/'],
+  ])('selects the runtime alias at %s for %s', (baseUrl: string, model: string, prefix: string) => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'custom' },
+          { key: 'LLM_CUSTOM_PROTOCOL', value: 'openai' },
+          { key: 'LLM_CUSTOM_BASE_URL', value: baseUrl },
+          { key: 'LLM_CUSTOM_API_KEY', value: 'channel-key' },
+          { key: 'LLM_CUSTOM_MODELS', value: model },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'bedrock', 'bedrock_mantle']}
+        onSaved={() => {}}
+      />
+    );
+
+    expect(selectOptionValues('主模型').filter(Boolean)).toEqual([prefix + model]);
+  });
+
+  it('keeps discovered Mantle aliases when selecting a primary and saving', async () => {
+    const primary = 'bedrock_mantle/openai.gpt-5.4';
+    const fallback = 'bedrock_mantle/openai.gpt-oss-20b';
+    discoverLLMChannelModels.mockResolvedValue({
+      success: true, message: 'OK', resolvedProtocol: 'openai', models: [primary, fallback],
+    });
+    update.mockResolvedValue({
+      success: true, configVersion: 'v2', appliedCount: 1, skippedMaskedCount: 0,
+      reloadTriggered: true, updatedKeys: ['LLM_CUSTOM_MODELS'], warnings: [],
+    });
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'custom' },
+          { key: 'LLM_CUSTOM_PROTOCOL', value: 'openai' },
+          { key: 'LLM_CUSTOM_BASE_URL', value: 'https://bedrock-mantle.us-east-1.api.aws/openai/v1' },
+          { key: 'LLM_CUSTOM_API_KEY', value: 'channel-key' },
+          { key: 'LLM_CUSTOM_MODELS', value: fallback },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'bedrock', 'bedrock_mantle']}
+        onSaved={() => {}}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /自定义渠道/ }));
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+    fireEvent.click(await screen.findByLabelText(primary));
+    expect(selectOptionValues('主模型').filter(Boolean)).toEqual([fallback, primary]);
+    fireEvent.change(screen.getByLabelText('主模型'), { target: { value: primary } });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'LLM_CUSTOM_MODELS', value: `${fallback},${primary}` }),
+      expect.objectContaining({ key: 'LITELLM_MODEL', value: primary }),
+    ]));
   });
 
   it('discovers models and writes selected values back to channel config', async () => {
@@ -1650,9 +2601,9 @@ describe('LLMChannelEditor', () => {
       errorCode: 'request_blocked',
       stage: 'chat_completion',
       retryable: false,
-      details: { reason: 'provider_blocked', model: 'openai/gpt-5.5' },
+      details: { reason: 'provider_blocked', model: 'openai/gpt-6.1-sol' },
       resolvedProtocol: 'openai',
-      resolvedModel: 'openai/gpt-5.5',
+      resolvedModel: 'openai/gpt-6.1-sol',
       latencyMs: null,
     });
 
@@ -1664,7 +2615,7 @@ describe('LLMChannelEditor', () => {
           { key: 'LLM_PROXY_BASE_URL', value: 'https://gateway.example.com/v1' },
           { key: 'LLM_PROXY_ENABLED', value: 'true' },
           { key: 'LLM_PROXY_API_KEY', value: 'secret-key' },
-          { key: 'LLM_PROXY_MODELS', value: 'gpt-5.5,gpt-4o-mini' },
+          { key: 'LLM_PROXY_MODELS', value: 'gpt-6.1-sol,gpt-4o-mini' },
         ]}
         configVersion="v1"
         maskToken="******"
@@ -1676,7 +2627,7 @@ describe('LLMChannelEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
 
     expect(await screen.findByText(/聊天调用 · 请求被拦截/i)).toBeInTheDocument();
-    expect(screen.getByText(/本次测试模型：openai\/gpt-5\.5/i)).toBeInTheDocument();
+    expect(screen.getByText(/本次测试模型：openai\/gpt-6\.1-sol/i)).toBeInTheDocument();
     expect(screen.getByText(/账号风控、地域限制、模型权限/i)).toBeInTheDocument();
     expect(screen.queryByText(/Base URL、代理、TLS/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/调整模型顺序或移除不可用模型/i)).not.toBeInTheDocument();
@@ -2110,5 +3061,695 @@ describe('LLMChannelEditor', () => {
       expect(screen.getByLabelText('模型（逗号分隔）')).toHaveValue('qwen-old');
       expect(screen.queryByLabelText('stale-openai')).not.toBeInTheDocument();
     });
+  });
+
+  it('keeps remaining channel test and expanded state isolated when another channel is deleted', async () => {
+    let resolveOpenAITest!: (value: unknown) => void;
+    const pendingOpenAITest = new Promise((resolve) => {
+      resolveOpenAITest = resolve;
+    });
+
+    testLLMChannel
+      .mockImplementationOnce(() => pendingOpenAITest)
+      .mockResolvedValueOnce({
+        success: true,
+        resolvedModel: 'qwen-max',
+        latencyMs: 42,
+      });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'openai,dashscope' },
+          { key: 'LLM_OPENAI_PROTOCOL', value: 'openai' },
+          { key: 'LLM_OPENAI_BASE_URL', value: 'https://api.openai.com/v1' },
+          { key: 'LLM_OPENAI_ENABLED', value: 'true' },
+          { key: 'LLM_OPENAI_API_KEY', value: 'sk-openai' },
+          { key: 'LLM_OPENAI_MODELS', value: 'gpt-4o' },
+          { key: 'LLM_DASHSCOPE_PROTOCOL', value: 'openai' },
+          { key: 'LLM_DASHSCOPE_BASE_URL', value: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+          { key: 'LLM_DASHSCOPE_ENABLED', value: 'true' },
+          { key: 'LLM_DASHSCOPE_API_KEY', value: 'sk-dash' },
+          { key: 'LLM_DASHSCOPE_MODELS', value: 'qwen-max' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    const openaiHeader = screen.getByRole('button', { name: /OpenAI 官方/i });
+    const dashHeader = screen.getByRole('button', { name: /通义千问/i });
+    fireEvent.click(openaiHeader);
+    fireEvent.click(dashHeader);
+
+    const testButtons = screen.getAllByRole('button', { name: '测试连接' });
+    expect(testButtons).toHaveLength(2);
+
+    fireEvent.click(testButtons[0]);
+    fireEvent.click(testButtons[1]);
+
+    expect(await screen.findByText('连接成功 · qwen-max · 42 ms')).toBeInTheDocument();
+
+    fireEvent.click(within(openaiHeader).getByRole('button', { name: '✕' }));
+
+    expect(screen.queryByRole('button', { name: /OpenAI 官方/i })).not.toBeInTheDocument();
+    expect(screen.getByText('连接成功 · qwen-max · 42 ms')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '测试连接' })).toHaveLength(1);
+
+    resolveOpenAITest({
+      success: false,
+      message: 'openai timed out',
+      errorCode: 'timeout',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('连接成功 · qwen-max · 42 ms')).toBeInTheDocument();
+      expect(screen.queryByText(/openai timed out/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('连接失败')).not.toBeInTheDocument();
+    });
+  });
+
+  it('ignores stale testLLMChannel settlement after editing a channel', async () => {
+    let resolvePendingTest!: (value: unknown) => void;
+    const pendingTest = new Promise((resolve) => {
+      resolvePendingTest = resolve;
+    });
+
+    testLLMChannel.mockImplementationOnce(() => pendingTest);
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'deepseek' },
+          { key: 'LLM_DEEPSEEK_PROTOCOL', value: 'deepseek' },
+          { key: 'LLM_DEEPSEEK_BASE_URL', value: 'https://api.deepseek.com/v1' },
+          { key: 'LLM_DEEPSEEK_ENABLED', value: 'true' },
+          { key: 'LLM_DEEPSEEK_API_KEY', value: 'sk-ds' },
+          { key: 'LLM_DEEPSEEK_MODELS', value: 'deepseek-chat' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /DeepSeek 官方/i }));
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+    expect(screen.getByRole('button', { name: '测试中...' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'https://proxy.example.com/v1' },
+    });
+
+    expect(screen.queryByText('测试中...')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '测试连接' })).toBeInTheDocument();
+
+    resolvePendingTest({
+      success: true,
+      resolvedModel: 'stale-deepseek',
+      latencyMs: 12,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/stale-deepseek/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('连接正常')).not.toBeInTheDocument();
+    });
+  });
+
+  it('preserves existing channels test and discovery states when adding a channel', async () => {
+    testLLMChannel.mockResolvedValueOnce({
+      success: true,
+      resolvedModel: 'deepseek-chat',
+      latencyMs: 33,
+    });
+    discoverLLMChannelModels.mockResolvedValueOnce({
+      success: true,
+      models: ['deepseek-chat', 'deepseek-reasoner'],
+      latencyMs: 44,
+    });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'deepseek' },
+          { key: 'LLM_DEEPSEEK_PROTOCOL', value: 'deepseek' },
+          { key: 'LLM_DEEPSEEK_BASE_URL', value: 'https://api.deepseek.com/v1' },
+          { key: 'LLM_DEEPSEEK_ENABLED', value: 'true' },
+          { key: 'LLM_DEEPSEEK_API_KEY', value: 'sk-ds' },
+          { key: 'LLM_DEEPSEEK_MODELS', value: 'deepseek-chat' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /DeepSeek 官方/i }));
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+
+    expect(await screen.findByText('连接成功 · deepseek-chat · 33 ms')).toBeInTheDocument();
+    expect(await screen.findByText('已获取 2 个模型 · 44 ms')).toBeInTheDocument();
+
+    const presetSelect = screen.getAllByRole('combobox').find((element) => (
+      Array.from((element as HTMLSelectElement).options).some((option) => option.value === 'minimax')
+    ));
+    expect(presetSelect).toBeDefined();
+    fireEvent.change(presetSelect!, { target: { value: 'minimax' } });
+    fireEvent.click(screen.getByRole('button', { name: '+ 添加渠道' }));
+
+    await screen.findByRole('button', { name: /MiniMax 官方/i });
+    expect(screen.getByText('连接成功 · deepseek-chat · 33 ms')).toBeInTheDocument();
+    expect(screen.getByText('已获取 2 个模型 · 44 ms')).toBeInTheDocument();
+    expect(screen.getByLabelText('deepseek-reasoner')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '测试连接' })).toHaveLength(2);
+    expect(screen.getAllByLabelText('Base URL').map((input) => (input as HTMLInputElement).value)).toEqual([
+      'https://api.deepseek.com/v1',
+      'https://api.minimax.io/v1',
+    ]);
+  });
+
+  it('guards concurrent save re-entry and ignores post-unmount async settlements', async () => {
+    let resolveSave!: (value: unknown) => void;
+    let resolveTest!: (value: unknown) => void;
+    let rejectDiscovery!: (reason?: unknown) => void;
+    const pendingSave = new Promise((resolve) => {
+      resolveSave = resolve;
+    });
+    const pendingTest = new Promise((resolve) => {
+      resolveTest = resolve;
+    });
+    const pendingDiscovery = new Promise((_resolve, reject) => {
+      rejectDiscovery = reject;
+    });
+
+    update.mockImplementationOnce(() => pendingSave);
+    testLLMChannel.mockImplementationOnce(() => pendingTest);
+    discoverLLMChannelModels.mockImplementationOnce(() => pendingDiscovery);
+
+    const onSaved = vi.fn();
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const { unmount } = render(
+        <LLMChannelEditor
+          items={[
+            { key: 'LLM_CHANNELS', value: 'deepseek' },
+            { key: 'LLM_DEEPSEEK_PROTOCOL', value: 'deepseek' },
+            { key: 'LLM_DEEPSEEK_BASE_URL', value: 'https://api.deepseek.com/v1' },
+            { key: 'LLM_DEEPSEEK_ENABLED', value: 'true' },
+            { key: 'LLM_DEEPSEEK_API_KEY', value: 'sk-ds' },
+            { key: 'LLM_DEEPSEEK_MODELS', value: 'deepseek-chat' },
+          ]}
+          configVersion="v1"
+          maskToken="******"
+          onSaved={onSaved}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /DeepSeek 官方/i }));
+      fireEvent.change(screen.getByLabelText('模型（逗号分隔）'), {
+        target: { value: 'deepseek-chat,deepseek-reasoner' },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+      fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+
+      const saveButton = screen.getByRole('button', { name: '保存 AI 配置' });
+      fireEvent.click(saveButton);
+      fireEvent.click(saveButton);
+
+      expect(update).toHaveBeenCalledTimes(1);
+
+      unmount();
+
+      await act(async () => {
+        resolveSave({
+          success: true,
+          configVersion: 'v2',
+          appliedCount: 1,
+          skippedMaskedCount: 0,
+          reloadTriggered: true,
+          updatedKeys: ['LLM_DEEPSEEK_MODELS'],
+          warnings: [],
+        });
+        resolveTest({
+          success: true,
+          resolvedModel: 'deepseek-chat',
+          latencyMs: 10,
+        });
+        rejectDiscovery(new Error('network aborted after unmount'));
+        await Promise.resolve();
+      });
+
+      expect(onSaved).toHaveBeenCalledTimes(1);
+      expect(onSaved).toHaveBeenCalledWith(expect.arrayContaining([
+        expect.objectContaining({ key: 'LLM_CHANNELS', value: 'deepseek' }),
+      ]));
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  describe('localization (EN)', () => {
+    afterEach(() => {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+      document.documentElement.lang = '';
+    });
+
+    it('renders channel manager, expanded provider metadata, runtime parameters, and async results in English without CJK leakage', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+      const cjkPattern = /[\u4e00-\u9fff]/;
+
+      testLLMChannel
+        .mockResolvedValueOnce({
+          success: true,
+          resolvedModel: 'gpt-6.1-sol',
+          latencyMs: 42,
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          stage: 'chat_completion',
+          errorCode: 'model_not_found',
+          message: 'Access denied',
+          details: { reason: 'model_access_denied', model: 'gpt-6.1-sol' },
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          capabilityResults: {
+            json: { status: 'passed', message: 'JSON ok' },
+            tools: { status: 'failed', message: 'Tools unsupported', errorCode: 'capability_unsupported', details: { reason: 'capability_unsupported' } },
+          },
+        });
+      discoverLLMChannelModels
+        .mockResolvedValueOnce({
+          success: true,
+          models: ['gpt-6.1-sol', 'gpt-6.1-terra'],
+          latencyMs: 18,
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          stage: 'model_discovery',
+          errorCode: 'format_error',
+          message: 'Bad JSON payload',
+        });
+
+      const { container } = render(
+        <UiLanguageProvider>
+          <LLMChannelEditor
+            items={[
+              { key: 'LLM_CHANNELS', value: 'modelflare' },
+              { key: 'LLM_MODELFLARE_PROTOCOL', value: 'openai' },
+              { key: 'LLM_MODELFLARE_API_SURFACE', value: 'chat_completions' },
+              { key: 'LLM_MODELFLARE_BASE_URL', value: 'https://modelflare.dev/v1' },
+              { key: 'LLM_MODELFLARE_ENABLED', value: 'true' },
+              { key: 'LLM_MODELFLARE_API_KEY', value: 'sk-mf-test' },
+              { key: 'LLM_MODELFLARE_MODELS', value: 'gpt-6.1-sol' },
+              { key: 'LITELLM_MODEL', value: 'openai/gpt-6.1-sol' },
+            ]}
+            configVersion="v1"
+            maskToken="******"
+            onSaved={() => {}}
+          />
+        </UiLanguageProvider>
+      );
+
+      expect(screen.getByText('AI Model Configuration')).toBeInTheDocument();
+      expect(screen.getByText('Channel Manager')).toBeInTheDocument();
+      expect(screen.getByText('Quick Add Channel')).toBeInTheDocument();
+      expect(screen.getByText('1 channel')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '+ Add Channel' })).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Sign up for Modelflare' })).toBeInTheDocument();
+      expect(screen.getByText('Channels')).toBeInTheDocument();
+      expect(screen.getByText('1/1 enabled')).toBeInTheDocument();
+      expect(screen.getByText('1 model configured')).toBeInTheDocument();
+      expect(screen.getByText('Runtime Parameters')).toBeInTheDocument();
+      expect(screen.getByLabelText('Primary Model')).toBeInTheDocument();
+      expect(screen.getByLabelText('Agent Primary Model')).toBeInTheDocument();
+      expect(screen.getByText('Fallback Models')).toBeInTheDocument();
+      expect(screen.getByLabelText('Vision Model')).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'Auto (use first available model)' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Save AI Config' })).toBeInTheDocument();
+      expect(screen.getByText('No unsaved changes')).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+
+      // Expand Modelflare row
+      fireEvent.click(screen.getByRole('button', { name: /Modelflare \(Aggregator\)/i }));
+      expect(await screen.findByLabelText('Channel Name')).toBeInTheDocument();
+      expect(screen.getByLabelText('Protocol')).toBeInTheDocument();
+      expect(screen.getByLabelText('API Surface')).toBeInTheDocument();
+      expect(screen.getByLabelText('Base URL')).toBeInTheDocument();
+      expect(screen.getByLabelText('API Key')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Fetch Models' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Test Connection' })).toBeInTheDocument();
+      expect(screen.getByText('Runtime Capability Checks (Optional)')).toBeInTheDocument();
+      expect(screen.getByText('Config Reference')).toBeInTheDocument();
+      expect(screen.getByText('Modelflare Exclusive Sign-up')).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+
+      // Test connection success & failure
+      fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+      expect(await screen.findByText('Connected · gpt-6.1-sol · 42 ms')).toBeInTheDocument();
+      expect(screen.getByText('Basic connectivity test uses the first model in the list: gpt-6.1-sol')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+      expect(await screen.findByText('Chat Completion · Model Unavailable: Access denied')).toBeInTheDocument();
+      expect(screen.getByText(/Tested model: gpt-6\.1-sol\./)).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+
+      // Fetch models success & error
+      fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }));
+      expect(await screen.findByText('Fetched 2 models · 18 ms')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }));
+      expect(await screen.findByText('Model Discovery · Format Error: Bad JSON payload')).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+
+      // Capability check
+      fireEvent.click(screen.getByLabelText('JSON'));
+      fireEvent.click(screen.getByLabelText('Tools'));
+      fireEvent.click(screen.getByRole('button', { name: 'Check Capabilities' }));
+      expect(await screen.findByText('Capability checks complete: 1 passed / 1 failed / 0 skipped')).toBeInTheDocument();
+      expect(screen.getByText('JSON Passed')).toBeInTheDocument();
+      expect(screen.getByText('Tools Failed')).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+
+      // Empty channel name validation error
+      fireEvent.change(screen.getByLabelText('Channel Name'), { target: { value: '' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save AI Config' }));
+      expect(await screen.findByText('Channel name cannot be empty and may only contain lowercase letters, numbers, or underscores.')).toBeInTheDocument();
+      expect(container.textContent).not.toMatch(cjkPattern);
+    });
+
+    it('re-localizes in-flight and settled channel async results when UI language switches', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+      const cjkPattern = /[\u4e00-\u9fff]/;
+
+      let resolveTest!: (v: unknown) => void;
+      let resolveDiscover!: (v: unknown) => void;
+      let resolveCap!: (v: unknown) => void;
+      let resolveSave!: (v: unknown) => void;
+      testLLMChannel
+        .mockImplementationOnce(() => new Promise((r) => { resolveTest = r; }))
+        .mockImplementationOnce(() => new Promise((r) => { resolveCap = r; }));
+      discoverLLMChannelModels.mockImplementationOnce(() => new Promise((r) => { resolveDiscover = r; }));
+      update.mockImplementationOnce(() => new Promise((r) => { resolveSave = r; }));
+
+      render(
+        <UiLanguageProvider>
+          <UiLanguageToggle />
+          <div data-testid="channel-editor-surface">
+            <LLMChannelEditor
+              items={[
+                { key: 'LLM_CHANNELS', value: 'modelflare' },
+                { key: 'LLM_MODELFLARE_PROTOCOL', value: 'openai' },
+                { key: 'LLM_MODELFLARE_API_SURFACE', value: 'chat_completions' },
+                { key: 'LLM_MODELFLARE_BASE_URL', value: 'https://modelflare.dev/v1' },
+                { key: 'LLM_MODELFLARE_ENABLED', value: 'true' },
+                { key: 'LLM_MODELFLARE_API_KEY', value: 'sk-mf-test' },
+                { key: 'LLM_MODELFLARE_MODELS', value: 'gpt-6.1-sol' },
+                { key: 'LITELLM_MODEL', value: 'openai/gpt-6.1-sol' },
+              ]}
+              configVersion="v1"
+              maskToken="******"
+              onSaved={() => {}}
+            />
+          </div>
+        </UiLanguageProvider>
+      );
+
+      // Expand row in ZH, modify temperature so Save button enables, then start all 4 async requests in ZH
+      fireEvent.click(screen.getByRole('button', { name: /Modelflare（聚合平台）/i }));
+      fireEvent.change(screen.getByRole('slider'), { target: { value: '0.5' } });
+      fireEvent.click(await screen.findByRole('button', { name: '测试连接' }));
+      fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+      fireEvent.click(screen.getByLabelText('JSON'));
+      fireEvent.click(screen.getByRole('button', { name: '检测能力' }));
+      fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+      // Switch to EN while all 4 requests are still in flight -> loading labels update live to EN
+      fireEvent.click(screen.getByRole('button', { name: '切换界面语言' }));
+      expect(await screen.findByText('Fetching model list...')).toBeInTheDocument();
+      expect(screen.getByText('Checking runtime capabilities...')).toBeInTheDocument();
+      expect(screen.getByText('Testing')).toBeInTheDocument();
+
+      // Resolve all 4 requests -> results must render cleanly in EN without ZH leakage
+      await act(async () => {
+        resolveTest({ success: true, resolvedModel: 'gpt-6.1-sol', latencyMs: 42 });
+        resolveDiscover({ success: true, models: ['gpt-6.1-sol', 'gpt-6.1-terra'], latencyMs: 18 });
+        resolveCap({
+          success: true,
+          capabilityResults: {
+            json: { status: 'passed', message: 'JSON ok' },
+          },
+        });
+        resolveSave({ warnings: [] });
+      });
+
+      expect(await screen.findByText('Connected · gpt-6.1-sol · 42 ms')).toBeInTheDocument();
+      expect(screen.getByText('Fetched 2 models · 18 ms')).toBeInTheDocument();
+      expect(screen.getByText('Capability checks complete: 1 passed / 0 failed / 0 skipped')).toBeInTheDocument();
+      expect(screen.getByText('AI configuration saved')).toBeInTheDocument();
+      expect(screen.getByTestId('channel-editor-surface').textContent).not.toMatch(cjkPattern);
+
+      // Switch back to ZH after completion -> all 4 settled results must re-render in ZH
+      fireEvent.click(screen.getByRole('button', { name: 'Switch UI language' }));
+      expect(await screen.findByText('连接成功 · gpt-6.1-sol · 42 ms')).toBeInTheDocument();
+      expect(screen.getByText('已获取 2 个模型 · 18 ms')).toBeInTheDocument();
+      expect(screen.getByText('能力检测完成：1 通过 / 0 失败 / 0 跳过')).toBeInTheDocument();
+      expect(screen.getByText('AI 配置已保存')).toBeInTheDocument();
+    });
+  });
+
+  it('clears settled capability summary, hint, and badges when editing Base URL', async () => {
+    testLLMChannel.mockResolvedValueOnce({
+      success: true,
+      message: 'LLM channel test succeeded',
+      error: null,
+      errorCode: null,
+      stage: 'chat_completion',
+      retryable: false,
+      details: {},
+      resolvedProtocol: 'openai',
+      resolvedModel: 'openai/gpt-4o-mini',
+      latencyMs: 80,
+      capabilityResults: {
+        json: {
+          status: 'passed',
+          message: 'JSON output capability check passed',
+          errorCode: null,
+          stage: 'capability_json',
+          retryable: false,
+          details: { reason: 'json_valid' },
+        },
+        tools: {
+          status: 'failed',
+          message: 'LLM channel does not support tools capability',
+          errorCode: 'capability_unsupported',
+          stage: 'capability_tools',
+          retryable: false,
+          details: { reason: 'capability_unsupported' },
+        },
+      },
+    });
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'openai' },
+          { key: 'LLM_OPENAI_PROTOCOL', value: 'openai' },
+          { key: 'LLM_OPENAI_BASE_URL', value: 'https://api.openai.com/v1' },
+          { key: 'LLM_OPENAI_ENABLED', value: 'true' },
+          { key: 'LLM_OPENAI_API_KEY', value: 'secret-key' },
+          { key: 'LLM_OPENAI_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI 官方/i }));
+    fireEvent.click(screen.getByLabelText('JSON'));
+    fireEvent.click(screen.getByLabelText('Tools'));
+    fireEvent.click(screen.getByRole('button', { name: '检测能力' }));
+
+    expect(await screen.findByText(/能力检测完成：1 通过 \/ 1 失败 \/ 0 跳过/i)).toBeInTheDocument();
+    expect(screen.getByText('JSON 通过')).toBeInTheDocument();
+    expect(screen.getByText('Tools 失败')).toBeInTheDocument();
+    expect(screen.getByText(/当前模型或兼容层不支持该能力/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'https://proxy.example.com/v1' },
+    });
+
+    expect(screen.queryByText(/能力检测完成：/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('JSON 通过')).not.toBeInTheDocument();
+    expect(screen.queryByText('Tools 失败')).not.toBeInTheDocument();
+    expect(screen.queryByText(/当前模型或兼容层不支持该能力/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText('JSON')).toBeChecked();
+    expect(screen.getByLabelText('Tools')).toBeChecked();
+  });
+
+  it('clears in-flight capability check loading text and ignores late response when editing models', async () => {
+    let resolveCheck!: (value: Awaited<ReturnType<typeof testLLMChannel>>) => void;
+    testLLMChannel.mockImplementationOnce(
+      () => new Promise<Awaited<ReturnType<typeof testLLMChannel>>>((resolve) => {
+        resolveCheck = resolve;
+      }),
+    );
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'openai' },
+          { key: 'LLM_OPENAI_PROTOCOL', value: 'openai' },
+          { key: 'LLM_OPENAI_BASE_URL', value: 'https://api.openai.com/v1' },
+          { key: 'LLM_OPENAI_ENABLED', value: 'true' },
+          { key: 'LLM_OPENAI_API_KEY', value: 'secret-key' },
+          { key: 'LLM_OPENAI_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI 官方/i }));
+    fireEvent.click(screen.getByLabelText('JSON'));
+    fireEvent.click(screen.getByRole('button', { name: '检测能力' }));
+
+    expect(screen.getByText('正在检测运行时能力...')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('模型（逗号分隔）'), {
+      target: { value: 'gpt-4o-mini,gpt-4.1-mini' },
+    });
+
+    expect(screen.queryByText('正在检测运行时能力...')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveCheck({
+        success: true,
+        message: 'LLM channel test succeeded',
+        error: null,
+        errorCode: null,
+        stage: 'chat_completion',
+        retryable: false,
+        details: {},
+        resolvedProtocol: 'openai',
+        resolvedModel: 'openai/gpt-4o-mini',
+        latencyMs: 50,
+        capabilityResults: {
+          json: {
+            status: 'passed',
+            message: 'JSON output capability check passed',
+            errorCode: null,
+            stage: 'capability_json',
+            retryable: false,
+            details: { reason: 'json_valid' },
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText(/能力检测完成：/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('JSON 通过')).not.toBeInTheDocument();
+  });
+
+  it('preserves pre-sanitization runtime model selections when card save fails', async () => {
+    update.mockRejectedValueOnce(new Error('Validation failed on server'));
+
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary,backup' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini,gpt-4.1-mini' },
+          { key: 'LLM_BACKUP_PROTOCOL', value: 'anthropic' },
+          { key: 'LLM_BACKUP_BASE_URL', value: '' },
+          { key: 'LLM_BACKUP_ENABLED', value: 'true' },
+          { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup' },
+          { key: 'LLM_BACKUP_MODELS', value: 'claude-sonnet-4' },
+          { key: 'LITELLM_MODEL', value: 'openai/gpt-4o-mini' },
+          { key: 'LITELLM_FALLBACK_MODELS', value: 'openai/gpt-4.1-mini' },
+          { key: 'AGENT_LITELLM_MODEL', value: '' },
+          { key: 'VISION_MODEL', value: '' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+      />,
+    );
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    // First checkbox enables/disables the primary channel.
+    fireEvent.click(checkboxes[0]);
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+
+    // Re-enable primary channel after save failure: original runtime selections must still be intact.
+    fireEvent.click(screen.getAllByRole('checkbox')[0]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    });
+    const fallbackCheckbox = screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement;
+    expect(fallbackCheckbox.checked).toBe(true);
+  });
+
+  it('expands and displays server validation issues passed from unified SettingsPage save', async () => {
+    const { rerender } = render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        externalValidationIssues={[]}
+      />,
+    );
+
+    // Collapse the editor first.
+    fireEvent.click(screen.getByRole('button', { name: /AI 模型配置/i }));
+    expect(screen.queryByRole('button', { name: '保存 AI 配置' })).not.toBeInTheDocument();
+
+    rerender(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'primary' },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai' },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1' },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true' },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary' },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini' },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        onSaved={() => {}}
+        externalValidationIssues={[
+          {
+            key: 'LLM_CHANNELS',
+            code: 'duplicate_channel_name',
+            message: "LLM channel 'primary' is declared more than once",
+            severity: 'error',
+          },
+        ]}
+      />,
+    );
+
+    expect(await screen.findByText('服务端渠道配置校验未通过')).toBeInTheDocument();
+    expect(screen.getByText(/LLM_CHANNELS: LLM channel 'primary' is declared more than once/)).toBeInTheDocument();
   });
 });

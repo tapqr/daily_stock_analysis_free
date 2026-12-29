@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from datetime import datetime
 from typing import Optional, Tuple
 from urllib.parse import unquote, urlparse, urlunparse
@@ -11,9 +13,17 @@ from urllib.parse import unquote, urlparse, urlunparse
 import requests
 
 from src.config import Config
+from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
+
+# ntfy's default message-size-limit is 4096 bytes: a longer message is turned into an
+# attachment instead of text, and a JSON body above twice that limit is rejected with
+# HTTP 413. The per-message budget leaves room for the page marker and keeps the body
+# under 8192 bytes even if every byte needs a JSON escape.
+NTFY_MESSAGE_MAX_BYTES = 3900
 
 
 def resolve_ntfy_endpoint(ntfy_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
@@ -22,7 +32,11 @@ def resolve_ntfy_endpoint(ntfy_url: Optional[str]) -> Tuple[Optional[str], Optio
     if not raw_url:
         return None, None
 
-    parsed = urlparse(raw_url)
+    try:
+        parsed = urlparse(raw_url)
+        _ = parsed.port
+    except ValueError:
+        return None, None
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None, None
 
@@ -70,17 +84,18 @@ class NtfySender:
     ) -> bool:
         """Publish a notification to ntfy using a JSON body with UTF-8 text."""
         if not self._is_ntfy_configured():
-            logger.warning("ntfy URL 未配置，跳过推送")
+            logger.warning("ntfy URL not configured, skipping notification")
             return False
 
         server_url, topic = self._resolve_ntfy_endpoint()
         if not server_url or not topic:
-            logger.error("NTFY_URL 必须是包含 topic path 的完整 endpoint，例如 https://ntfy.sh/my-topic")
+            logger.error("NTFY_URL must be a full endpoint including the topic path, e.g. https://ntfy.sh/my-topic")
             return False
 
         if title is None:
             date_str = datetime.now().strftime("%Y-%m-%d")
             title = f"📈 股票分析报告 - {date_str}"
+        sanitized_content = strip_hidden_markdown_metadata(content).strip()
 
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -90,36 +105,88 @@ class NtfySender:
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
+        chunks = [sanitized_content]
+        if len(sanitized_content.encode("utf-8")) > NTFY_MESSAGE_MAX_BYTES:
+            chunks = chunk_content_by_max_bytes(
+                sanitized_content,
+                NTFY_MESSAGE_MAX_BYTES,
+                add_page_marker=True,
+            )
+        total_chunks = len(chunks)
+        if total_chunks > 1:
+            logger.info("ntfy message exceeds length limit, sending in %s chunks", total_chunks)
+
+        success_count = 0
+        for index, chunk in enumerate(chunks):
+            chunk_title = f"{title} ({index + 1}/{total_chunks})" if total_chunks > 1 else title
+            if self._publish_ntfy_message(
+                server_url,
+                topic,
+                chunk,
+                chunk_title,
+                headers,
+                timeout_seconds=timeout_seconds,
+            ):
+                success_count += 1
+            elif total_chunks > 1:
+                logger.error("ntfy chunk %s/%s send failed", index + 1, total_chunks)
+
+            # 批次间隔，避免连续发布触发限流
+            if index < total_chunks - 1:
+                time.sleep(1)
+
+        return success_count == total_chunks
+
+    def _publish_ntfy_message(
+        self,
+        server_url: str,
+        topic: str,
+        message: str,
+        title: str,
+        headers: dict,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> bool:
+        """Publish one ntfy message; the body is sent as raw UTF-8 JSON to stay within the size limit."""
         payload = {
             "topic": topic,
             "title": title,
-            "message": content,
+            "message": message,
             "markdown": True,
         }
 
         try:
             response = requests.post(
                 server_url,
-                json=payload,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers=headers,
                 timeout=timeout_seconds or 10,
                 verify=self._webhook_verify_ssl,
             )
             if 200 <= response.status_code < 300:
-                logger.info("ntfy 消息发送成功")
+                logger.info("ntfy message sent successfully")
                 return True
 
-            logger.error("ntfy 请求失败: HTTP %s", response.status_code)
-            logger.debug("ntfy 响应内容: %s", response.text)
+            logger.error("ntfy request failed: HTTP %s", response.status_code)
+            logger.debug(
+                "ntfy response body: %s",
+                sanitize_webhook_log_text(
+                    server_url,
+                    response.text,
+                    response=response,
+                    extra_secrets=(topic, self._ntfy_url, self._ntfy_token),
+                    max_len=300,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
-            logger.error("发送 ntfy 消息失败: 请求超时")
+            logger.error("Failed to send ntfy message: request timed out")
             return False
         except requests.exceptions.RequestException as exc:
-            logger.error("发送 ntfy 消息失败: 网络请求异常")
-            logger.debug("ntfy 请求异常类型: %s", type(exc).__name__)
+            logger.error("Failed to send ntfy message: network request error")
+            logger.debug("ntfy request exception type: %s", type(exc).__name__)
             return False
         except Exception as exc:
-            logger.error("发送 ntfy 消息失败: 未知异常")
-            logger.debug("ntfy 未知异常类型: %s", type(exc).__name__)
+            logger.error("Failed to send ntfy message: unknown error")
+            logger.debug("ntfy unknown exception type: %s", type(exc).__name__)
             return False

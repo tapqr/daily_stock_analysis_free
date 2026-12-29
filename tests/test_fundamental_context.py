@@ -16,6 +16,7 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from data_provider.base import DataFetcherManager
+from src.analyzer import AnalysisResult, stabilize_decision_with_structure
 
 
 class _DummyFetcher:
@@ -39,6 +40,82 @@ class _DummyBoardFetcher:
 
 
 class TestFundamentalContext(unittest.TestCase):
+    def test_supplied_quote_is_reused_across_markets(self) -> None:
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=1.0,
+            fundamental_fetch_timeout_seconds=1.0,
+            fundamental_retry_max=1,
+        )
+        quote = SimpleNamespace(pe_ratio=12, pb_ratio=0, total_mv=100, circ_mv=80)
+        bundle = {"status": "not_supported", "growth": {}, "earnings": {}}
+        block = {"status": "not_supported", "data": {}, "source_chain": [], "errors": []}
+        for code in ("600519", "AAPL", "HK00700"):
+            for supplied in (quote, None):
+                with self.subTest(code=code, quote=supplied):
+                    manager = DataFetcherManager(fetchers=[])
+                    with patch("src.config.get_config", return_value=cfg), \
+                            patch.object(manager, "get_realtime_quote") as fetch_quote, \
+                            patch.object(manager._fundamental_adapter, "get_fundamental_bundle", return_value=bundle), \
+                            patch.object(manager, "_fetch_offshore_fundamental_bundle",
+                                         return_value=(bundle, None, 0, "yfinance")), \
+                            patch.object(manager, "get_capital_flow_context", return_value=block) as flow, \
+                            patch.object(manager, "get_dragon_tiger_context", return_value=block), \
+                            patch.object(manager, "get_board_context", return_value=block):
+                        ctx = manager.get_fundamental_context(code, realtime_quote=supplied)
+                    fetch_quote.assert_not_called()
+                    self.assertEqual(ctx["valuation"]["data"]["pe_ratio"], 12 if supplied else None)
+                    self.assertEqual(ctx["valuation"]["data"]["pb_ratio"], 0 if supplied else None)
+                    if code == "600519":
+                        self.assertGreater(flow.call_args.kwargs["budget_seconds"], 0)
+
+    def test_slow_duplicate_quote_can_exhaust_budget_but_reuse_preserves_flow(self) -> None:
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=1.0, fundamental_fetch_timeout_seconds=1.0,
+            fundamental_retry_max=1,
+        )
+        budgets = []
+        bundle = {"status": "not_supported", "growth": {}, "earnings": {}}
+        block = {"status": "not_supported", "data": {}, "source_chain": [], "errors": []}
+        for reuse in (False, True):
+            manager = DataFetcherManager(fetchers=[])
+            run = manager._run_with_retry
+
+            def timed_run(fn, timeout, label, **kwargs):
+                if label == "fundamental_valuation":
+                    return None, "fundamental_valuation timeout", 1000
+                return run(fn, timeout, label, **kwargs)
+
+            with patch("src.config.get_config", return_value=cfg), \
+                    patch.object(manager, "_run_with_retry", side_effect=timed_run), \
+                    patch.object(manager._fundamental_adapter, "get_fundamental_bundle", return_value=bundle) as fetch_bundle, \
+                    patch.object(manager, "get_capital_flow_context", return_value=block) as flow, \
+                    patch.object(manager, "get_dragon_tiger_context", return_value=block), \
+                    patch.object(manager, "get_board_context", return_value=block):
+                manager.get_fundamental_context("600519", **({"realtime_quote": None} if reuse else {}))
+            budgets.append(flow.call_args.kwargs["budget_seconds"])
+            self.assertEqual(fetch_bundle.call_count, int(reuse))
+        self.assertEqual(budgets[0], 0)
+        self.assertGreater(budgets[1], 0)
+
+    def test_not_supported_builder_uses_existing_fundamental_schema(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+
+        context = manager.build_not_supported_fundamental_context(
+            "sh000016", "index target: fundamental modules skipped"
+        )
+
+        self.assertEqual(context["status"], "not_supported")
+        self.assertTrue(context["coverage"])
+        self.assertTrue(
+            all(status == "not_supported" for status in context["coverage"].values())
+        )
+        self.assertEqual(
+            context["errors"], ["index target: fundamental modules skipped"]
+        )
+
     def test_offshore_market_returns_not_supported_when_adapter_empty(self) -> None:
         """When yfinance adapter has no data, offshore (US/HK) status is not_supported.
 
@@ -138,13 +215,15 @@ class TestFundamentalContext(unittest.TestCase):
                 ):
             ctx = manager.get_fundamental_context("AAPL")
         self.assertEqual(ctx["market"], "us")
-        # Offshore status only considers valuation/growth/earnings (capital_flow
-        # etc. are intentionally not_supported); "ok" when all three populate.
+        # Offshore status considers valuation/growth/earnings plus any populated
+        # capital_flow / boards blocks; "ok" when the populated blocks are ok.
         self.assertEqual(ctx["status"], "ok")
         self.assertEqual(ctx["coverage"].get("growth"), "ok")
         self.assertEqual(ctx["coverage"].get("earnings"), "ok")
         self.assertEqual(ctx["coverage"].get("capital_flow"), "not_supported")
-        self.assertEqual(ctx["coverage"].get("boards"), "not_supported")
+        # belong_boards from the bundle surface the boards block (was hard-coded
+        # not_supported before the Futu integration made it data-driven).
+        self.assertEqual(ctx["coverage"].get("boards"), "ok")
         growth_data = ctx["growth"].get("data") or {}
         self.assertEqual(growth_data.get("revenue_yoy"), 16.5)
         self.assertEqual(growth_data.get("roe"), 141.4)
@@ -200,6 +279,21 @@ class TestFundamentalContext(unittest.TestCase):
         self.assertEqual(ctx["coverage"].get("capital_flow"), "not_supported")
         self.assertEqual(ctx["coverage"].get("dragon_tiger"), "not_supported")
         self.assertEqual(ctx["coverage"].get("boards"), "not_supported")
+
+        result = AnalysisResult(
+            code="159915.SZ",
+            name="创业板ETF",
+            sentiment_score=85,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+        )
+        stabilize_decision_with_structure(result, fundamental_context=ctx)
+        self.assertEqual(result.decision_type, "buy")
+        self.assertEqual(result.operation_advice, "买入")
+        self.assertEqual(result.sentiment_score, 85)
+        self.assertFalse(result.dashboard["decision_stability"]["applied"])
+        self.assertNotIn("reason", result.dashboard["decision_stability"])
 
     def test_sector_rankings_use_ordered_fallback(self) -> None:
         akshare = _DummyFetcher("AkshareFetcher", priority=5, rankings=None)
@@ -411,6 +505,45 @@ class TestFundamentalContext(unittest.TestCase):
             unblock.set()
             time.sleep(0.02)
 
+    def test_timeout_pool_rejection_records_elapsed_not_budget(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+        manager._fundamental_timeout_slots = BoundedSemaphore(1)
+        manager._fundamental_timeout_slots.acquire()
+        with patch("data_provider.base.time.monotonic", side_effect=[10.0, 10.037]):
+            result, error, duration = manager._run_with_timeout(lambda: 1, 20, "busy")
+        self.assertIsNone(result)
+        self.assertIn("worker pool exhausted", error)
+        self.assertEqual(duration, 37)
+
+    def test_timeout_records_measured_wait_and_releases_slot_after_completion(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+        manager._fundamental_timeout_slots = BoundedSemaphore(1)
+        unblock = Event()
+        finished = Event()
+
+        def task():
+            unblock.wait(timeout=1)
+            finished.set()
+
+        try:
+            with patch("data_provider.base.time.monotonic", side_effect=[10.0, 10.037]):
+                result, error, duration = manager._run_with_timeout(task, 0.001, "blocked")
+            self.assertIsNone(result)
+            self.assertEqual(error, "blocked timeout")
+            self.assertEqual(duration, 37)
+        finally:
+            unblock.set()
+            self.assertTrue(finished.wait(timeout=1))
+
+    def test_completed_tasks_use_monotonic_elapsed(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+        for task, expected in ((lambda: 7, 7), (lambda: int("invalid"), None)):
+            with patch("data_provider.base.time.monotonic", side_effect=[10.0, 10.037]):
+                result, error, duration = manager._run_with_timeout(task, 20, "completed")
+            self.assertEqual(result, expected)
+            self.assertEqual(duration, 37)
+            self.assertEqual(error is None, expected is not None)
+
     def test_infer_block_status_treats_all_null_payload_as_non_ok(self) -> None:
         self.assertEqual(
             DataFetcherManager._infer_block_status(
@@ -460,6 +593,9 @@ class TestFundamentalContext(unittest.TestCase):
         }
         with patch("src.config.get_config", return_value=cfg), \
                 patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch.object(manager, "get_capital_flow_context", return_value={"status": "not_supported"}), \
+                patch.object(manager, "get_dragon_tiger_context", return_value={"status": "not_supported"}), \
+                patch.object(manager, "get_board_context", return_value={"status": "not_supported"}), \
                 patch(
                     "data_provider.fundamental_adapter.AkshareFundamentalAdapter.get_fundamental_bundle",
                     return_value=bundle,
@@ -608,6 +744,232 @@ class TestFundamentalContext(unittest.TestCase):
                 DataFetcherManager._is_missing_board_value(sentinel)
             with self.assertRaises(RuntimeError):
                 DataFetcherManager._has_meaningful_payload(sentinel)
+
+    def test_upcoming_ex_dividend_preserved_in_context_without_inflating_ttm_yield(self) -> None:
+        from datetime import datetime, timedelta
+        import pandas as pd
+        from data_provider.fundamental_adapter import _build_dividend_payload
+        from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
+        from src.services.analysis_context_builder import (
+            AnalysisContextBuilder,
+            PipelineAnalysisArtifacts,
+        )
+
+        now_date = datetime.now().date()
+        past_ex = (now_date - timedelta(days=90)).isoformat()
+        tomorrow_ex = (now_date + timedelta(days=1)).isoformat()
+        dividend_df = pd.DataFrame(
+            {
+                "股票代码": ["600519", "600519"],
+                "除息日": [past_ex, tomorrow_ex],
+                "分配方案": ["10派10元(含税)", "10派30元(含税)"],
+            }
+        )
+        div_payload = _build_dividend_payload(
+            dividend_df, stock_code="600519", reference_date=now_date
+        )
+
+        manager = DataFetcherManager(fetchers=[])
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=1.5,
+            fundamental_fetch_timeout_seconds=0.8,
+            fundamental_retry_max=1,
+        )
+        quote = SimpleNamespace(
+            price=100.0,
+            pe_ratio=20.0,
+            pb_ratio=5.0,
+            total_mv=1.0e12,
+            circ_mv=1.0e12,
+            source=SimpleNamespace(value="tencent"),
+        )
+        empty_block = {"status": "not_supported", "source_chain": []}
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch(
+                    "data_provider.fundamental_adapter.AkshareFundamentalAdapter.get_fundamental_bundle",
+                    return_value={
+                        "status": "partial",
+                        "growth": {},
+                        "earnings": {"dividend": div_payload},
+                        "institution": {},
+                        "source_chain": ["dividend:stock_fhps_detail_em"],
+                        "errors": [],
+                    },
+                ), \
+                patch.object(manager, "get_capital_flow_context", return_value=empty_block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=empty_block), \
+                patch.object(manager, "get_board_context", return_value=empty_block):
+            ctx = manager.get_fundamental_context("600519", budget_seconds=1.5)
+
+        enriched_div = ctx["earnings"]["data"]["dividend"]
+        # Historical TTM counts ONLY the 1.0/share past dividend -> 1.0% yield at price=100
+        # (NOT 4.0% from prematurely adding tomorrow's 3.0/share dividend).
+        self.assertAlmostEqual(enriched_div["ttm_cash_dividend_per_share"], 1.0, places=6)
+        self.assertAlmostEqual(enriched_div["ttm_dividend_yield_pct"], 1.0, places=6)
+        self.assertEqual(enriched_div["next_ex_dividend_date"], tomorrow_ex)
+        self.assertEqual(enriched_div["days_until_ex_dividend"], 1)
+        self.assertEqual(len(enriched_div["upcoming_events"]), 1)
+
+        pack = AnalysisContextBuilder.build(
+            PipelineAnalysisArtifacts(
+                code="600519",
+                stock_name="贵州茅台",
+                market="cn",
+                phase={"market": "cn", "phase": "postmarket"},
+                base_context={
+                    "date": now_date.isoformat(),
+                    "today": {"close": 100.0},
+                    "yesterday": {"close": 99.0},
+                },
+                enhanced_context={"today": {"close": 100.0}},
+                realtime_quote={"price": 100.0, "source": "tencent"},
+                trend_result={"trend_status": "多头排列"},
+                chip_data={"source": "akshare", "date": now_date.isoformat()},
+                fundamental_context=ctx,
+                news_context="分红实施公告",
+                news_result_count=1,
+                metadata={"trigger_source": "api"},
+            )
+        )
+        fundamentals_block = pack.blocks["fundamentals"]
+        self.assertIn("upcoming_dividends", fundamentals_block.items)
+        self.assertEqual(
+            fundamentals_block.items["upcoming_dividends"].value["next_ex_dividend_date"],
+            tomorrow_ex,
+        )
+        self.assertEqual(
+            fundamentals_block.items["upcoming_dividends"].value["days_until_ex_dividend"],
+            1,
+        )
+        prompt_zh = format_analysis_context_pack_prompt_section(pack, report_language="zh")
+        prompt_en = format_analysis_context_pack_prompt_section(pack, report_language="en")
+        self.assertIn(f"upcoming_ex_dividend:{tomorrow_ex}(T+1d)", prompt_zh)
+        self.assertIn(f"upcoming_ex_dividend:{tomorrow_ex}(T+1d)", prompt_en)
+
+    def test_real_adapter_eastmoney_schema_and_market_date_cache_rollover(self) -> None:
+        from datetime import date
+        import pandas as pd
+        from src.services.analysis_context_builder import (
+            AnalysisContextBuilder,
+            PipelineAnalysisArtifacts,
+        )
+
+        # Real Eastmoney stock_fhps_detail_em column schema — runs through the REAL
+        # AkshareFundamentalAdapter.get_fundamental_bundle (no adapter mock!).
+        em_df = pd.DataFrame(
+            {
+                "报告期": [date(2026, 6, 30), date(2026, 9, 30)],
+                "现金分红-现金分红比例": [10.0, 30.0],
+                "现金分红-现金分红比例描述": ["10派10元(含税)", "10派30元(含税)"],
+                "股权登记日": [date(2026, 8, 31), date(2026, 12, 6)],
+                "除权除息日": [date(2026, 9, 1), date(2026, 12, 7)],
+                "方案进度": ["实施分配", "实施分配"],
+                "最新公告日期": [date(2026, 8, 25), date(2026, 12, 1)],
+            }
+        )
+        fake_ak = SimpleNamespace(stock_fhps_detail_em=lambda symbol: em_df)
+
+        manager = DataFetcherManager(fetchers=[])
+        cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=600,
+            fundamental_cache_max_entries=64,
+            fundamental_stage_timeout_seconds=1.5,
+            fundamental_fetch_timeout_seconds=0.8,
+            fundamental_retry_max=1,
+        )
+        quote = SimpleNamespace(
+            price=100.0,
+            pe_ratio=20.0,
+            pb_ratio=5.0,
+            total_mv=1.0e12,
+            circ_mv=1.0e12,
+            source=SimpleNamespace(value="tencent"),
+        )
+        empty_block = {"status": "not_supported", "source_chain": []}
+
+        # Day 1 (Asia/Shanghai = 2026-12-06, e.g. 23:55 CST): 2026-12-07 is T+1 upcoming
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "_get_market_today", return_value=date(2026, 12, 6)), \
+                patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch.object(manager, "get_capital_flow_context", return_value=empty_block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=empty_block), \
+                patch.object(manager, "get_board_context", return_value=empty_block), \
+                patch.dict(sys.modules, {"akshare": fake_ak}):
+            ctx_day1 = manager.get_fundamental_context("600519", budget_seconds=1.5)
+
+        div_day1 = ctx_day1["earnings"]["data"]["dividend"]
+        self.assertEqual(div_day1["as_of"], "2026-12-06")
+        self.assertEqual(div_day1["ttm_event_count"], 1)
+        self.assertAlmostEqual(div_day1["ttm_cash_dividend_per_share"], 1.0, places=6)
+        self.assertAlmostEqual(div_day1["ttm_dividend_yield_pct"], 1.0, places=6)
+        self.assertEqual(div_day1["next_ex_dividend_date"], "2026-12-07")
+        self.assertEqual(div_day1["days_until_ex_dividend"], 1)
+
+        # Day 2 (Asia/Shanghai = 2026-12-07, e.g. 00:05 CST, STILL inside 600s cache TTL!):
+        # Cache key includes market_date so stale T+1 cache entry is NOT reused.
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "_get_market_today", return_value=date(2026, 12, 7)), \
+                patch.object(manager, "get_realtime_quote", return_value=quote), \
+                patch.object(manager, "get_capital_flow_context", return_value=empty_block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=empty_block), \
+                patch.object(manager, "get_board_context", return_value=empty_block), \
+                patch.dict(sys.modules, {"akshare": fake_ak}):
+            ctx_day2 = manager.get_fundamental_context("600519", budget_seconds=1.5)
+
+        div_day2 = ctx_day2["earnings"]["data"]["dividend"]
+        self.assertEqual(div_day2["as_of"], "2026-12-07")
+        self.assertEqual(div_day2["upcoming_events"], [])
+        self.assertIsNone(div_day2["next_ex_dividend_date"])
+        self.assertIsNone(div_day2["days_until_ex_dividend"])
+        self.assertEqual(div_day2["ttm_event_count"], 2)
+        self.assertAlmostEqual(div_day2["ttm_cash_dividend_per_share"], 4.0, places=6)
+        self.assertAlmostEqual(div_day2["ttm_dividend_yield_pct"], 4.0, places=6)
+
+        pack_day2 = AnalysisContextBuilder.build(
+            PipelineAnalysisArtifacts(
+                code="600519",
+                stock_name="贵州茅台",
+                market="cn",
+                phase={"market": "cn", "phase": "premarket", "session_date": "2026-12-07"},
+                base_context={"date": "2026-12-07", "today": {"close": 100.0}},
+                enhanced_context={"today": {"close": 100.0}},
+                realtime_quote={"price": 100.0, "source": "tencent"},
+                trend_result={"trend_status": "多头排列"},
+                chip_data=None,
+                fundamental_context=ctx_day2,
+                news_context="",
+                news_result_count=0,
+                metadata={"trigger_source": "api"},
+            )
+        )
+        self.assertNotIn("upcoming_dividends", pack_day2.blocks["fundamentals"].items)
+        self.assertEqual(pack_day2.blocks["fundamentals"].warnings, [])
+
+        # Defense-in-depth: even if a caller hands a stale Day-1 fundamental_context
+        # into AnalysisContextBuilder for a Day-2 session, T+1 is suppressed.
+        stale_pack = AnalysisContextBuilder.build(
+            PipelineAnalysisArtifacts(
+                code="600519",
+                stock_name="贵州茅台",
+                market="cn",
+                phase={"market": "cn", "phase": "premarket", "session_date": "2026-12-07"},
+                base_context={"date": "2026-12-07", "today": {"close": 100.0}},
+                enhanced_context={"today": {"close": 100.0}},
+                realtime_quote={"price": 100.0, "source": "tencent"},
+                trend_result={"trend_status": "多头排列"},
+                chip_data=None,
+                fundamental_context=ctx_day1,
+                news_context="",
+                news_result_count=0,
+                metadata={"trigger_source": "api"},
+            )
+        )
+        self.assertNotIn("upcoming_dividends", stale_pack.blocks["fundamentals"].items)
+        self.assertEqual(stale_pack.blocks["fundamentals"].warnings, [])
 
 
 if __name__ == "__main__":

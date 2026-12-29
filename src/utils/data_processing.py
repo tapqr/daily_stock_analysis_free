@@ -45,6 +45,17 @@ def parse_json_field(value: Any) -> Any:
     return value
 
 
+def normalize_non_finite_json_values(value: Any) -> Any:
+    """Replace non-finite floats with None without mutating the payload."""
+    if isinstance(value, (list, tuple)):
+        return [normalize_non_finite_json_values(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_non_finite_json_values(item) for key, item in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _non_empty_dict(value: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(value, dict):
         return None
@@ -238,11 +249,64 @@ def extract_realtime_detail_fields(context_snapshot: Any) -> Dict[str, Any]:
     change_pct = None
 
     enhanced = snapshot_obj.get("enhanced_context")
-    if isinstance(enhanced, dict):
-        realtime = enhanced.get("realtime")
-        if isinstance(realtime, dict):
-            current_price = realtime.get("price")
-            change_pct = realtime.get("change_pct")
+    realtime = enhanced.get("realtime") if isinstance(enhanced, dict) else None
+    enhanced_rt_quote = enhanced.get("realtime_quote") if isinstance(enhanced, dict) else None
+    top_rt_quote = snapshot_obj.get("realtime_quote")
+    quote_ineligible = any(
+        isinstance(src, dict)
+        and bool(src.get("is_stale_for_session") or src.get("is_unverified_for_session"))
+        for src in (realtime, enhanced_rt_quote, top_rt_quote)
+    )
+    if quote_ineligible:
+        if isinstance(enhanced, dict):
+            today = enhanced.get("today")
+            phase_ctx = enhanced.get("market_phase_context")
+            phase_summary = snapshot_obj.get("market_phase_summary")
+            trend_ctx = enhanced.get("trend_analysis") or enhanced.get("trend_result")
+            from src.core.trading_calendar import is_session_daily_bar_unclosed
+
+            trend_vr_basis = trend_ctx.get("volume_ratio_basis") if isinstance(trend_ctx, dict) else None
+            effective_phase_ref = (
+                phase_ctx
+                if isinstance(phase_ctx, dict)
+                else (phase_summary if isinstance(phase_summary, dict) else None)
+            )
+            phase_is_closed = (
+                trend_vr_basis not in ("intraday_rvol_5d", "intraday_unavailable")
+                and isinstance(effective_phase_ref, dict)
+                and not is_session_daily_bar_unclosed(None, phase_context=effective_phase_ref)
+            )
+            closed_eff_sd = (
+                (phase_ctx.get("effective_daily_bar_date") if isinstance(phase_ctx, dict) else None)
+                or (phase_summary.get("effective_daily_bar_date") if isinstance(phase_summary, dict) else None)
+            ) if phase_is_closed else None
+            expected_sd = str(
+                closed_eff_sd
+                or (phase_ctx.get("session_date") if isinstance(phase_ctx, dict) else None)
+                or (phase_summary.get("session_date") if isinstance(phase_summary, dict) else None)
+                or (trend_ctx.get("volume_ratio_session_date") if isinstance(trend_ctx, dict) else None)
+                or (realtime.get("target_session_date") if isinstance(realtime, dict) else None)
+                or (enhanced_rt_quote.get("target_session_date") if isinstance(enhanced_rt_quote, dict) else None)
+                or (top_rt_quote.get("target_session_date") if isinstance(top_rt_quote, dict) else None)
+                or ""
+            )[:10]
+            if isinstance(today, dict) and today.get("close") is not None:
+                today_sd = str(today.get("date") or "")[:10]
+                if not expected_sd or today_sd == expected_sd:
+                    current_price = today.get("close")
+                    change_pct = (
+                        today.get("pct_chg")
+                        if today.get("pct_chg") is not None
+                        else enhanced.get("price_change_ratio")
+                    )
+        return {
+            "current_price": current_price,
+            "change_pct": change_pct,
+        }
+
+    if isinstance(realtime, dict):
+        current_price = realtime.get("price")
+        change_pct = realtime.get("change_pct")
 
     for field in ("realtime_quote_raw", "realtime_quote"):
         realtime_payload = snapshot_obj.get(field)
@@ -371,10 +435,13 @@ def normalize_signal_attribution_values(signal_attr: Optional[Dict[str, Any]]) -
             - float in [0, 100] if valid
             - None if unparsable / N/A / empty
         """
-        if raw is None:
+        if raw is None or isinstance(raw, bool):
             return None
         if isinstance(raw, (int, float)):
-            val = float(raw)
+            try:
+                val = float(raw)
+            except (OverflowError, TypeError, ValueError):
+                return None
             if not math.isfinite(val):
                 return None
             # Clamp to [0, 100] — values outside this range are invalid
@@ -390,7 +457,7 @@ def normalize_signal_attribution_values(signal_attr: Optional[Dict[str, Any]]) -
                     return None
                 # Clamp to [0, 100]
                 return max(0.0, min(100.0, val))
-            except ValueError:
+            except (OverflowError, ValueError):
                 return None
         return None
 

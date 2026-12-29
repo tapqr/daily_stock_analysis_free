@@ -23,15 +23,97 @@ A股自选股智能分析系统 - 主调度程序
 """
 from __future__ import annotations
 
-import json
-import multiprocessing
 import os
 from pathlib import Path
+
+if os.getenv("DSA_SQLITE_BACKUP_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _src_path = os.getenv("DSA_SQLITE_BACKUP_SRC", "")
+    _dst_path = os.getenv("DSA_SQLITE_BACKUP_DST", "")
+    _read_only = os.getenv("DSA_SQLITE_BACKUP_READONLY") == "1"
+    if not _src_path or not _dst_path:
+        print(
+            "DSA_SQLITE_BACKUP_ERROR: missing DSA_SQLITE_BACKUP_SRC or DSA_SQLITE_BACKUP_DST",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    _src = None
+    _dst = None
+    try:
+        if _read_only:
+            _src_uri = f"{Path(os.path.abspath(_src_path)).as_uri()}?mode=ro"
+            _src = sqlite3.connect(_src_uri, uri=True, timeout=5.0)
+        else:
+            _src = sqlite3.connect(_src_path, timeout=5.0)
+        _dst = sqlite3.connect(_dst_path, timeout=5.0)
+        _src.backup(_dst)
+        _dst.commit()
+        _row = _dst.execute("PRAGMA integrity_check").fetchone()
+        if not _row or _row[0] != "ok":
+            raise RuntimeError(f"integrity_check failed: {_row}")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_BACKUP_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _dst is not None:
+            _dst.close()
+        if _src is not None:
+            _src.close()
+    sys.exit(0)
+
+if os.getenv("DSA_SQLITE_EMPTY_CHECK_HELPER") == "1":
+    import sqlite3
+    import sys
+
+    _check_path = os.getenv("DSA_SQLITE_CHECK_DB", "")
+    if not _check_path:
+        print("DSA_SQLITE_EMPTY_CHECK_ERROR: missing DSA_SQLITE_CHECK_DB", file=sys.stderr)
+        sys.exit(2)
+
+    _conn = None
+    try:
+        _check_uri = f"{Path(os.path.abspath(_check_path)).as_uri()}?mode=ro"
+        _conn = sqlite3.connect(_check_uri, uri=True, timeout=5.0)
+        _qc = _conn.execute("PRAGMA quick_check").fetchone()
+        if not _qc or _qc[0] != "ok":
+            raise RuntimeError(f"quick_check failed: {_qc}")
+        _tables = [
+            row[0]
+            for row in _conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        _has_rows = False
+        for _tbl in _tables:
+            _escaped = _tbl.replace('"', '""')
+            if _conn.execute(f'SELECT 1 FROM "{_escaped}" LIMIT 1').fetchone() is not None:
+                _has_rows = True
+                break
+        if _has_rows:
+            print("DSA_SQLITE_EMPTY_CHECK_OK:non_empty")
+            sys.exit(10)
+        print("DSA_SQLITE_EMPTY_CHECK_OK:empty")
+    except Exception as _exc:
+        print(f"DSA_SQLITE_EMPTY_CHECK_ERROR: {_exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        if _conn is not None:
+            _conn.close()
+    sys.exit(0)
+
+import json
+import multiprocessing
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import dotenv_values
 from src.config import setup_env
+from src.core.desktop_runtime import capture_desktop_runtime_auth
 
+capture_desktop_runtime_auth()
 _INITIAL_PROCESS_ENV = dict(os.environ)
 setup_env()
 
@@ -51,10 +133,28 @@ if _packaged_import_probe:
     import sys
 
     try:
-        importlib.import_module(_packaged_import_probe)
+        probe_module = importlib.import_module(_packaged_import_probe)
+        if _packaged_import_probe == "py_mini_racer":
+            # Importing the Python wrapper does not load V8 or its data files.
+            # Exercise the installed runtime to detect missing/mismatched assets.
+            engine = probe_module.MiniRacer()
+            try:
+                if engine.eval("1 + 1") != 2:
+                    raise RuntimeError("MiniRacer JavaScript evaluation failed")
+            finally:
+                close = getattr(engine, "close", None)
+                if callable(close):
+                    close()
+        elif _packaged_import_probe == "src.agent.factory":
+            # Build the agent tool registry so tool modules that read package
+            # data at import time (e.g. the FXMacroData operation catalogue)
+            # are exercised in the frozen artifact.
+            registry = probe_module.get_tool_registry()
+            if not any(name.startswith("fxmacrodata_") for name in registry.list_names()):
+                raise RuntimeError("FXMacroData tools are missing from the agent tool registry")
     except Exception as exc:
         print(
-            f"ERROR: packaged import failed for {_packaged_import_probe}: {exc}",
+            f"ERROR: packaged runtime probe failed for {_packaged_import_probe}: {exc}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -63,7 +163,10 @@ if _packaged_import_probe:
     sys.exit(0)
 
 import argparse
+import errno
+import inspect
 import logging
+import socket
 import sys
 import time
 import uuid
@@ -72,13 +175,28 @@ from datetime import date, datetime, timezone, timedelta
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
-from src.services.stock_list_parser import split_stock_list
-from src.services.stock_code_utils import resolve_index_stock_code_for_analysis
+from src.brokers.errors import BrokerPortfolioError
+from src.core.analysis_run_marker import (
+    record_analysis_run_marker,
+    should_skip_startup_immediate_run,
+)
+from data_provider.base import canonical_stock_code
+from src.services.stock_list_parser import (
+    AnalysisTarget,
+    ParseStatus,
+    parse_analysis_target,
+    split_stock_list,
+)
+from src.services.stock_code_utils import (
+    normalize_code,
+    resolve_index_stock_code_for_analysis,
+)
 
 
 logger = logging.getLogger(__name__)
 _RUNTIME_ENV_FILE_KEYS = set()
 _PUBLIC_BIND_HOSTS = frozenset({"0.0.0.0", "::", "[::]", "*"})
+_LAST_ANALYSIS_FAILURE_REASON: Optional[str] = None
 
 
 def _get_active_env_path() -> Path:
@@ -123,7 +241,11 @@ def _read_active_env_values() -> Optional[Dict[str, str]]:
     try:
         values = dotenv_values(env_path)
     except Exception as exc:  # pragma: no cover - defensive branch
-        logger.warning("读取配置文件 %s 失败，继续沿用当前环境变量: %s", env_path, exc)
+        logger.warning(
+            "Failed to read config file %s, continuing with current environment variables: %s",
+            env_path,
+            exc,
+        )
         return None
 
     return {
@@ -196,9 +318,10 @@ def _setup_runtime_logging(log_dir: str, debug: bool = False) -> bool:
         return True
     except OSError as exc:
         logger.warning(
-            "文件日志初始化失败，已降级为控制台日志输出；日志目录 %r 当前不可写或不可创建: %s。"
-            "官方 Docker 镜像启动入口会自动修复默认挂载目录权限；若仍失败，"
-            "请检查是否使用了 --user、只读挂载、rootless Docker 或 NFS 等限制写入的环境。",
+            "File logging initialization failed, degraded to console output; "
+            "log directory %r is not writable or cannot be created: %s. "
+            "The official Docker image entrypoint automatically fixes default mount permissions; "
+            "if this persists, check for --user, read-only mounts, rootless Docker, or NFS write restrictions.",
             log_dir,
             exc,
         )
@@ -266,7 +389,7 @@ def _reload_env_file_values_preserving_overrides() -> None:
     _RUNTIME_ENV_FILE_KEYS = managed_keys
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """解析命令行参数"""
     parser = argparse.ArgumentParser(
         description='A股自选股智能分析系统',
@@ -277,11 +400,15 @@ def parse_arguments() -> argparse.Namespace:
   python main.py --debug            # 调试模式
   python main.py --dry-run          # 仅获取数据，不进行 AI 分析
   python main.py --stocks 600519,000001  # 指定分析特定股票
+  python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
+  python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio ibkr   # 使用 IBKR Flex 查询中的真实正股持仓（覆盖 --stocks）
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
   python main.py --schedule         # 启用定时任务模式
   python main.py --market-review    # 仅运行大盘复盘
+  python main.py --etf-rotation     # ETF 轮动：最新信号 + 规则回测报告
         '''
     )
 
@@ -300,7 +427,14 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         '--stocks',
         type=str,
-        help='指定要分析的股票代码，逗号分隔（覆盖配置文件）'
+        help='指定要分析的股票代码，逗号分隔（覆盖配置文件）；支持已登记指数：sh/sz 前缀（如 sh000016）或 .CSI alias（如 000300.CSI、930955.CSI）'
+    )
+
+    parser.add_argument(
+        '--portfolio',
+        type=str.lower,
+        choices=('futu', 'ibkr'),
+        help='使用券商真实持仓作为股票列表；当前支持 futu、ibkr，并覆盖 --stocks/STOCK_LIST'
     )
 
     parser.add_argument(
@@ -313,6 +447,18 @@ def parse_arguments() -> argparse.Namespace:
         '--check-notify',
         action='store_true',
         help='只读检查通知渠道配置，不发送通知'
+    )
+
+    parser.add_argument(
+        '--doctor',
+        action='store_true',
+        help='运行配置、模型、存储与通知全链路只读脱敏自检'
+    )
+
+    parser.add_argument(
+        '--json',
+        action='store_true',
+        help='以 JSON 格式输出诊断结果（配合 --doctor 使用）'
     )
 
     parser.add_argument(
@@ -429,7 +575,34 @@ def parse_arguments() -> argparse.Namespace:
         help='强制回测（即使已有回测结果也重新计算）'
     )
 
-    return parser.parse_args()
+    # === ETF Rotation ===
+    parser.add_argument(
+        '--etf-rotation',
+        action='store_true',
+        help='运行 ETF 轮动：输出最新调仓信号与规则回测报告（不调用 LLM，配置见 ETF_ROTATION_*）'
+    )
+
+    return parser.parse_args(argv)
+
+
+def _startup_config_warnings(config: Config, args: argparse.Namespace) -> List[str]:
+    """Return startup config messages, minus those this invocation already resolves."""
+    resolved_issues = set()
+    if getattr(args, "stocks", None) or getattr(args, "portfolio", None):
+        resolved_issues.add(
+            ("STOCK_LIST", "未配置 STOCK_LIST。请设置至少一个股票代码，例如：600519,hk00700,AAPL。")
+        )
+    if getattr(args, "no_notify", False):
+        # 该 field 是“未配置任何通知渠道”这一条告警的归属字段
+        resolved_issues.add(("WECHAT_WEBHOOK_URL", "未配置通知渠道，将不发送推送通知"))
+    return [
+        issue.message
+        for issue in config.validate_structured()
+        if not any(
+            issue.field == field and issue.message == message
+            for field, message in resolved_issues
+        )
+    ]
 
 
 def _compute_trading_day_filter(
@@ -460,6 +633,27 @@ def _compute_trading_day_filter(
     filtered_codes = []
     for code in stock_codes:
         mkt = get_market_for_stock(code)
+        if mkt is None:
+            # 指数 code（如 sh000016/csi930955/930955.CSI）的 get_market_for_stock
+            # 返回 None，若直接 fail-open 保留，A 股休市日指数不会被过滤，破坏
+            # per-stock 交易日契约。对市场未知的 code 用 parse_analysis_target
+            # 判型，已登记指数按 market=cn 参与 CN 交易日过滤；仍未知的非指数
+            # code 继续 fail-open 保留。
+            # STOCK_LIST keeps exchange-marked A-shares (600519.SH / SH600519 /
+            # sz000001) as typed; only targets the strict parser accepts as
+            # SH/SZ/BJ stocks map to market=cn. Invalid markers such as
+            # 00700.SH or 600519.BJ parse as unsupported and stay fail-open,
+            # so the daily-data validation still reports them. Dotless
+            # invalid prefixes (SH00700 / BJ600519) still come back from the
+            # parser's legacy STOCK fallback with an exchange, so the stock
+            # branch also requires normalize_code's exchange validation.
+            target = parse_analysis_target(code)
+            if target.asset_type == ParseStatus.INDEX or (
+                target.asset_type == ParseStatus.STOCK
+                and target.exchange in ("SH", "SZ", "BJ")
+                and normalize_code(code) is not None
+            ):
+                mkt = "cn"
         if mkt in open_markets or mkt is None:
             filtered_codes.append(code)
 
@@ -474,9 +668,51 @@ def _compute_trading_day_filter(
     return (filtered_codes, effective_region, should_skip_all)
 
 
+def _classify_stock_list_tokens(
+    tokens: List[str],
+    *,
+    entry_label: str,
+) -> Optional[Tuple[List[str], List[AnalysisTarget]]]:
+    """Classify stock-list tokens into aligned ``(stock_codes, analysis_targets)``.
+
+    Shared by the one-shot ``--stocks`` entry and the GitHub Actions
+    ``STOCK_LIST`` entry: explicit index tokens resolve through
+    ``parse_analysis_target`` and keep their index canonical, while every
+    other token keeps the legacy ``resolve_index_stock_code_for_analysis``
+    path. ``unsupported`` tokens (e.g. an unregistered ``.CSI``) reject the
+    whole run up-front with an explicit error — provider calls are never
+    reached for any token in the batch. Returns ``None`` after logging the
+    rejection, so callers exit without running analysis.
+    """
+    targets = [parse_analysis_target(t) for t in tokens]
+    unsupported = [
+        (token, target.unsupported_reason or "unsupported target")
+        for token, target in zip(tokens, targets)
+        if target.asset_type == ParseStatus.UNSUPPORTED
+    ]
+    if unsupported:
+        token, reason = unsupported[0]
+        logger.error(
+            "%s contains unsupported target %r: %s; skipping all analysis for this run.",
+            entry_label,
+            token,
+            reason,
+        )
+        return None
+    stock_codes = [
+        t.canonical_id
+        if t.asset_type == ParseStatus.INDEX
+        else resolve_index_stock_code_for_analysis(raw)
+        for t, raw in zip(targets, tokens)
+    ]
+    return stock_codes, targets
+
+
 def _run_market_review_with_shared_lock(
     config: Config,
     run_market_review_func: Callable[..., Any],
+    *,
+    on_lock_busy: Optional[Callable[[], None]] = None,
     **kwargs: Any,
 ) -> Any:
     from src.core.market_review_lock import (
@@ -486,7 +722,9 @@ def _run_market_review_with_shared_lock(
 
     lock_token = try_acquire_market_review_lock(config)
     if lock_token is None:
-        logger.warning("大盘复盘正在执行中，跳过本次大盘复盘")
+        logger.warning("Market review is already running, skipping this market review")
+        if on_lock_busy is not None:
+            on_lock_busy()
         return None
 
     try:
@@ -517,11 +755,127 @@ def _refresh_stock_index_cache_for_analysis(config: Config) -> None:
 
         result = refresh_remote_stock_index_cache(settings_from_config(config))
         if result.refreshed:
-            logger.info("[stock-index] 分析前已刷新股票索引缓存: %s", result.cache_path)
+            logger.info("[stock-index] Refreshed stock index cache before analysis: %s", result.cache_path)
         elif result.error:
-            logger.debug("[stock-index] 分析前刷新未完成，继续使用本地索引: %s", result.error)
+            logger.debug(
+                "[stock-index] Pre-analysis stock index refresh incomplete, continuing with local index: %s",
+                result.error,
+            )
     except Exception as exc:  # noqa: BLE001 - stock index freshness must not block analysis.
-        logger.warning("[stock-index] 分析前刷新股票索引失败，继续执行分析: %s", exc)
+        logger.warning(
+            "[stock-index] Failed to refresh stock index before analysis, continuing with analysis: %s",
+            exc,
+        )
+
+
+def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[str]]:
+    """Resolve an optional broker portfolio into the analysis stock list."""
+    portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
+    if not portfolio:
+        return None
+    if portfolio == "futu":
+        from src.brokers.futu.portfolio import load_futu_stock_codes as load_stock_codes
+    elif portfolio == "ibkr":
+        from src.brokers.ibkr.portfolio import load_ibkr_stock_codes as load_stock_codes
+    else:  # argparse prevents this for CLI callers; keep API callers safe.
+        raise ValueError(f"不支持的 portfolio: {portfolio}")
+
+    stock_codes = [
+        canonical_stock_code(code)
+        for code in load_stock_codes()
+        if (code or "").strip()
+    ]
+    logger.info("portfolio=%s overrode stocks/STOCK_LIST, using %d real equity position(s)", portfolio, len(stock_codes))
+    return stock_codes
+
+
+_PORTFOLIO_DISPLAY_NAMES = {"futu": "Futu", "ibkr": "IBKR"}
+
+
+def _portfolio_display_name(args: argparse.Namespace) -> str:
+    portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
+    return _PORTFOLIO_DISPLAY_NAMES.get(portfolio, portfolio or "券商")
+
+
+def _resolve_gate_expected_stock_codes(
+    config: Config,
+    args: argparse.Namespace,
+    *,
+    stock_codes: Optional[List[str]] = None,
+) -> Tuple[Optional[List[str]], Optional[str], Optional[str]]:
+    """Resolve the startup dedup gate's expected list like the run entry.
+
+    Mirrors ``run_full_analysis``' real target resolution (Futu portfolio
+    first, then the ``STOCK_LIST`` .env hot-reload, then the trading-day
+    filter) so the skip decision uses what THIS startup would actually
+    analyze instead of a possibly stale ``config.stock_list`` snapshot
+    (second-round review blockers OR-COR-e59aed48 / OR-COR-c4971c31).
+
+    The result is a snapshot taken at gate time: if the portfolio or the
+    .env watchlist changes strictly after this resolution but before the
+    run re-resolves them, the gate may miss that and a new target waits
+    for the next scheduled run. The drift direction still never skips a
+    run that would cover more than recorded (fail-open), and the residual
+    race window is a single task invocation.
+
+    Returns ``(expected_codes, market_review_region, fail_open_reason)``.
+    ``market_review_region`` is the region this startup's run would review
+    (enabled, not ``--no-market-review``, and the trading-day filter left a
+    review region open; resolved like ``run_full_analysis``), or None when
+    no review is due, so the gate can tell whether the marker run covered it.
+
+    - Portfolio mode: the trading-day-filtered live position codes. An
+      empty filtered list (no positions / no open market) can never prove
+      coverage, so it returns a fail-open reason instead — the run itself
+      decides downstream, the gate never skips on it.
+    - Non-portfolio mode: mirrors the run's refresh condition verbatim
+      (``stock_codes is None`` on the schedule path; the refresh is
+      idempotent on the same config object the run reuses) and keeps the
+      existing semantics for an empty config watchlist (pure-review dedup).
+    - Any resolution failure fails open too: ``None`` expected codes plus a
+      reason string for the gate log. Never miss a run outranks never
+      re-run.
+    """
+    def _due_review_region(effective_region: Optional[str]) -> Optional[str]:
+        if not (
+            getattr(config, "market_review_enabled", False)
+            and not getattr(args, "no_market_review", False)
+        ):
+            return None
+        region = (
+            effective_region
+            if effective_region is not None
+            else (getattr(config, "market_review_region", "cn") or "cn")
+        )
+        return region or None
+
+    try:
+        portfolio_stock_codes = _resolve_portfolio_stock_codes(args)
+        if portfolio_stock_codes is not None:
+            filtered_codes, effective_region, _ = _compute_trading_day_filter(
+                config, args, portfolio_stock_codes
+            )
+            if not filtered_codes:
+                return (None, None, "portfolio mode resolved no tradable targets")
+            return (filtered_codes, _due_review_region(effective_region), None)
+
+        # Issue #529: keep this condition verbatim-identical to
+        # run_full_analysis — hot-reload STOCK_LIST from .env before a
+        # config-list run. The gate and the run share the same config
+        # object, so this refresh converges to what the run would do anyway.
+        if stock_codes is None:
+            config.refresh_stock_list()
+        effective_codes = (
+            stock_codes
+            if stock_codes is not None
+            else getattr(config, "stock_list", None) or []
+        )
+        filtered_codes, effective_region, _ = _compute_trading_day_filter(
+            config, args, effective_codes
+        )
+        return (filtered_codes, _due_review_region(effective_region), None)
+    except Exception as exc:  # noqa: BLE001 - the gate must never block a run
+        return (None, None, f"target resolution failed: {exc}")
 
 
 def _prime_daily_market_context(
@@ -577,11 +931,82 @@ def _prime_daily_market_context(
     ):
         return ("", "") if return_full_report else ""
 
+    try:
+        setattr(pipeline, "_last_primed_market_context", context)
+    except Exception:
+        pass
+
     summary = str(getattr(context, "summary", ""))
     full_report = str(getattr(context, "full_report", "") or "")
     if return_full_report:
         return summary, full_report
     return summary
+
+
+def _notifier_send_supports_viewmodel(notifier: Any) -> bool:
+    try:
+        import inspect as _inspect
+
+        param = _inspect.signature(notifier.send).parameters.get("viewmodel")
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        _inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _resolve_market_review_viewmodel(
+    config: Config,
+    *,
+    pipeline: Any,
+    review_result: Any,
+    market_report: str,
+    region: str = "",
+    target_date: Optional[date] = None,
+) -> Optional[Any]:
+    """Recover or build a structured ``MarketReviewViewModel`` for standalone/merged pushes."""
+    if not str(market_report or "").strip():
+        return None
+
+    from dataclasses import replace as _replace
+    from src.core.market_review import build_market_review_viewmodel_from_context
+    from src.services.daily_market_context import DailyMarketContext, DailyMarketContextService
+    from src.services.report_viewmodel import MarketReviewViewModel
+
+    report_lang = getattr(config, "report_language", "zh")
+
+    direct_vm = getattr(review_result, "viewmodel", None)
+    if isinstance(direct_vm, MarketReviewViewModel):
+        return direct_vm
+
+    notifier = getattr(pipeline, "notifier", None)
+    stashed_vm = getattr(notifier, "_last_market_review_viewmodel", None)
+    if isinstance(stashed_vm, MarketReviewViewModel):
+        if stashed_vm.summary_markdown != market_report:
+            return _replace(stashed_vm, summary_markdown=market_report, markdown_fallback=market_report)
+        return stashed_vm
+
+    ctx = getattr(pipeline, "_last_primed_market_context", None)
+    if not isinstance(ctx, DailyMarketContext):
+        svc = getattr(pipeline, "_daily_market_context_service", None)
+        if isinstance(svc, DailyMarketContextService):
+            norm_region = str(region or "cn").strip().lower()
+            for cached_ctx in reversed(list(getattr(svc, "_cache", {}).values())):
+                if isinstance(cached_ctx, DailyMarketContext) and cached_ctx.region == norm_region:
+                    ctx = cached_ctx
+                    break
+    if isinstance(ctx, DailyMarketContext):
+        return ctx.resolve_viewmodel(
+            report_markdown=market_report,
+            report_language=report_lang,
+        )
+
+    return build_market_review_viewmodel_from_context(
+        report_markdown=market_report,
+        report_language=report_lang,
+        report_date=target_date.isoformat() if isinstance(target_date, date) else None,
+    )
 
 
 def _can_reuse_market_context_for_review(summary: str, region: str) -> bool:
@@ -598,7 +1023,7 @@ def _resolve_daily_market_context_market(market: str, normalized_region: str) ->
     if "," not in normalized_region:
         return market
     parts = [item.strip() for item in normalized_region.split(",") if item.strip()]
-    if parts and all(item in {"jp", "kr"} for item in parts):
+    if parts and all(item in {"jp", "kr", "tw", "au"} for item in parts):
         return parts[0]
     return market
 
@@ -608,7 +1033,7 @@ def _resolve_daily_market_context_target_date(
     current_time: datetime,
 ) -> date:
     normalized_region = str(region or "cn").strip().lower()
-    market = normalized_region if normalized_region in {"cn", "hk", "us", "jp", "kr"} else "cn"
+    market = normalized_region if normalized_region in {"cn", "hk", "us", "jp", "kr", "tw", "au"} else "cn"
 
     from src.core.trading_calendar import get_effective_trading_date
 
@@ -657,7 +1082,61 @@ def _save_reused_market_review_report(
             filepath,
         )
     except Exception as exc:
-        logger.warning("复用大盘上下文保存大盘复盘报告失败: %s", exc)
+        logger.warning("Failed to save market review report from reused market context: %s", exc)
+
+
+def _run_auto_backtest(config: Config) -> None:
+    """Run the independently configured auto-backtest without failing analysis."""
+
+    try:
+        if not getattr(config, 'backtest_enabled', False):
+            return
+
+        from src.services.backtest_service import BacktestService
+
+        logger.info("Starting auto-backtest...")
+        service = BacktestService()
+        stats = service.run_backtest(
+            force=False,
+            eval_window_days=getattr(config, 'backtest_eval_window_days', 10),
+            min_age_days=getattr(config, 'backtest_min_age_days', 14),
+            limit=200,
+        )
+        logger.info(
+            f"Auto-backtest completed: processed={stats.get('processed')} "
+            f"saved={stats.get('saved')} completed={stats.get('completed')} "
+            f"insufficient={stats.get('insufficient')} errors={stats.get('errors')}"
+        )
+    except Exception as exc:
+        logger.warning(f"Auto-backtest failed (ignored): {exc}")
+
+
+def _all_stock_targets_succeeded(
+    stock_codes: Optional[List[str]],
+    results: List[Any],
+) -> bool:
+    """Return True only when every requested stock target produced a result.
+
+    ``StockAnalysisPipeline.run`` returns just the successful results, so
+    run completeness is "every requested code shows up in the results".
+    Both sides normalize to ``str(code)`` — exactly the normalization the
+    run marker's ``stock_codes`` field uses — and order/duplicates are
+    ignored. An empty target list is a vacuous success (pure-review
+    deployments keep their same-day dedup). Market-review completeness is
+    deliberately NOT part of this check: a failing review must never
+    resurrect the restart loop the dedup gate fixes (the daily run
+    backfills it).
+    """
+    try:
+        requested = {str(code) for code in (stock_codes or [])}
+        produced = {
+            str(getattr(result, "code", "")) for result in (results or [])
+        }
+        return requested.issubset(produced)
+    except Exception:  # pragma: no cover - defensive: a bookkeeping error
+        # must never break the analysis run; not recording the marker just
+        # makes the next startup re-run (fail-open).
+        return False
 
 
 def run_full_analysis(
@@ -666,38 +1145,116 @@ def run_full_analysis(
     stock_codes: Optional[List[str]] = None,
     *,
     raise_errors: bool = False,
+    analysis_targets: Optional[List[AnalysisTarget]] = None,
+    refresh_watchlist: bool = True,
 ) -> bool:
     """
     执行完整的分析流程（个股 + 大盘复盘）
 
-    这是定时任务调用的主函数
+    这是定时任务调用的主函数。券商（Futu / IBKR）持仓解析失败始终传播给调用方；
+    ``raise_errors`` 只控制持仓解析成功后的分析流程异常语义。
+    ``analysis_targets`` 与 ``stock_codes`` 对齐，携带结构化分析目标
+    （指数目标用于推导 market=cn 与能力矩阵）。
+    ``refresh_watchlist=False`` 仅用于已原子认领的定时快照，避免认领后再次热更新。
     """
+    # Capture the entry-level stock list for the run-marker scope: the local
+    # ``stock_codes`` variable is later replaced by the trading-day filter and
+    # Futu positions, so it must never feed the dedup decision (the marker
+    # fingerprint always comes from config.stock_list on both sides).
+    entry_stock_codes = stock_codes
+    # Portfolio resolution is its own CLI contract boundary. A broker import
+    # failure must reach the one-shot caller, while all later work keeps the
+    # existing run_full_analysis return-value semantics.
+    portfolio_stock_codes = _resolve_portfolio_stock_codes(args)
+    portfolio_is_empty = portfolio_stock_codes == []
+    market_review_requested = (
+        getattr(config, 'market_review_enabled', False)
+        and not getattr(args, 'no_market_review', False)
+    )
+    broker_name = _portfolio_display_name(args)
+    if portfolio_is_empty and not market_review_requested:
+        logger.info(
+            "No eligible %s positions in live account, "
+            "skipping stock analysis and market review for this run.",
+            broker_name,
+        )
+        _run_auto_backtest(config)
+        return True
+
     # Import pipeline modules outside the broad try/except so that import-time
     # failures propagate to the caller instead of being silently swallowed.
     from src.core.market_review import run_market_review
     from src.core.pipeline import StockAnalysisPipeline
 
+    global _LAST_ANALYSIS_FAILURE_REASON
+    _LAST_ANALYSIS_FAILURE_REASON = None
+
+    def _return_with_auto_backtest(result: bool) -> bool:
+        _run_auto_backtest(config)
+        return result
+
     try:
         _refresh_stock_index_cache_for_analysis(config)
+        if portfolio_stock_codes is not None:
+            stock_codes = portfolio_stock_codes
+            analysis_targets = None
 
         # Issue #529: Hot-reload STOCK_LIST from .env on each scheduled run
-        if stock_codes is None:
+        if stock_codes is None and portfolio_stock_codes is None and refresh_watchlist:
             config.refresh_stock_list()
 
-        # Issue #373: Trading day filter (per-stock, per-market)
+        using_config_stock_list = stock_codes is None and portfolio_stock_codes is None
         effective_codes = stock_codes if stock_codes is not None else config.stock_list
+        # Fail fast on an empty persisted watchlist before trading-day filtering.
+        # Otherwise should_skip=True would mask the configuration error as success.
+        if (
+            not getattr(args, "dry_run", False)
+            and using_config_stock_list
+            and not effective_codes
+            and not market_review_requested
+        ):
+            _LAST_ANALYSIS_FAILURE_REASON = "empty_stock_list"
+            logger.error(
+                "No report generated in this run: STOCK_LIST is empty and market review is disabled."
+            )
+            return _return_with_auto_backtest(False)
+
+        # Issue #373: Trading day filter (per-stock, per-market)
         filtered_codes, effective_region, should_skip = _compute_trading_day_filter(
             config, args, effective_codes
         )
         if should_skip:
-            logger.info(
-                "今日所有相关市场均为非交易日，跳过执行。可使用 --force-run 强制执行。"
-            )
+            if portfolio_is_empty:
+                logger.info(
+                    "No eligible %s positions in live account; "
+                    "no stock analysis or market review needed, skipping run.",
+                    broker_name,
+                )
+            else:
+                logger.info(
+                    "All relevant markets are closed today, skipping run. "
+                    "Use --force-run to force execution."
+                )
             return True
         if set(filtered_codes) != set(effective_codes):
             skipped = set(effective_codes) - set(filtered_codes)
-            logger.info("今日休市股票已跳过: %s", skipped)
+            logger.info("Skipped closed-market stocks today: %s", skipped)
+        if analysis_targets is not None:
+            if len(analysis_targets) != len(effective_codes):
+                raise ValueError("analysis_targets must align with stock_codes")
+            remaining_pairs = list(zip(effective_codes, analysis_targets))
+            filtered_targets = []
+            for filtered_code in filtered_codes:
+                for index, (code, target) in enumerate(remaining_pairs):
+                    if code == filtered_code:
+                        filtered_targets.append(target)
+                        remaining_pairs.pop(index)
+                        break
+            analysis_targets = filtered_targets
         stock_codes = filtered_codes
+        skip_futu_stock_analysis = (
+            portfolio_stock_codes is not None and not stock_codes
+        )
 
         # 命令行参数 --single-notify 覆盖配置（#55）
         if getattr(args, 'single_notify', False):
@@ -726,6 +1283,17 @@ def run_full_analysis(
             and not args.no_market_review
             and (market_review_region or '') != ''
         )
+        if (
+            not getattr(args, "dry_run", False)
+            and not stock_codes
+            and using_config_stock_list
+            and not should_run_market_review
+        ):
+            _LAST_ANALYSIS_FAILURE_REASON = "empty_stock_list"
+            logger.error(
+                "No report generated in this run: STOCK_LIST is empty and market review is disabled."
+            )
+            return _return_with_auto_backtest(False)
         should_use_daily_market_context = (
             should_run_market_review
             and getattr(config, 'daily_market_context_enabled', True)
@@ -777,13 +1345,21 @@ def run_full_analysis(
             )
 
         # 1. 运行个股分析
-        results = pipeline.run(
-            stock_codes=stock_codes,
-            dry_run=args.dry_run,
-            send_notification=not args.no_notify,
-            merge_notification=merge_notification,
-            current_time=analysis_reference_time,
-        )
+        if skip_futu_stock_analysis:
+            if portfolio_is_empty:
+                logger.info("No eligible %s positions in live account, skipping stock analysis.", broker_name)
+            else:
+                logger.info("No %s positions left to analyze after trading-day filter, skipping stock analysis.", broker_name)
+            results = []
+        else:
+            results = pipeline.run(
+                stock_codes=stock_codes,
+                dry_run=args.dry_run,
+                send_notification=not args.no_notify,
+                merge_notification=merge_notification,
+                current_time=analysis_reference_time,
+                analysis_targets=analysis_targets,
+            )
 
         if should_use_daily_market_context and not market_context_summary:
             (
@@ -805,6 +1381,8 @@ def run_full_analysis(
         analysis_delay = getattr(config, 'analysis_delay', 0)
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
+        review_result = None
+        market_review_skipped_by_lock = False
         if should_run_market_review:
             schedule_mode = bool(
                 getattr(args, 'schedule', False)
@@ -828,7 +1406,8 @@ def run_full_analysis(
             if can_skip_market_review:
                 market_report = market_context_full_report or market_context_summary
                 logger.info(
-                    "复盘上下文可复用，跳过重复大盘复盘并复用上下文内容。"
+                    "Market review context is reusable, "
+                    "skipping duplicate market review and reusing context content."
                 )
                 _save_reused_market_review_report(
                     pipeline.notifier,
@@ -843,24 +1422,53 @@ def run_full_analysis(
                     and not args.no_notify
                     and pipeline.notifier.is_available()
                 ):
+                    reused_market_content = f"# 📈 大盘复盘\n\n{market_report}"
+                    reused_send_kwargs: Dict[str, Any] = {
+                        "email_send_to_all": True,
+                        "route_type": "report",
+                    }
+                    if _notifier_send_supports_viewmodel(pipeline.notifier):
+                        try:
+                            reused_vm = _resolve_market_review_viewmodel(
+                                config,
+                                pipeline=pipeline,
+                                review_result=None,
+                                market_report=reused_market_content,
+                                region=market_review_region,
+                                target_date=daily_market_context_target_date,
+                            )
+                            if reused_vm is not None:
+                                reused_send_kwargs["viewmodel"] = reused_vm
+                        except Exception as vm_exc:
+                            logger.warning(
+                                "Failed to build reused market review ViewModel; falling back to Markdown: %s",
+                                vm_exc,
+                            )
                     if pipeline.notifier.send(
-                        f"# 📈 大盘复盘\n\n{market_report}",
-                        email_send_to_all=True,
-                        route_type="report",
+                        reused_market_content,
+                        **reused_send_kwargs,
                     ):
-                        logger.info("复用本轮大盘上下文推送大盘复盘成功")
+                        logger.info("Sent market review notification using reused market context")
                     else:
-                        logger.warning("复用本轮大盘上下文推送大盘复盘失败")
+                        logger.warning("Failed to send market review notification using reused market context")
 
             review_result = None
+            market_review_skipped_by_lock = False
             if not can_skip_market_review:
                 if analysis_delay > 0:
-                    logger.info(f"等待 {analysis_delay} 秒后执行大盘复盘（避免API限流）...")
+                    logger.info(
+                        f"Waiting {analysis_delay}s before running market review (to avoid API rate limits)..."
+                    )
                     time.sleep(analysis_delay)
+
+                def _mark_market_review_lock_busy() -> None:
+                    nonlocal market_review_skipped_by_lock
+                    market_review_skipped_by_lock = True
 
                 review_result = _run_market_review_with_shared_lock(
                     config,
                     run_market_review,
+                    on_lock_busy=_mark_market_review_lock_busy,
                     notifier=pipeline.notifier,
                     analyzer=pipeline.analyzer,
                     search_service=pipeline.search_service,
@@ -898,6 +1506,35 @@ def run_full_analysis(
             elif can_reuse_market_context:
                 market_report = market_context_full_report or market_context_summary
 
+        expected_stock_report = (
+            not getattr(args, "dry_run", False)
+            and bool(stock_codes)
+            and not skip_futu_stock_analysis
+        )
+        deferred_failure_result = None
+        if expected_stock_report and results and not getattr(
+            pipeline, "_last_local_report_path", None
+        ):
+            _LAST_ANALYSIS_FAILURE_REASON = "report_save_failed"
+            save_error = getattr(pipeline, "_last_local_report_error", None) or "unknown error"
+            logger.error(
+                "Stock analysis results were generated, but failed to save summary report; "
+                "no local report file created: %s",
+                save_error,
+            )
+            deferred_failure_result = False
+        expected_market_report = (
+            not getattr(args, "dry_run", False)
+            and should_run_market_review
+        )
+        if (expected_stock_report or expected_market_report) and not results and not market_report:
+            _LAST_ANALYSIS_FAILURE_REASON = "no_report"
+            logger.error(
+                "No report generated in this run: "
+                "neither expected stock analysis nor market review produced results."
+            )
+            return _return_with_auto_backtest(False)
+
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
             parts = []
@@ -912,22 +1549,66 @@ def run_full_analysis(
             if parts:
                 combined_content = "\n\n---\n\n".join(parts)
                 if pipeline.notifier.is_available():
-                    if pipeline.notifier.send(combined_content, email_send_to_all=True, route_type="report"):
-                        logger.info("已合并推送（个股+大盘复盘）")
+                    merged_send_kwargs: Dict[str, Any] = {
+                        "email_send_to_all": True,
+                        "route_type": "report",
+                    }
+                    supports_vm = _notifier_send_supports_viewmodel(pipeline.notifier)
+                    if supports_vm:
+                        market_review_vm = None
+                        if market_report:
+                            try:
+                                market_review_vm = _resolve_market_review_viewmodel(
+                                    config,
+                                    pipeline=pipeline,
+                                    review_result=review_result,
+                                    market_report=market_report,
+                                    region=market_review_region,
+                                    target_date=daily_market_context_target_date,
+                                )
+                            except Exception as mr_vm_exc:
+                                logger.warning(
+                                    "Failed to resolve market review ViewModel for merged push: %s",
+                                    mr_vm_exc,
+                                )
+                        if results:
+                            # Attach merged ViewModel when market_report is absent or backed by a MarketReviewViewModel.
+                            vm_builder = getattr(pipeline.notifier, "build_report_viewmodel", None)
+                            if callable(vm_builder) and (not market_report or market_review_vm is not None):
+                                try:
+                                    report_type_val = str(getattr(config, "report_type", "simple") or "simple").lower()
+                                    merged_send_kwargs["viewmodel"] = vm_builder(
+                                        results,
+                                        summary_only=bool(
+                                            getattr(pipeline.notifier, "_report_summary_only", False)
+                                            or report_type_val == "brief"
+                                        ),
+                                        markdown_fallback=combined_content,
+                                        market_review=market_review_vm,
+                                    )
+                                except Exception as vm_exc:
+                                    logger.warning(
+                                        "Failed to build merged report ViewModel; falling back to Markdown: %s",
+                                        vm_exc,
+                                    )
+                        elif market_review_vm is not None:
+                            merged_send_kwargs["viewmodel"] = market_review_vm
+                    if pipeline.notifier.send(combined_content, **merged_send_kwargs):
+                        logger.info("Sent merged notification (stocks + market review)")
                     else:
-                        logger.warning("合并推送失败")
+                        logger.warning("Failed to send merged notification")
 
         # 输出摘要
         if results:
-            logger.info("\n===== 分析结果摘要 =====")
+            logger.info("\n===== Analysis Results Summary =====")
             for r in sorted(results, key=lambda x: x.sentiment_score, reverse=True):
                 emoji = r.get_emoji()
                 logger.info(
                     f"{emoji} {r.name}({r.code}): {r.operation_advice} | "
-                    f"评分 {r.sentiment_score} | {r.trend_prediction}"
+                    f"Score {r.sentiment_score} | {r.trend_prediction}"
                 )
 
-        logger.info("\n任务执行完成")
+        logger.info("\nTask execution completed")
 
         # === 新增：生成飞书云文档 ===
         try:
@@ -935,7 +1616,7 @@ def run_full_analysis(
 
             feishu_doc = FeishuDocManager()
             if feishu_doc.is_configured() and (results or market_report):
-                logger.info("正在创建飞书云文档...")
+                logger.info("Creating Feishu cloud doc...")
 
                 # 1. 准备标题 "01-01 13:01大盘复盘"
                 tz_cn = timezone(timedelta(hours=8))
@@ -960,7 +1641,7 @@ def run_full_analysis(
                 # 3. 创建文档
                 doc_url = feishu_doc.create_daily_doc(doc_title, full_content)
                 if doc_url:
-                    logger.info(f"飞书云文档创建成功: {doc_url}")
+                    logger.info(f"Feishu cloud doc created successfully: {doc_url}")
                     # 可选：将文档链接也推送到群里
                     if not args.no_notify:
                         pipeline.notifier.send(
@@ -969,32 +1650,56 @@ def run_full_analysis(
                         )
 
         except Exception as e:
-            logger.error(f"飞书文档生成失败: {e}")
+            logger.error(f"Failed to generate Feishu doc: {e}")
 
-        # === Auto backtest ===
-        try:
-            if getattr(config, 'backtest_enabled', False):
-                from src.services.backtest_service import BacktestService
-
-                logger.info("开始自动回测...")
-                service = BacktestService()
-                stats = service.run_backtest(
-                    force=False,
-                    eval_window_days=getattr(config, 'backtest_eval_window_days', 10),
-                    min_age_days=getattr(config, 'backtest_min_age_days', 14),
-                    limit=200,
-                )
-                logger.info(
-                    f"自动回测完成: processed={stats.get('processed')} saved={stats.get('saved')} "
-                    f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} errors={stats.get('errors')}"
-                )
-        except Exception as e:
-            logger.warning(f"自动回测失败（已忽略）: {e}")
-
-        return True
+        final_result = (
+            deferred_failure_result
+            if deferred_failure_result is not None
+            else True
+        )
+        # Startup daily dedup bookkeeping: only a genuinely successful AND
+        # complete run records the marker — every requested stock target
+        # must have produced a result (pipeline.run returns just the
+        # successes, so partial failures shrink ``results``). Skip paths,
+        # failures and partial-failure rounds must not record, otherwise a
+        # restart would wrongly dedup away the missing stocks. The scope
+        # reflects the entry-level stock list; the covered ``stock_codes``
+        # are written verbatim (str(code), same normalization as the
+        # completeness check); the stock-list fingerprint stays an
+        # observability field computed inside the marker module. The market
+        # review fields record the post trading-day filter decision and its
+        # effective region, so a review the filter dropped is not recorded
+        # as requested.
+        if (
+            final_result is True
+            and _all_stock_targets_succeeded(stock_codes, results)
+            and not getattr(args, "dry_run", False)
+        ):
+            # If the shared market review lock was busy and no reused report
+            # satisfied this region, do not mark this region as covered so a
+            # later startup can still run the missed market review.
+            marker_market_review_requested = should_run_market_review and not (
+                market_review_skipped_by_lock and not market_report
+            )
+            record_analysis_run_marker(
+                config,
+                scope="subset" if entry_stock_codes is not None else "full",
+                stock_codes=stock_codes,
+                market_review_requested=marker_market_review_requested,
+                market_review_completed=(
+                    bool(market_report) if marker_market_review_requested else None
+                ),
+                market_review_region=(
+                    market_review_region if marker_market_review_requested else None
+                ),
+                args=args,
+            )
+        return _return_with_auto_backtest(final_result)
 
     except Exception as e:
-        logger.exception(f"分析流程执行失败: {e}")
+        if _LAST_ANALYSIS_FAILURE_REASON is None:
+            _LAST_ANALYSIS_FAILURE_REASON = "runtime_error"
+        logger.exception(f"Analysis pipeline execution failed: {e}")
         if raise_errors:
             raise
         return False
@@ -1006,26 +1711,284 @@ def run_scheduled_analysis(
     stock_codes: Optional[List[str]] = None,
 ) -> bool:
     """Run scheduled analysis with failures propagated to the scheduler."""
-    return run_full_analysis(config, args, stock_codes, raise_errors=True)
+    scheduled_for = getattr(args, "_scheduled_for", None)
+    if scheduled_for is None:
+        return run_full_analysis(config, args, stock_codes, raise_errors=True)
+
+    from src.services.scheduled_analysis_claim import run_claimed_scheduled_analysis
+
+    return run_claimed_scheduled_analysis(
+        config, args, scheduled_for,
+        lambda snapshot: run_full_analysis(
+            snapshot, args, stock_codes, raise_errors=True, refresh_watchlist=False,
+        ),
+    )
 
 
 def _run_analysis_with_runtime_scheduler_lock(
     config: Config,
     args: argparse.Namespace,
     stock_codes: Optional[List[str]] = None,
-) -> None:
+    analysis_targets: Optional[List[AnalysisTarget]] = None,
+) -> bool:
     from src.services.runtime_scheduler import run_with_global_analysis_lock
+
+    task_result: Dict[str, bool] = {"ok": True}
+
+    def _locked_task_runner(
+        locked_config: Config,
+        locked_args: argparse.Namespace,
+        locked_stock_codes: Optional[List[str]] = None,
+    ) -> bool:
+        if analysis_targets is None:
+            result = run_full_analysis(locked_config, locked_args, locked_stock_codes)
+        else:
+            result = run_full_analysis(
+                locked_config,
+                locked_args,
+                locked_stock_codes,
+                analysis_targets=analysis_targets,
+            )
+        task_result["ok"] = bool(result)
+        return task_result["ok"]
 
     # Keep startup/triggered analysis in sync with API runtime scheduler and
     # run-now entrypoint. Blocking is expected here because startup paths should
     # wait for an in-flight job before returning a response.
-    run_with_global_analysis_lock(
-        task_runner=run_full_analysis,
+    lock_acquired = run_with_global_analysis_lock(
+        task_runner=_locked_task_runner,
         config=config,
         args=args,
         stock_codes=stock_codes,
         blocking=True,
     )
+    return bool(lock_acquired and task_result["ok"])
+
+
+_ADDRESS_IN_USE_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "EADDRINUSE", None),
+        getattr(errno, "WSAEADDRINUSE", None),
+        48,
+        98,
+        10048,
+    )
+    if isinstance(code, int)
+)
+
+_SKIPPABLE_MULTI_TARGET_BIND_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "EADDRNOTAVAIL", None),
+        getattr(errno, "WSAEADDRNOTAVAIL", None),
+        getattr(errno, "EAFNOSUPPORT", None),
+        getattr(errno, "WSAEAFNOSUPPORT", None),
+        getattr(errno, "EPROTONOSUPPORT", None),
+        getattr(errno, "WSAEPROTONOSUPPORT", None),
+        47,
+        49,
+        93,
+        97,
+        99,
+        10043,
+        10047,
+        10049,
+    )
+    if isinstance(code, int)
+)
+
+
+def _has_local_tcp_conflict(host: str, port: int, bind_target: tuple | None) -> bool:
+    """Confirm a listener or an exclusive wildcard bind without contacting remote hosts."""
+    import ipaddress
+
+    if not port:
+        return False
+    if bind_target is not None:
+        targets = [bind_target]
+    else:
+        try:
+            infos = socket.getaddrinfo(host or None, port, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+        except OSError:
+            return False
+        targets = [(family, address) for family, _, _, _, address in infos]
+    for family, address in targets:
+        ip = ipaddress.ip_address(address[0])
+        if ip.is_unspecified:
+            address = ("::1" if ip.version == 6 else "127.0.0.1", port)
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                if not (ip.is_loopback or ip.is_unspecified):
+                    # Verify ownership of this exact address on an ephemeral port.
+                    # Keep the IPv6 scope ID and connect without resolving again.
+                    probe.bind((address[0], 0, *address[2:]))
+                try:
+                    probe.connect(address)
+                    return True
+                except OSError:
+                    pass
+        except OSError:
+            continue
+        # On Winsock an exclusive wildcard bind rejects a specific bind with
+        # WSAEACCES even before listen(). A matching wildcard bind gives
+        # WSAEADDRINUSE instead. Never listen or enable address reuse here.
+        if sys.platform == "win32" and not ip.is_unspecified:
+            wildcard = "::" if family == socket.AF_INET6 else "0.0.0.0"
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as check:
+                    if family == socket.AF_INET6:
+                        check.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    check.bind((wildcard, port))
+            except OSError as exc:
+                if (getattr(exc, "winerror", None) or exc.errno) in _ADDRESS_IN_USE_ERRNOS:
+                    return True
+    return False
+
+
+def _is_address_in_use_error(
+    exc: BaseException, host: str = "", port: int = 0, *, bind_target: tuple | None = None
+) -> bool:
+    """Return True only when ``exc`` represents an address/port-in-use bind conflict."""
+    if not isinstance(exc, OSError) or isinstance(exc, (socket.gaierror, socket.herror)):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    code = winerror if isinstance(winerror, int) else exc.errno
+    # Winsock may report an exclusive wildcard listener as WSAEACCES. asyncio
+    # can rewrap this as errno 13. A policy denial alone must never cause retries.
+    if code == 10013 or (sys.platform == "win32" and code == errno.EACCES):
+        return _has_local_tcp_conflict(host, port, bind_target)
+    if isinstance(code, int):
+        return code in _ADDRESS_IN_USE_ERRNOS
+    message = str(exc).lower()
+    return (
+        "address already in use" in message
+        or "eaddrinuse" in message
+        or "only one usage of each socket address" in message
+    )
+
+
+def _is_skippable_multi_target_bind_error(exc: BaseException) -> bool:
+    """Return True when one resolved family/address is unavailable on a multi-address host."""
+    if (
+        not isinstance(exc, OSError)
+        or isinstance(exc, (socket.gaierror, socket.herror))
+        or _is_address_in_use_error(exc)
+    ):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return winerror in _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS
+    err_no = getattr(exc, "errno", None)
+    if isinstance(err_no, int):
+        return err_no in _SKIPPABLE_MULTI_TARGET_BIND_ERRNOS
+    return False
+
+
+def _probe_api_server_bind(host: str, port: int) -> list[socket.socket] | None:
+    """Return owned sockets only if resolving the hostname again would retry unusable addresses."""
+    try:
+        addr_infos = socket.getaddrinfo(
+            host or None,
+            port,
+            socket.AF_UNSPEC,
+            socket.SOCK_STREAM,
+            0,
+            socket.AI_PASSIVE,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {exc}") from exc
+
+    targets: list[tuple[int, int, object]] = []
+    seen_targets: set[tuple[int, int, object]] = set()
+    for af, socktype, _proto, _canonname, sockaddr in addr_infos:
+        key = (af, socktype, sockaddr)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(key)
+
+    if not targets:
+        raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: no bindable address resolved")
+
+    bound_probes: list[socket.socket] = []
+    last_socket_error: OSError | None = None
+    try:
+        for af, socktype, sockaddr in targets:
+            try:
+                probe = socket.socket(af, socktype)
+            except OSError as exc:
+                if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
+                    last_socket_error = exc
+                    continue
+                raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {exc}") from exc
+            if (
+                af == socket.AF_INET6
+                and hasattr(socket, "IPPROTO_IPV6")
+                and hasattr(socket, "IPV6_V6ONLY")
+                and hasattr(probe, "setsockopt")
+            ):
+                try:
+                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            try:
+                probe.bind(sockaddr)
+            except OSError as exc:
+                try:
+                    probe.close()
+                except OSError:
+                    pass
+                if _is_address_in_use_error(exc, host, port, bind_target=(af, sockaddr)):
+                    raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
+                if len(targets) > 1 and _is_skippable_multi_target_bind_error(exc):
+                    last_socket_error = exc
+                    continue
+                raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {exc}") from exc
+            bound_probes.append(probe)
+        if not bound_probes:
+            detail = (
+                last_socket_error
+                if last_socket_error is not None
+                else "no bindable address resolved"
+            )
+            raise RuntimeError(
+                f"FastAPI server failed to bind {host}:{port}: {detail}"
+            ) from last_socket_error
+        if last_socket_error is not None:
+            # Hand every usable address to Uvicorn, including IPv6 scope IDs.
+            usable, bound_probes = bound_probes, []
+            return usable
+        return None
+    finally:
+        for probe in bound_probes:
+            try:
+                probe.close()
+            except OSError:
+                pass
+
+
+def _has_active_console_error_handler(target_logger: logging.Logger) -> bool:
+    """Return True if ``target_logger`` will emit ERROR records to stdout/stderr."""
+    if logging.root.manager.disable >= logging.ERROR or not target_logger.isEnabledFor(logging.ERROR):
+        return False
+    current: logging.Logger | None = target_logger
+    saw_any_handler = False
+    while current is not None:
+        for handler in current.handlers:
+            saw_any_handler = True
+            if (
+                isinstance(handler, logging.StreamHandler)
+                and getattr(handler, "stream", None) in (sys.stdout, sys.stderr)
+                and handler.level <= logging.ERROR
+            ):
+                return True
+        if not current.propagate:
+            break
+        current = current.parent
+    if not saw_any_handler and logging.lastResort is not None:
+        return logging.lastResort.level <= logging.ERROR
+    return False
 
 
 def start_api_server(host: str, port: int, config: Config) -> None:
@@ -1037,17 +2000,8 @@ def start_api_server(host: str, port: int, config: Config) -> None:
         port: 监听端口
         config: 配置对象
     """
-    import socket
     import threading
     import uvicorn
-
-    probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind((host, port))
-    except OSError as exc:
-        raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc
-    finally:
-        probe.close()
 
     level_name = (config.log_level or "INFO").lower()
     use_config_signal_handlers = True
@@ -1065,6 +2019,9 @@ def start_api_server(host: str, port: int, config: Config) -> None:
     # machines. Importing first keeps the heavy work out of the probe window;
     # genuine import failures still surface immediately to the caller.
     from api.app import app as fastapi_app
+    from api.middlewares.security_guard import uvicorn_proxy_kwargs
+
+    uvicorn_kwargs.update(uvicorn_proxy_kwargs())
 
     try:
         uvicorn_config = uvicorn.Config(
@@ -1088,34 +2045,110 @@ def start_api_server(host: str, port: int, config: Config) -> None:
             uvicorn_server.install_signal_handlers = False
 
     startup_error: list[BaseException] = []
+    startup_bind_errors: list[OSError] = []
+
+    orig_startup = getattr(uvicorn_server, "startup", None)
+    if inspect.iscoroutinefunction(orig_startup):
+        async def _startup_with_bind_capture(*s_args, **s_kwargs):
+            import asyncio
+
+            loop = asyncio.get_running_loop()
+            orig_create_server = getattr(loop, "create_server", None)
+            patched_loop = False
+            if callable(orig_create_server):
+                expected_host = getattr(uvicorn_config, "host", host)
+                expected_port = getattr(uvicorn_config, "port", port)
+
+                async def _create_server_with_capture(*cs_args, **cs_kwargs):
+                    try:
+                        return await orig_create_server(*cs_args, **cs_kwargs)
+                    except OSError as exc:
+                        actual_host = (
+                            cs_args[1]
+                            if len(cs_args) > 1
+                            else cs_kwargs.get("host", expected_host)
+                        )
+                        actual_port = (
+                            cs_args[2]
+                            if len(cs_args) > 2
+                            else cs_kwargs.get("port", expected_port)
+                        )
+                        if (
+                            "sock" not in cs_kwargs
+                            and actual_host == expected_host
+                            and actual_port == expected_port
+                        ):
+                            startup_bind_errors.append(exc)
+                        raise
+
+                try:
+                    loop.create_server = _create_server_with_capture  # type: ignore[method-assign]
+                    patched_loop = True
+                except (AttributeError, TypeError):
+                    patched_loop = False
+            try:
+                return await orig_startup(*s_args, **s_kwargs)
+            finally:
+                if patched_loop:
+                    try:
+                        loop.create_server = orig_create_server  # type: ignore[method-assign]
+                    except (AttributeError, TypeError):
+                        pass
+
+        uvicorn_server.startup = _startup_with_bind_capture  # type: ignore[method-assign]
+
+    def close_partial_sockets() -> None:
+        for sock in partial_sockets or ():
+            sock.close()
 
     def run_server():
         try:
-            uvicorn_server.run()
-        except Exception as exc:  # noqa: BLE001 - surface startup issues to caller promptly
+            if partial_sockets:
+                uvicorn_server.run(sockets=partial_sockets)
+            else:
+                uvicorn_server.run()
+        except (Exception, SystemExit) as exc:
             startup_error.append(exc)
+        finally:
+            close_partial_sockets()
 
-    thread = threading.Thread(target=run_server, daemon=True)
-    thread.start()
+    def _raise_from_startup_failure() -> None:
+        if startup_bind_errors:
+            thread.join(timeout=1.0)
+            bind_exc = startup_bind_errors[0]
+            if _is_address_in_use_error(bind_exc, host, port):
+                raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from bind_exc
+            raise RuntimeError(f"FastAPI server failed to bind {host}:{port}: {bind_exc}") from bind_exc
+        if startup_error:
+            err = startup_error[0]
+            if isinstance(err, SystemExit):
+                raise RuntimeError(
+                    f"FastAPI server exited during startup: {host}:{port} (code={err.code})"
+                ) from err
+            raise RuntimeError(f"FastAPI server failed to start: {host}:{port}; {err}") from err
+
+    partial_sockets = _probe_api_server_bind(host, port)
+    try:
+        thread = threading.Thread(target=run_server, daemon=True)
+        thread.start()
+    except BaseException:
+        close_partial_sockets()
+        raise
 
     timeout_seconds = 3.0
     wait_deadline = time.time() + timeout_seconds
     while time.time() < wait_deadline:
-        if startup_error:
-            raise RuntimeError(
-                f"FastAPI server failed to start: {host}:{port}; {startup_error[0]}"
-            )
+        _raise_from_startup_failure()
         if uvicorn_server.started:
-            logger.info(f"FastAPI 服务已启动: http://{host}:{port}")
+            logger.info(f"FastAPI server started: http://{host}:{port}")
             return
         if not thread.is_alive():
             break
         time.sleep(0.05)
 
-    if startup_error:
-        raise RuntimeError(f"FastAPI server failed to start: {host}:{port}; {startup_error[0]}")
+    _raise_from_startup_failure()
     if uvicorn_server.started:
-        logger.info(f"FastAPI 服务已启动: http://{host}:{port}")
+        logger.info(f"FastAPI server started: http://{host}:{port}")
         return
     if not thread.is_alive():
         raise RuntimeError(f"FastAPI 服务器启动后立即退出: {host}:{port}")
@@ -1161,21 +2194,78 @@ def start_bot_stream_clients(config: Config) -> None:
         except Exception as exc:
             logger.error(f"[Main] Failed to start Feishu Stream client: {exc}")
 
+    # 启动企微智能机器人长连接客户端（Issue #755 Phase 1）
+    if getattr(config, 'wecom_aibot_enabled', False):
+        try:
+            from bot.platforms import start_wecom_aibot_background, WECOM_AIBOT_SDK_AVAILABLE
+            if WECOM_AIBOT_SDK_AVAILABLE:
+                if start_wecom_aibot_background():
+                    logger.info("[Main] WeCom AI Bot client started in background.")
+                else:
+                    logger.warning("[Main] WeCom AI Bot client failed to start.")
+            else:
+                logger.warning("[Main] WeCom AI Bot enabled but SDK is missing.")
+                logger.warning("[Main] Run: pip install wecom-aibot-python-sdk")
+        except Exception as exc:
+            logger.error(f"[Main] Failed to start WeCom AI Bot client: {exc}")
+
 
 def _resolve_scheduled_stock_codes(stock_codes: Optional[List[str]]) -> Optional[List[str]]:
     """Scheduled runs should always read the latest persisted watchlist."""
     if stock_codes is not None:
         logger.warning(
-            "定时模式下检测到 --stocks 参数；计划执行将忽略启动时股票快照，并在每次运行前重新读取最新的 STOCK_LIST。"
+            "--stocks flag detected in schedule mode; scheduled runs will ignore the startup stock snapshot "
+            "and reload the latest STOCK_LIST before each run."
         )
     return None
 
 
+def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
+    """Whether the active mode consumes a stock list at all.
+
+    Modes that do not analyze the watchlist must not parse/classify
+    ``--stocks``/``STOCK_LIST`` tokens nor refresh the stock-index registry
+    before the mode dispatch, otherwise an unsupported index token would
+    wrongly block a run that never consumes it. Covered modes:
+    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--serve-only``/``--webui-only``,
+    ``--portfolio`` (any value) and ``--schedule``/``config.schedule_enabled``.
+    ``--serve`` (not serve-only) and plain one-shot runs still consume the
+    stock list and stay outside the guard. The webui-only flag is read
+    directly here because the webui -> serve mapping happens only later in
+    ``main()``.
+    """
+    return bool(
+        getattr(args, "backtest", False)
+        or getattr(args, "etf_rotation", False)
+        or getattr(args, "market_review", False)
+        or getattr(args, "serve_only", False)
+        or getattr(args, "webui_only", False)
+        or bool(getattr(args, "portfolio", None))
+        or getattr(args, "schedule", False)
+        or getattr(config, "schedule_enabled", False)
+    )
+
+
 def _reload_runtime_config() -> Config:
     """Reload config from the latest persisted `.env` values for scheduled runs."""
+    Config.capture_bootstrap_process_env()
     _reload_env_file_values_preserving_overrides()
-    Config.reset_instance()
-    return get_config()
+    Config.reset_instance(preserve_bootstrap_process_env=True)
+    new_config = get_config()
+
+    # Drop the module-level ToolRegistry so the next
+    # ``build_agent_executor`` / ``build_agent_chat_executor`` call rebuilds
+    # it against the freshly-loaded Config and picks up new
+    # ``AGENT_*_TOOL_TIMEOUT_S`` overrides (Issue #1890). Wrap in try/except
+    # so a future runtime reset helper cannot crash scheduled-job bootstrap.
+    try:
+        from src.agent.factory import reset_tool_registry
+
+        reset_tool_registry()
+    except Exception as exc:  # pragma: no cover - defensive guard
+        logger.warning("Failed to reset tool registry during config reload: %s", exc)
+
+    return new_config
 
 
 def _build_schedule_time_provider(default_schedule_time: str):
@@ -1235,49 +2325,131 @@ def _build_schedule_times_provider(default_schedule_time: str):
     return _provider
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     """
     主入口函数
 
     Returns:
         退出码（0 表示成功）
     """
-    # 解析命令行参数
-    args = parse_arguments()
+    # 解析命令行参数（兼容零参测试 mock `main.parse_arguments`）
+    args = parse_arguments() if argv is None else parse_arguments(argv)
+    if getattr(args, "json", False) and not getattr(args, "doctor", False):
+        print("ERROR: --json 必须与 --doctor 配合使用", file=sys.stderr)
+        return 2
+    doctor_mode = bool(getattr(args, "doctor", False))
+    doctor_json_mode = bool(doctor_mode and getattr(args, "json", False))
+    if doctor_mode:
+        ignored_flags = [
+            flag for attr, flag in (
+                ("serve", "--serve"),
+                ("serve_only", "--serve-only"),
+                ("webui_only", "--webui-only"),
+                ("stocks", "--stocks"),
+                ("schedule", "--schedule"),
+                ("market_review", "--market-review"),
+                ("etf_rotation", "--etf-rotation"),
+            )
+            if getattr(args, attr, False)
+        ]
+        if ignored_flags:
+            print(
+                f"NOTICE: --doctor runs standalone diagnostics and ignores {', '.join(ignored_flags)}.",
+                file=sys.stderr,
+            )
 
     # 在配置加载前先初始化 bootstrap 日志，确保早期失败也能落盘
-    try:
-        _setup_bootstrap_logging(debug=args.debug)
-    except Exception as exc:
-        logging.basicConfig(
-            level=logging.DEBUG if getattr(args, "debug", False) else logging.INFO,
-            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-            stream=sys.stderr,
-        )
-        logger.warning("Bootstrap 日志初始化失败，已回退到 stderr: %s", exc)
+    if not doctor_mode:
+        try:
+            _setup_bootstrap_logging(debug=args.debug)
+        except Exception as exc:
+            logging.basicConfig(
+                level=logging.DEBUG if getattr(args, "debug", False) else logging.INFO,
+                format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                stream=sys.stderr,
+            )
+            logger.warning("Bootstrap logging initialization failed, falling back to stderr: %s", exc)
 
     # 加载配置（在 bootstrap logging 之后执行，确保异常有日志）
     try:
-        config = get_config()
+        if doctor_mode:
+            # Config construction and validation contain useful operational
+            # warnings, but doctor output must be the only observable output
+            # and must never create a log file or leak a raw URL/token.
+            previous_logging_disable = logging.root.manager.disable
+            logging.disable(logging.CRITICAL)
+            try:
+                config = get_config()
+            finally:
+                logging.disable(previous_logging_disable)
+        else:
+            config = get_config()
     except Exception as exc:
-        logger.exception("加载配置失败: %s", exc)
+        if doctor_mode:
+            from src.llm.local_cli_backend import redact_diagnostic_text
+
+            redacted_err = redact_diagnostic_text(str(exc))
+            if doctor_json_mode:
+                print(
+                    json.dumps(
+                        {"status": "error", "error": redacted_err},
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"DSA Doctor Diagnostic Status: ERROR\n加载配置失败: {redacted_err}")
+            return 1
+        logger.exception("Failed to load config: %s", exc)
         return 1
+
+    if doctor_mode:
+        from src.services.doctor_service import (
+            format_doctor_report,
+            run_doctor_diagnostics,
+        )
+
+        try:
+            previous_logging_disable = logging.root.manager.disable
+            logging.disable(logging.CRITICAL)
+            try:
+                report = run_doctor_diagnostics(config)
+            finally:
+                logging.disable(previous_logging_disable)
+        except Exception as exc:
+            from src.llm.local_cli_backend import redact_diagnostic_text
+
+            redacted_err = redact_diagnostic_text(str(exc))
+            if doctor_json_mode:
+                print(
+                    json.dumps(
+                        {"status": "error", "error": redacted_err},
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"DSA Doctor Diagnostic Status: ERROR\n诊断执行失败: {redacted_err}")
+            return 1
+
+        if doctor_json_mode:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_doctor_report(report))
+        return 0 if report.get("status") != "error" else 1
 
     # 配置日志（输出到控制台和文件）
     try:
         _setup_runtime_logging(config.log_dir, debug=args.debug)
     except Exception as exc:
-        logger.exception("切换到配置日志目录失败: %s", exc)
+        logger.exception("Failed to switch to configured log directory: %s", exc)
         return 1
 
     logger.info("=" * 60)
-    logger.info("A股自选股智能分析系统 启动")
-    logger.info(f"运行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info("Daily Stock Analysis System starting")
+    logger.info(f"Run time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info("=" * 60)
 
     # 验证配置
-    warnings = config.validate()
-    for warning in warnings:
+    for warning in _startup_config_warnings(config, args):
         logger.warning(warning)
 
     if getattr(args, "check_notify", False):
@@ -1291,14 +2463,52 @@ def main() -> int:
         return 0 if result.ok else 1
 
     # 解析股票列表（统一为大写 Issue #355）
+    # Story 1.5: 一次性 --stocks 入口使用 parse_analysis_target 构造结构化
+    # AnalysisTarget 列表，指数目标（sh/sz/csi 前缀与 .CSI alias）在入口即保留
+    # 身份语义；unsupported 目标（如未登记 .CSI）在入口明确拒绝，不进入 provider。
+    # 不消费个股列表的模式（回测/大盘复盘/仅服务/portfolio/定时）整体跳过
+    # 分类与索引刷新（_skips_stock_entry），避免无关坏 token 拦截模式主体。
+    _skip_stock_entry = _skips_stock_entry(args, config)
+    if args.stocks and getattr(args, "portfolio", None):
+        logger.info("--portfolio also specified; portfolio will override --stocks during analysis")
     stock_codes = None
-    if args.stocks:
-        stock_codes = [
-            resolve_index_stock_code_for_analysis(c)
-            for c in split_stock_list(args.stocks)
-            if (c or "").strip()
-        ]
-        logger.info(f"使用命令行指定的股票列表: {stock_codes}")
+    analysis_targets = None
+    if args.stocks and not _skip_stock_entry:
+        # 在解析 --stocks 前先 best-effort 刷新股票索引注册表，保证首次运行能吃到
+        # 刷新后的 alias/身份；失败/超时/禁用不阻断分析。仅 --stocks 入口需要，
+        # 其他模式由 run_full_analysis 内的既有刷新覆盖。
+        _refresh_stock_index_cache_for_analysis(config)
+        tokens = [c for c in split_stock_list(args.stocks) if (c or "").strip()]
+        resolved = _classify_stock_list_tokens(tokens, entry_label="--stocks")
+        if resolved is None:
+            return 1
+        stock_codes, analysis_targets = resolved
+        logger.info(f"Using CLI-specified stock list: {stock_codes}")
+    elif (
+        os.getenv("GITHUB_ACTIONS") == "true"
+        and not _skip_stock_entry
+    ):
+        # 每日工作流（GITHUB_ACTIONS=true）无参数运行 `python main.py`（full 或
+        # stocks-only 模式）：把 STOCK_LIST token 分类为与一次性 --stocks 等价的
+        # 结构化 target，显式指数 token 进入指数路径、个股 token 保持既有路径。
+        # 不消费个股列表的模式由 _skips_stock_entry 整体跳过（不刷新不分类），
+        # 本地默认路径不在本入口构造 target。
+        raw_value = config.stock_list or []
+        raw_tokens = (
+            split_stock_list(raw_value)
+            if isinstance(raw_value, str)
+            else [str(c).strip() for c in raw_value if str(c or "").strip()]
+        )
+        raw_tokens = [c for c in raw_tokens if (c or "").strip()]
+        if raw_tokens:
+            _refresh_stock_index_cache_for_analysis(config)
+            resolved = _classify_stock_list_tokens(
+                raw_tokens, entry_label="GitHub Actions STOCK_LIST"
+            )
+            if resolved is None:
+                return 1
+            stock_codes, analysis_targets = resolved
+            logger.info(f"GitHub Actions default STOCK_LIST: {stock_codes}")
 
     # === 处理 --webui / --webui-only 参数，映射到 --serve / --serve-only ===
     if args.webui:
@@ -1331,19 +2541,18 @@ def main() -> int:
         # This keeps Web settings, status, and run-now actions attached to the real
         # scheduler instead of a separate CLI loop.
         os.environ.pop(CLI_SCHEDULER_OWNER_ENV, None)
-        if args.serve_only:
-            os.environ[RUNTIME_SCHEDULER_SUPPRESS_START_ENV] = "true"
-        else:
-            os.environ.pop(RUNTIME_SCHEDULER_SUPPRESS_START_ENV, None)
-        runtime_schedule_requested = not args.serve_only and (
-            args.schedule or config.schedule_enabled
-        )
-        if not args.serve_only and args.schedule:
+        os.environ.pop(RUNTIME_SCHEDULER_SUPPRESS_START_ENV, None)
+        runtime_schedule_requested = args.schedule or config.schedule_enabled
+        if args.schedule:
             os.environ[RUNTIME_SCHEDULER_FORCE_ENABLED_ENV] = "true"
         else:
             os.environ.pop(RUNTIME_SCHEDULER_FORCE_ENABLED_ENV, None)
         if runtime_schedule_requested:
-            runtime_run_immediately = config.schedule_run_immediately
+            # ``--serve-only`` must restore persisted schedules, but it must not
+            # turn service/Desktop startup into an immediate analysis run.
+            runtime_run_immediately = (
+                False if args.serve_only else config.schedule_run_immediately
+            )
             if getattr(args, 'no_run_immediately', False):
                 runtime_run_immediately = False
             os.environ[RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV] = (
@@ -1351,7 +2560,7 @@ def main() -> int:
             )
         else:
             os.environ.pop(RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV, None)
-        os.environ[RUNTIME_SCHEDULER_ARGS_ENV] = json.dumps({
+        runtime_scheduler_args = {
             "no_notify": bool(getattr(args, "no_notify", False)),
             "no_market_review": bool(getattr(args, "no_market_review", False)),
             "dry_run": bool(getattr(args, "dry_run", False)),
@@ -1359,15 +2568,25 @@ def main() -> int:
             "single_notify": bool(getattr(args, "single_notify", False)),
             "no_context_snapshot": bool(getattr(args, "no_context_snapshot", False)),
             "workers": getattr(args, "workers", None),
-        })
+        }
+        if getattr(args, "portfolio", None):
+            runtime_scheduler_args["portfolio"] = args.portfolio
+        os.environ[RUNTIME_SCHEDULER_ARGS_ENV] = json.dumps(runtime_scheduler_args)
         if not prepare_webui_frontend_assets():
-            logger.warning("前端静态资源未就绪，继续启动 FastAPI 服务（Web 页面可能不可用）")
+            logger.warning(
+                "Frontend static assets not ready, continuing to start FastAPI server "
+                "(Web UI may be unavailable)"
+            )
         try:
             start_api_server(host=args.host, port=args.port, config=config)
             bot_clients_started = True
         except Exception as e:
-            logger.error(f"启动 FastAPI 服务失败: {e}")
+            failure_message = f"Failed to start FastAPI server: {e}"
+            logger.error(failure_message)
             if args.serve_only:
+                if not _has_active_console_error_handler(logger):
+                    sys.stderr.write(f"ERROR: {failure_message}\n")
+                    sys.stderr.flush()
                 return 1
             start_serve = False
 
@@ -1376,22 +2595,22 @@ def main() -> int:
 
     # === 仅 Web 服务模式：不自动执行分析 ===
     if args.serve_only:
-        logger.info("模式: 仅 Web 服务")
-        logger.info(f"Web 服务运行中: http://{args.host}:{args.port}")
-        logger.info("通过 /api/v1/analysis/analyze 接口触发分析")
-        logger.info(f"API 文档: http://{args.host}:{args.port}/docs")
-        logger.info("按 Ctrl+C 退出...")
+        logger.info("Mode: Web server only")
+        logger.info(f"Web server running: http://{args.host}:{args.port}")
+        logger.info("Trigger analysis via /api/v1/analysis/analyze")
+        logger.info(f"API docs: http://{args.host}:{args.port}/docs")
+        logger.info("Press Ctrl+C to exit...")
         try:
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
-            logger.info("\n用户中断，程序退出")
+            logger.info("\nInterrupted by user, exiting")
         return 0
 
     try:
         # 模式0: 回测
         if getattr(args, 'backtest', False):
-            logger.info("模式: 回测")
+            logger.info("Mode: Backtest")
             from src.services.backtest_service import BacktestService
 
             service = BacktestService()
@@ -1401,8 +2620,21 @@ def main() -> int:
                 eval_window_days=getattr(args, 'backtest_days', None),
             )
             logger.info(
-                f"回测完成: processed={stats.get('processed')} saved={stats.get('saved')} "
-                f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} errors={stats.get('errors')}"
+                f"Backtest completed: processed={stats.get('processed')} saved={stats.get('saved')} "
+                f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} "
+                f"errors={stats.get('errors')}"
+            )
+            return 0
+
+        # 模式0.5: ETF 轮动（规则化，不调用 LLM）
+        if getattr(args, 'etf_rotation', False):
+            logger.info("Mode: ETF rotation")
+            from src.services.etf_rotation_service import run_etf_rotation
+
+            report = run_etf_rotation(config, send_notification=not args.no_notify)
+            logger.info(
+                "ETF rotation completed: as_of=%s target=%s failed=%s",
+                f"{report.as_of:%Y-%m-%d}", report.target_weights, list(report.failed_codes),
             )
             return 0
 
@@ -1423,13 +2655,16 @@ def main() -> int:
                     getattr(config, 'market_review_region', 'cn') or 'cn', open_markets
                 )
                 if effective_region == '':
-                    logger.info("今日大盘复盘相关市场均为非交易日，跳过执行。可使用 --force-run 强制执行。")
+                    logger.info(
+                        "All markets relevant to market review are closed today, skipping run. "
+                        "Use --force-run to force execution."
+                    )
                     return 0
 
-            logger.info("模式: 仅大盘复盘")
+            logger.info("Mode: Market review only")
             notifier, analyzer, search_service = build_market_review_runtime(config)
 
-            _run_market_review_with_shared_lock(
+            market_review_result = _run_market_review_with_shared_lock(
                 config,
                 run_market_review,
                 notifier=notifier,
@@ -1439,24 +2674,30 @@ def main() -> int:
                 override_region=effective_region,
                 trigger_source="cli",
             )
-            return 0
+            return 0 if market_review_result else 1
 
         # 模式2: 定时任务模式
         if args.schedule or config.schedule_enabled:
             if start_serve:
-                logger.info("模式: Web/API runtime scheduler")
-                logger.info(f"Web 服务运行中: http://{args.host}:{args.port}")
-                logger.info("Web/API runtime scheduler 已接管定时任务，保存设置会作用于当前进程")
-                logger.info("按 Ctrl+C 退出...")
+                # 模式2 + Web 服务：此路径来自 --schedule/--webui/--serve 与
+                # config.schedule_enabled 的组合（均已入 guard），由 API runtime
+                # scheduler 接管；--serve-only 已在上面 serve_only 分支返回。
+                logger.info("Mode: Web/API runtime scheduler")
+                logger.info(f"Web server running: http://{args.host}:{args.port}")
+                logger.info(
+                    "Web/API runtime scheduler has taken over scheduled tasks; "
+                    "saved settings apply to the current process"
+                )
+                logger.info("Press Ctrl+C to exit...")
                 try:
                     while True:
                         time.sleep(1)
                 except KeyboardInterrupt:
-                    logger.info("\n用户中断，程序退出")
+                    logger.info("\nInterrupted by user, exiting")
                 return 0
 
-            logger.info("模式: 定时任务")
-            logger.info(f"每日执行时间: {config.schedule_time}")
+            logger.info("Mode: Scheduled")
+            logger.info(f"Daily run time: {config.schedule_time}")
 
             # Determine whether to run immediately:
             # Command line arg --no-run-immediately overrides config if present.
@@ -1465,16 +2706,88 @@ def main() -> int:
             if getattr(args, 'no_run_immediately', False):
                 should_run_immediately = False
 
-            logger.info(f"启动时立即执行: {should_run_immediately}")
+            logger.info(f"Run immediately on startup: {should_run_immediately}")
 
             from src.scheduler import run_with_schedule
-            scheduled_stock_codes = _resolve_scheduled_stock_codes(stock_codes)
+            scheduled_stock_codes = _resolve_scheduled_stock_codes(args.stocks or None)
             schedule_time_provider = _build_schedule_time_provider(config.schedule_time)
             schedule_times_provider = _build_schedule_times_provider(config.schedule_time)
 
-            def scheduled_task():
+            # Startup daily dedup gate (src/core/analysis_run_marker.py):
+            # only the startup-immediate invocation consults the gate; the
+            # daily scheduled invocations never do. --force-run bypasses the
+            # gate entirely (explicit request for an immediate full run,
+            # mirroring the trading-day skip override). The flag is consumed
+            # by the first task call whatever its outcome. Fail-open by design.
+            startup_gate_active = should_run_immediately
+
+            def scheduled_task(scheduled_for=None):
+                nonlocal startup_gate_active
+                gated, startup_gate_active = startup_gate_active, False
                 runtime_config = _reload_runtime_config()
-                run_full_analysis(runtime_config, args, scheduled_stock_codes)
+                force_run = getattr(args, "force_run", False)
+                if (
+                    gated
+                    and not force_run
+                    and getattr(runtime_config, "schedule_startup_dedup", True)
+                ):
+                    # Expected list = what THIS startup would actually
+                    # analyze, resolved through the same real target chain
+                    # as run_full_analysis (Futu portfolio first, .env
+                    # hot-reload second, trading-day filter last; schema 2
+                    # coverage gate). Only used for the skip decision; the
+                    # run below still applies its own filter. A resolution
+                    # failure or an empty portfolio resolution comes back
+                    # as a fail-open reason instead of an expected list —
+                    # the gate then never skips.
+                    expected_codes, due_review_region, fail_open_reason = (
+                        _resolve_gate_expected_stock_codes(
+                            runtime_config,
+                            args,
+                            stock_codes=scheduled_stock_codes,
+                        )
+                    )
+                    if fail_open_reason is not None:
+                        logger.info(
+                            "Startup immediate-run dedup check fail-open (%s), running analysis as normal",
+                            fail_open_reason,
+                        )
+                    else:
+                        decision = should_skip_startup_immediate_run(
+                            runtime_config,
+                            expected_stock_codes=expected_codes,
+                            market_review_due=due_review_region is not None,
+                            market_review_region=due_review_region,
+                        )
+                        if decision.skip:
+                            logger.info(
+                                "Startup immediate run skipped: today's full analysis already completed (%s)",
+                                decision.reason,
+                            )
+                            return
+                        logger.info(
+                            "Startup immediate-run dedup check passed: %s", decision.reason
+                        )
+                elif gated and force_run:
+                    logger.info("--force-run specified, skipping startup dedup check")
+                if scheduled_for is None:
+                    result = run_full_analysis(runtime_config, args, scheduled_stock_codes)
+                else:
+                    from src.services.scheduled_analysis_claim import ScheduledAnalysisSkipped
+
+                    scheduled_args = argparse.Namespace(**vars(args))
+                    scheduled_args._scheduled_for = scheduled_for
+                    try:
+                        result = run_scheduled_analysis(runtime_config, scheduled_args, scheduled_stock_codes)
+                    except ScheduledAnalysisSkipped:
+                        logger.info("Scheduled analysis already claimed; skipping occurrence %s", scheduled_for)
+                        return
+
+                if result is False:
+                    reason = _LAST_ANALYSIS_FAILURE_REASON or "unknown"
+                    raise RuntimeError(
+                        f"scheduled analysis reported failure: {reason}"
+                    )
 
             background_tasks = []
             if getattr(config, 'agent_event_monitor_enabled', False):
@@ -1487,7 +2800,7 @@ def main() -> int:
                     stats = alert_worker.run_once()
                     triggered_count = stats.get("triggered", 0)
                     if triggered_count:
-                        logger.info("[EventMonitor] 本轮触发 %d 条提醒", triggered_count)
+                        logger.info("[EventMonitor] Triggered %d alert(s) in this cycle", triggered_count)
 
                 background_tasks.append({
                     "task": event_monitor_task,
@@ -1502,6 +2815,7 @@ def main() -> int:
                 "run_immediately": should_run_immediately,
                 "background_tasks": background_tasks,
                 "schedule_time_provider": schedule_time_provider,
+                "pass_scheduled_for": True,
             }
             if hasattr(config, "schedule_times"):
                 schedule_kwargs["schedule_times"] = config.schedule_times
@@ -1511,16 +2825,38 @@ def main() -> int:
 
         # 模式3: 正常单次运行
         if config.run_immediately:
-            _run_analysis_with_runtime_scheduler_lock(config, args, stock_codes)
+            try:
+                analysis_ok = _run_analysis_with_runtime_scheduler_lock(
+                    config, args, stock_codes, analysis_targets
+                )
+            except BrokerPortfolioError as exc:
+                if not start_serve:
+                    raise
+                broker_label = _portfolio_display_name(args)
+                logger.exception(
+                    "%s portfolio import failed, Web/API server continues running: %s",
+                    broker_label,
+                    exc,
+                )
+            else:
+                if analysis_ok is False:
+                    if start_serve:
+                        logger.error("Startup analysis execution failed, Web/API server continues running.")
+                    elif _LAST_ANALYSIS_FAILURE_REASON in {
+                        "no_report",
+                        "empty_stock_list",
+                        "report_save_failed",
+                    }:
+                        return 1
         else:
-            logger.info("配置为不立即运行分析 (RUN_IMMEDIATELY=false)")
+            logger.info("Configured not to run analysis immediately (RUN_IMMEDIATELY=false)")
 
-        logger.info("\n程序执行完成")
+        logger.info("\nProgram execution completed")
 
         # 如果启用了服务且是非定时任务模式，保持程序运行
         keep_running = start_serve and not (args.schedule or config.schedule_enabled)
         if keep_running:
-            logger.info("API 服务运行中 (按 Ctrl+C 退出)...")
+            logger.info("API server running (Press Ctrl+C to exit)...")
             try:
                 while True:
                     time.sleep(1)
@@ -1530,11 +2866,11 @@ def main() -> int:
         return 0
 
     except KeyboardInterrupt:
-        logger.info("\n用户中断，程序退出")
+        logger.info("\nInterrupted by user, exiting")
         return 130
 
     except Exception as e:
-        logger.exception(f"程序执行失败: {e}")
+        logger.exception(f"Program execution failed: {e}")
         return 1
 
 

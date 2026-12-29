@@ -10,7 +10,7 @@ export type DecisionSignalSourceType = 'analysis' | 'agent' | 'alert' | 'market_
 export type DecisionSignalStatus = 'active' | 'expired' | 'invalidated' | 'closed' | 'archived';
 export type DecisionSignalPlanQuality = 'complete' | 'partial' | 'minimal' | 'unknown';
 export type DecisionSignalHorizon = 'intraday' | '1d' | '3d' | '5d' | '10d' | 'swing' | 'long';
-export type DecisionSignalMarket = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
+export type DecisionSignalMarket = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw' | 'au';
 export type DecisionSignalOutcomeEvalStatus = 'completed' | 'unable';
 export type DecisionSignalOutcomeValue = 'hit' | 'miss' | 'neutral';
 export type DecisionSignalFeedbackValue = 'useful' | 'not_useful';
@@ -258,6 +258,36 @@ export interface DecisionSignalOutcomeStatsBucket {
   unableReasons: Record<string, number>;
 }
 
+export interface DecisionSignalProfileCalibrationBucket {
+  dimensions: Record<string, string>;
+  total: number;
+  completed: number;
+  unable: number;
+  hit: number;
+  miss: number;
+  neutral: number;
+  sampleSufficient: boolean;
+  hitRatePct: number | null;
+  avgStockReturnPct: number | null;
+  missRatePct: number | null;
+  unableRatePct: number | null;
+  maxAdverseExcursionPct: number | null;
+}
+
+export interface DecisionSignalProfileCalibrationBreakdowns {
+  decisionProfile: DecisionSignalProfileCalibrationBucket[];
+  decisionProfileAction: DecisionSignalProfileCalibrationBucket[];
+  decisionProfileHorizon: DecisionSignalProfileCalibrationBucket[];
+  decisionProfileMarketPhase: DecisionSignalProfileCalibrationBucket[];
+  decisionProfileDataQualityLevel: DecisionSignalProfileCalibrationBucket[];
+  profileSource: DecisionSignalProfileCalibrationBucket[];
+}
+
+export interface DecisionSignalProfileCalibration {
+  minimumCompletedSampleSize: number;
+  breakdowns: DecisionSignalProfileCalibrationBreakdowns;
+}
+
 export interface DecisionSignalOutcomeStatsResponse {
   engineVersion: string;
   horizons?: DecisionSignalHorizon[] | null;
@@ -272,6 +302,7 @@ export interface DecisionSignalOutcomeStatsResponse {
   avgStockReturnPct?: number | null;
   unableReasons: Record<string, number>;
   breakdowns: Record<string, DecisionSignalOutcomeStatsBucket[]>;
+  profileCalibration?: DecisionSignalProfileCalibration;
 }
 
 export interface DecisionSignalOutcomeStatsParams {

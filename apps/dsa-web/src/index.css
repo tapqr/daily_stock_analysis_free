@@ -1015,6 +1015,12 @@
 .text-purple {
   color: hsl(var(--color-purple));
 }
+.text-price-up {
+  color: var(--home-price-up);
+}
+.text-price-down {
+  color: var(--home-price-down);
+}
 .text-success {
   color: hsl(var(--color-success));
 }
@@ -1187,6 +1193,24 @@ textarea {
   box-shadow: var(--shadow-soft-card);
 }
 
+/*
+ * Keep the mobile home sidebar's layout shells out of the scroll chain.
+ * This rule is intentionally unlayered and more specific than .glass-card so
+ * Tailwind overflow utilities cannot silently restore clipping on these cards.
+ * The nested ScrollArea viewport remains the only vertical scroll container.
+ */
+.home-stock-scroll-shell,
+.glass-card.home-stock-scroll-shell {
+  overflow: visible;
+}
+
+@media (min-width: 48rem) {
+  .home-stock-scroll-shell,
+  .glass-card.home-stock-scroll-shell {
+    overflow: hidden;
+  }
+}
+
 .glass-card::before {
   content: "";
   position: absolute;
@@ -1319,6 +1343,15 @@ textarea {
     inset 0 1px 0 hsl(0 0% 100% / 0.78),
     0 10px 18px hsl(220 18% 30% / 0.08);
   transform: translateY(-1px);
+}
+
+/* issue #1661（OR-COR-3a68c9f3）：日期回看行的选中态。非分层 .home-subpanel 的
+   border/background 会覆盖 Tailwind @layer 工具类（border-primary/35 等不生效），
+   与 .home-history-item-selected 同模式，用同层专用类表达选中。 */
+.home-subpanel-selected {
+  border-color: var(--home-panel-border-selected);
+  background: var(--home-history-item-selected-bg);
+  box-shadow: var(--home-panel-selected-shadow);
 }
 
 .home-history-item {
@@ -1913,11 +1946,17 @@ textarea {
   padding: 4px 6px;
 }
 
+.home-markdown-prose :where(td) {
+  /* Keep short labels and values readable when long text can break anywhere. */
+  min-width: 8ch;
+  overflow-wrap: anywhere;
+}
+
 .home-markdown-prose :where(table) {
   display: block;
   width: 100%;
   overflow-x: auto;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .home-markdown-prose :where(th) {
@@ -2903,4 +2942,9 @@ textarea {
   .backtest-table-scroll-hint {
     text-align: left;
   }
+}
+
+.num {
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }

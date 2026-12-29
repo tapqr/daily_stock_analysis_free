@@ -19,9 +19,19 @@
 | `price_change_percent` | `direction`: `up` / `down` | `change_pct` | 实时涨跌幅达到指定百分比 |
 | `volume_spike` | - | `multiplier` | 最新成交量超过近 20 日均量的指定倍数 |
 
+`volume_spike` 的均量取最新一根日线之前的 20 根日线（不含最新一根）；历史日线只有 1-19 根时使用可用样本，只有最新一根时视为无可用均量（Alert 规则记为 `degraded`，`EventMonitor` 不触发）。后台 worker（含 legacy `AGENT_EVENT_ALERT_RULES_JSON` 规则）、规则试运行与直接调用 `EventMonitor.check_all` 共用同一计算口径。
+
 `sentiment_shift`、`risk_flag`、`custom` 等类型只作为未来扩展占位；当前运行时不接受这些类型作为可执行规则。
 
 ## Legacy 配置兼容
+
+规则列表现在返回只读 `rule_sources`：`legacy_configured` 为校验通过的环境规则条目数，`legacy_effective` 为与启用数据库规则按后台 worker 原有逻辑去重后的环境规则数。它描述未筛选的配置加载结果，不代表轮询已启动；重复环境条目可能计入前者，但只计入后者一次。无效条目沿用 worker 的跳过规则。
+
+来源统计保留后台规则优先级、数据库与展开目标数量上限及去重语义。持仓目标通过只读账本回放获取，不查询实时行情，也不重写持仓缓存、批次或每日快照；同一次列表请求内，相同目标范围和账户的规则复用展开结果，避免重复回放。展开失败也仅尝试一次，各规则仍保留独立失败载荷和数量占位。缓存不跨请求，新请求仍读取最新持仓并重试之前的失败；列表筛选、翻页及监控开关不改变这一边界。后台轮询和规则试运行仍使用原有行情与快照加载方式。
+
+Web 检测到有效环境规则时始终显示来源提示，即使数据库列表为空或环境规则当前全部被同条件的启用数据库规则覆盖。页面删除、禁用只操作数据库，不修改环境规则；禁用或删除数据库规则后，同条件环境规则可能重新参与轮询。需要停用环境规则时，在实际部署配置中修改 `AGENT_EVENT_ALERT_RULES_JSON` 并重新加载配置。本次不自动迁移配置，也不改变执行、冷却或推送语义。
+
+视觉回归：在 `apps/dsa-web` 运行 `npx playwright test --config playwright.fixture.config.ts`（无需后台或登录口令），使用受控 API 响应验收数据库空列表时的桌面/窄屏提示并生成 `test-results/fixtures/**/alerts-sources-*.png`。此测试验证 UI，不替代后台真实配置加载回归；专题文档没有英文对应版本。
 
 `AGENT_EVENT_ALERT_RULES_JSON` 作为 legacy 运行时规则来源继续保留，不自动迁移、删除、覆盖或改写用户已有 `.env` / Web 配置。
 
@@ -181,6 +191,7 @@ P3 在 WebUI 中新增 `/alerts` 告警中心入口，让用户不需要直接�
   - `price_change_percent`：`direction` 为 `up` / `down`，并填写 `change_pct`。
   - `volume_spike`：填写 `multiplier`。
 - 规则操作支持启用、停用、删除和一次性 dry-run 测试。
+- 创建、启用、停用或删除规则期间切换筛选或分页，操作完成后的列表刷新会使用当前筛选条件；创建成功仍会返回当前筛选下的第一页。
 - dry-run 测试只展示 `AlertRuleTestResponse` 已声明字段：规则 ID、状态、是否触发、观察值和消息；`threshold`、`data_source`、`data_timestamp` 等扩展诊断字段需要后端 schema 明确暴露后再展示。
 - 触发历史展示 P2 worker 已写入的 `triggered`、`skipped`、`degraded`、`failed` 记录；正常 `not_triggered` 仍不会写入历史。
 - 通知尝试区域只查询现有 `GET /api/v1/alerts/notifications`；由于 P2 运行时不写 per-channel notification attempt，当前通常显示“暂无通知尝试记录”空态，不把触发状态推断为通知投递结果。
@@ -238,13 +249,13 @@ P5 支持的 `alert_type` 与 `parameters`：
 - 首版统一使用日线 close，不做分钟线。
 - 边缘触发只比较最近两根已收盘日线；非边缘但当前 level 已满足阈值时仍返回 `not_triggered`，避免规则创建首日把历史状态误报为新触发。
 - 边缘触发包含前一根刚好等于阈值或零轴的情况：`above` / `bullish_cross` 使用 `prev <= threshold < current`，`below` / `bearish_cross` 使用 `prev >= threshold > current`。
-- partial bar 只使用服务器本地时区启发式：当前本地时间早于 16:00 时，最后一行日期等于本地今天或日期不可判定都会保守丢弃；不区分 A 股、港股、美股市场时区或交易日历。Issue #1386 P0 的市场阶段基线暂不接入技术指标规则，告警 partial bar 精确判定留到后续阶段。
+- partial bar 过滤按已映射市场与未映射回退两条分支处理，均在整列可解析日期上过滤（行序无关仅适用于可解析日期；缺少可解析日期的 `NaT`/不可解析行仍按既定物理尾行兜底并被保留或丢弃）：已映射市场（`cn`/`hk`/`us`/`jp`/`kr`/`tw`）使用对应市场时区与交易日历（启用 `exchange_calendars` 时取 `get_effective_trading_date`，否则按收盘时间回退）过滤晚于 `effective_date` 的行（收盘前遇到不可解析尾行亦丢弃）；未映射市场（如未传 `stock_code`）回退到服务器本地时间 `< 16:00`，遇到不可解析尾行时丢弃并按整列日期过滤等于本地今日的行；对混合日期格式列，仅对向量化解析失败的非空元素回退逐项解析，不改写已成功解析的日期。
 - `src/services/alert_indicators.py` 自行归一化 OHLCV 并计算 MA、RSI、MACD、KDJ、CCI，不依赖 fetcher 预计算的 MA5/MA10/MA20。
-- RSI 使用 Wilder's EMA / SMMA：`avg_gain = gain.ewm(alpha=1/period, adjust=False).mean()`，`avg_loss` 同理，不使用 rolling SMA。
+- RSI 使用共享的 `src/utils/rsi.py`（`wilder_rsi`，基于 TA-Lib，未安装时使用等价的 NumPy 回退）：`avg_gain` / `avg_loss` 先以前 `period` 个涨跌幅的简单均值起算，之后按 Wilder's SMMA 递推（`alpha=1/period`，即 `avg = (avg * (period - 1) + 当前值) / period`），不使用 rolling SMA。平盘时两个均值按相同比例衰减，RSI 保持上一根的值。告警穿越判断使用 `fill_warmup=False`，预热期为 NaN，不参与穿越判断。
 - MACD 使用 `EMA(fast_period) - EMA(slow_period)` 得到 DIF，DEA 为 DIF 的 `EMA(signal_period)`；金叉/死叉比较 DIF-DEA 相对 0 的边缘穿越。
 - KDJ 使用最近 `period` 日最高/最低价计算 RSV，并用 `alpha=1/k_period`、`alpha=1/d_period` 的 EMA 得到 K/D；金叉/死叉比较 K-D 相对 0 的边缘穿越。
 - CCI 使用典型价格 `(high + low + close) / 3`，按 `period` 日均值和平均绝对偏差计算 `(TP - MA(TP)) / (0.015 * mean_deviation)`。
-- `compute_required_bars(alert_type, params)` 定义最少有效 closed bars：MA=`window+1`，RSI=`period+1`，MACD=`slow_period+signal_period+1`，KDJ=`period+k_period+d_period+1`，CCI=`period+1`。
+- `compute_required_bars(alert_type, params)` 定义最少有效 closed bars：MA=`window+1`，RSI=`period+2`（首个有效 RSI 需 period 个涨跌幅，再多一根才有两个真实值判断穿越），MACD=`slow_period+signal_period+1`，KDJ=`period+k_period+d_period+1`，CCI=`period+1`。
 - 拉取天数使用 `requested_days = min(max(required_bars * 3, required_bars + 30), 365)`；API 会拒绝 `required_bars > 365` 的组合周期，避免创建永久样本不足的规则；同一 worker 轮次按 `(stock_code, requested_days)` 缓存日线数据，轮次结束释放。
 - 缺数据、缺列或有效样本少于 `required_bars` 写入 `degraded`；数据源异常沿用 `volume_spike` 语义返回 `evaluation_error` / `failed`，不发送通知。
 
@@ -261,7 +272,7 @@ P5 不做：
 - 不支持 MACD 柱体放大/收缩。
 - 不支持 KDJ 超买/超卖区规则。
 - 不支持 MA 与 MA 双均线交叉。
-- 不支持分钟线、市场日历精确判定或多市场时区精确 partial bar。
+- 不支持分钟线（未映射市场仍使用服务器本地 16:00 回退过滤）。
 - 不支持 legacy `AGENT_EVENT_ALERT_RULES_JSON` 技术指标规则。
 - 不引入 DSL、规则引擎、新数据库表或分析报告 pipeline 内的技术指标规则引擎。
 
@@ -299,7 +310,7 @@ P6 将可展示目标与可持久化目标分离：
 
 ### Dry-run 聚合
 
-- `POST /api/v1/alerts/rules/{rule_id}/test` 对批量规则返回聚合字段：`evaluated_count`、`triggered_count`、`degraded_count`、`skipped_count`、`target_results`。
+- `POST /api/v1/alerts/rules/{rule_id}/test` 对批量规则返回聚合字段：`evaluated_count`、`triggered_count`、`degraded_count`、`skipped_count`、`failed_count`、`target_results`。
 - 展开目标 soft cap 为 100；dry-run 中超过 soft cap 的目标记为 `degraded` 聚合结果并写日志。worker 运行时只评估前 100 个展开目标并写 warning，不为 overflow 本身写 `alert_triggers` 历史。
 - dry-run 使用受限并发评估，单目标超时 10 秒，总评估超时 30 秒；未完成目标记为 `skipped`。
 - 任一目标 triggered 时顶层 `status=triggered`；无触发但存在成功评估、skipped 或 degraded 时顶层 `status=not_triggered`；无法展开或全部失败时才返回 `evaluation_error`。
@@ -310,12 +321,14 @@ P6 将可展示目标与可持久化目标分离：
 
 | `alert_type` | 参数 | 观察值 | 触发语义 |
 | --- | --- | --- | --- |
-| `portfolio_stop_loss` | `mode=near|breach`，默认 `near` | 受影响标的最大 `loss_pct` | `near` 使用 `stop_loss.near_alert`，`breach` 只统计 `is_triggered=true` 的 items；每账户每轮最多一条 trigger |
+| `portfolio_stop_loss` | `mode=near` 或 `mode=breach`，默认 `near` | 受影响标的最大 `loss_pct` | `near` 和 `breach` 分别按全部持仓的 `near_count` 和 `triggered_count` 计数。按未舍入跌幅降序展示最多 20 条明细，每账户每轮最多触发一次 |
 | `portfolio_concentration` | - | `concentration.top_weight_pct` | `top_weight_pct >= portfolio_risk_concentration_alert_pct` |
 | `portfolio_drawdown` | - | `drawdown.max_drawdown_pct` | 复用 `PortfolioRiskService` 的 `drawdown.alert`；`current_drawdown_pct` 写 diagnostics |
 | `portfolio_price_stale` | - | stale/missing 价格持仓数量 | 任一 position `price_stale=true` 或 `price_available=false` |
 
 portfolio diagnostics 必含 `account_id`（或 `all`）、`currency`、`as_of`、`price_stale`、`fx_stale`、`data_available`、`top_affected_symbols`。`portfolio_stop_loss`、`portfolio_concentration`、`portfolio_drawdown` 复用 `PortfolioRiskService.get_risk_report()`；`portfolio_price_stale` 复用 `PortfolioService.get_portfolio_snapshot()` 的 position price metadata。
+
+持仓价格告警按各持仓市场判断。周末、节假日和下次收盘前，最近已完成交易日的收盘价和更新的盘中报价不会仅因服务器跨日触发告警。收盘后仍缺新收盘价且没有可用实时价时，旧价会触发告警。完全缺价仍触发告警。每次评估重新计算，已有触发记录和冷却规则不变。即使服务器仍在前一天，告警也按交易所当地的收盘时点判断，并读取该次已入库的收盘价。
 
 ### Web 与 cooldown 摘要
 
@@ -372,10 +385,14 @@ scope/type 校验是双向约束：`target_scope=market` 只能使用两类 Mark
 | dimension | `available=true` 条件 | fallback score |
 | --- | --- | --- |
 | `breadth` | `has_market_stats && (up_count + down_count) > 0` | `50` |
-| `index` | `indices` 非空且至少一个 `change_pct != None` | `50` |
+| `index` | 排除 `VIX` / `^VIX` 后，至少一个指数的 `change_pct != None` | `50` |
 | `limit` | `has_market_stats && (limit_up_count + limit_down_count) > 0` | `50` |
 
+指数维度与中英文「主要指数平均涨跌幅」使用同一份方向性指数数据。VIX 的涨跌幅表示波动率变化，不混入股票指数收益率均值；按 `code` 识别 `VIX` / `^VIX`（忽略大小写和首尾空白），其原始行情仍保留在报告指数表、模型上下文和结构化 `indices` 中。仅有 VIX、其余指数涨跌幅均缺失或指数列表为空时，`index.available=false`；普通指数的真实 `0.0` 涨跌幅仍计入均值。评分权重和状态阈值保持不变。
+
 `data_quality=unavailable` 表示 `index.available=false`，两类 market rule 都返回 `skipped` 且不触发通知；`partial` 表示至少一个维度 fallback，`ok` 表示三项均 available。`market_light_status` 在 `ok/partial` 下可触发；`partial` 触发时 diagnostics 必含 `missing_dimensions`。`market_light_score_drop` 直接比较 canonical aggregate score；任一侧 `partial` 仍允许比较，但 diagnostics 必含 `partial_comparison=true` 和 `missing_dimensions`。
+
+VIX 口径修复不重写已有报告或历史快照。升级后的首次分数下降比较可能使用旧口径历史分数；需要完全同口径的比较时，应以两个不同交易日按新口径生成的快照为基线。
 
 ### 基线、交易日与去重
 
@@ -460,3 +477,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - P5 新增 Alert API/Web 支持的技术指标规则。最小回滚方式是 revert P5 PR；已创建的 P5 `alert_rules` 记录不会自动删除，旧代码会在 worker 加载阶段 skip unsupported `alert_type`，不影响 legacy 三类规则执行。如需清理，需要维护者确认后手动删除相关规则记录。
 - P6 新增 Alert API/Web 支持的 watchlist、portfolio holdings 与 portfolio account 规则。最小回滚方式是 revert P6 PR；没有新表或迁移，已创建的 P6 `alert_rules` 会保留。回滚前建议 disable/delete 非 `single_symbol` 的 P6 规则；否则旧 worker 可能把 `watchlist` / `portfolio_holdings` 的父级 `target` 当作股票代码评估并产生 failed/skipped 噪声，portfolio 专用 `alert_type` 会在 worker 加载阶段被 skip。
 - P7 新增 Alert API/Web 支持的 `market` 规则和大盘复盘 `market_light_snapshots` 历史快照。最小回滚方式是 revert P7 PR；没有新表或迁移，已创建的 P7 `alert_rules` 会保留。回滚前建议 disable/delete `target_scope=market` 规则；旧 worker 会 skip unsupported `market_light_*` 类型或因 scope/type 不识别产生配置噪声。
+
+### 页面来源提示的视觉验证
+
+运行 `cd apps/dsa-web && npx playwright install chromium && npx playwright test --config playwright.fixture.config.ts`，使用真实告警页面与拦截 API fixture，无需后台或登录口令。空数据库仍显示 2 条有效环境配置、1 条去重后规则及停用边界；覆盖 1440px 桌面和 390px 窄屏，无横向溢出。截图保存在 `apps/dsa-web/test-results/fixtures/`，由 web-gate 上传 `web-ui-evidence-<head SHA>` artifact，不入库。

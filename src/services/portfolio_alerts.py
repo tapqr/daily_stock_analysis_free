@@ -131,6 +131,7 @@ def expand_symbol_targets(
     target: str,
     config: Any,
     portfolio_service: Optional[PortfolioService] = None,
+    read_only: bool = False,
 ) -> tuple[List[ExpandedSymbolTarget], int]:
     """Expand watchlist or portfolio holdings into concrete, de-duplicated symbols.
 
@@ -142,7 +143,9 @@ def expand_symbol_targets(
         symbols = _watchlist_symbols(config)
         display_prefix = "自选股"
     elif target_scope == "portfolio_holdings":
-        symbols = _portfolio_holding_symbols(target=target, portfolio_service=portfolio_service)
+        symbols = _portfolio_holding_symbols(
+            target=target, portfolio_service=portfolio_service, read_only=read_only,
+        )
         display_prefix = "持仓"
     else:
         return [], 0
@@ -282,7 +285,10 @@ def aggregate_dry_run_results(rule_id: int, target_scope: str, results: List[Dic
         results,
         key=lambda item: (
             0 if item.get("triggered") else 1,
-            0 if item.get("record_status") in {"degraded", "failed"} else 1,
+            0
+            if item.get("record_status") in {"degraded", "failed"}
+            or item.get("status") == "evaluation_error"
+            else 1,
             str(item.get("target") or ""),
         ),
     )
@@ -290,7 +296,11 @@ def aggregate_dry_run_results(rule_id: int, target_scope: str, results: List[Dic
     triggered_count = sum(1 for item in target_results if item.get("triggered"))
     degraded_count = sum(1 for item in target_results if item.get("record_status") == "degraded")
     skipped_count = sum(1 for item in target_results if item.get("record_status") == "skipped")
-    failed_count = sum(1 for item in target_results if item.get("record_status") == "failed")
+    failed_count = sum(
+        1
+        for item in target_results
+        if item.get("record_status") == "failed" or item.get("status") == "evaluation_error"
+    )
     successful_count = sum(
         1
         for item in target_results
@@ -330,6 +340,7 @@ def aggregate_dry_run_results(rule_id: int, target_scope: str, results: List[Dic
         "triggered_count": triggered_count,
         "degraded_count": degraded_count,
         "skipped_count": skipped_count,
+        "failed_count": failed_count,
         "target_results": visible_results,
     }
 
@@ -348,10 +359,11 @@ def _portfolio_holding_symbols(
     *,
     target: str,
     portfolio_service: Optional[PortfolioService],
+    read_only: bool = False,
 ) -> List[str]:
     service = portfolio_service or PortfolioService()
     account_id = None if target == "all" else _positive_int_target(target)
-    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method="fifo")
+    snapshot = service.get_portfolio_snapshot(account_id=account_id, cost_method="fifo", read_only=read_only)
     symbols: List[str] = []
     for account in snapshot.get("accounts", []) or []:
         for position in account.get("positions", []) or []:
@@ -399,10 +411,12 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
     items = list(stop_loss.get("items") or [])
     if mode == "breach":
         affected = [item for item in items if bool(item.get("is_triggered"))]
-        triggered = bool(affected)
+        count = int(stop_loss.get("triggered_count", len(affected)))
+        triggered = count > 0
     else:
         affected = items
-        triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+        count = int(stop_loss.get("near_count", len(affected)))
+        triggered = bool(stop_loss.get("near_alert")) and count > 0
 
     threshold_key = "stop_loss_alert_pct" if mode == "breach" else "stop_loss_near_ratio"
     threshold = _threshold(report, threshold_key)
@@ -419,7 +433,7 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
         "triggered_count": stop_loss.get("triggered_count", 0),
     })
     message = (
-        f"{_display_account(report)} stop-loss {mode}: {len(affected)} affected symbols"
+        f"{_display_account(report)} stop-loss {mode}: {count} affected symbols"
         if triggered
         else f"{_display_account(report)} stop-loss {mode}: no affected symbols"
     )

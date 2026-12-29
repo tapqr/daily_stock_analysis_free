@@ -4,3 +4,6 @@
 # Test and lint tooling used by backend-gate.
 flake8
 pytest
+pytest-timeout>=2.3.0
+# Exercise optional Bedrock signing and binary stream decoding in backend tests.
+botocore>=1.39

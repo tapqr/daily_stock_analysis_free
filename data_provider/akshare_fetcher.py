@@ -27,10 +27,12 @@ import logging
 import multiprocessing
 import os
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -44,9 +46,11 @@ from tenacity import (
 
 from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
+from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
-    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
+    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource, chip_unavailable, chip_error_code,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
     safe_float, safe_int  # 使用统一的类型转换函数
 )
@@ -62,6 +66,8 @@ logger = logging.getLogger(__name__)
 SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
+_AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
+_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT = 8.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -94,6 +100,16 @@ _etf_realtime_cache: Dict[str, Any] = {
     'ttl': 1200  # 20分钟缓存有效期
 }
 
+# 港股实时行情缓存。stock_hk_spot_em() 返回全市场数据，单次调用成本较高。
+_hk_realtime_cache: Dict[str, Any] = {
+    'data': None,
+    'timestamp': 0,
+    'ttl': 1200,  # 20分钟缓存有效期
+    'failure_ttl': 30,
+    'last_result': None,
+}
+_hk_realtime_cache_lock = threading.Lock()
+
 
 def _is_etf_code(stock_code: str) -> bool:
     """
@@ -119,8 +135,13 @@ def _is_hk_code(stock_code: str) -> bool:
     判断代码是否为港股
 
     港股代码规则：
-    - 5位数字代码，如 '00700' (腾讯控股)
+    - 4-5 位数字代码，如 '00700' (腾讯控股)、'0001' (长和)、'0941' (中国移动)
     - 部分港股代码可能带有前缀，如 'hk00700', 'hk1810'
+
+    与 ``data_provider.base._is_hk_market`` 以及
+    ``YfinanceFetcher._convert_stock_code`` / ``LongbridgeFetcher._is_hk_code``
+    对裸港股码的位数范围 (4-5 位) 保持一致，避免 ``DataFetcherManager``
+    路由层判 HK 后被 ``AkshareFetcher`` 内部拒绝造成的调用链断口。
 
     Args:
         stock_code: 股票代码
@@ -137,8 +158,8 @@ def _is_hk_code(stock_code: str) -> bool:
         # 带 hk 前缀的一定是港股，去掉前缀后应为纯数字（1-5位）
         numeric_part = code[2:]
         return numeric_part.isdigit() and 1 <= len(numeric_part) <= 5
-    # 无前缀时，5位纯数字才视为港股（避免误判 A 股代码）
-    return code.isdigit() and len(code) == 5
+    # 无前缀时，4-5位纯数字才视为港股（A 股 / BSE 全部为 6 位，不冲突）
+    return code.isdigit() and 4 <= len(code) <= 5
 
 
 def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
@@ -232,8 +253,20 @@ def _is_us_code(stock_code: str) -> bool:
 
 
 def _to_sina_tx_symbol(stock_code: str) -> str:
-    """Convert 6-digit A-share code to sh/sz/bj prefixed symbol for Sina/Tencent APIs."""
-    base = (stock_code.strip().split(".")[0] if "." in stock_code else stock_code).strip()
+    """Convert 6-digit A-share code to sh/sz/bj prefixed symbol for Sina/Tencent APIs.
+
+    Explicit sh/sz/bj prefixes are preserved (``sh000016`` -> ``sh000016``) so
+    registered index codes keep their index identity instead of degrading into
+    the colliding stock symbol (Story 1.5).
+    """
+    raw = (stock_code or "").strip()
+    lower = raw.lower()
+    for prefix in ("sh", "sz", "bj"):
+        if lower.startswith(prefix) and len(raw) > len(prefix):
+            candidate = raw[len(prefix):]
+            if candidate.isdigit() and len(candidate) == 6:
+                return f"{prefix}{candidate}"
+    base = (raw.split(".")[0] if "." in raw else raw).strip()
     if is_bse_code(base):
         return f"bj{base}"
     # Shanghai: 60xxxx, 5xxxx (ETF), 90xxxx (B-shares)
@@ -298,8 +331,9 @@ def _build_realtime_failure_message(
     elapsed: float,
     error_type: str,
 ) -> str:
+    log_source_name = {"新浪": "Sina", "腾讯": "Tencent"}.get(source_name, source_name)
     return (
-        f"{source_name} 实时行情接口失败: endpoint={endpoint}, stock_code={stock_code}, "
+        f"{log_source_name} realtime quote request failed: endpoint={endpoint}, stock_code={stock_code}, "
         f"symbol={symbol}, category={category}, error_type={error_type}, "
         f"elapsed={elapsed:.2f}s, detail={detail}"
     )
@@ -310,6 +344,7 @@ def _akshare_call_with_timeout(
     *args,
     timeout: Optional[float] = None,
     call_name: str = "akshare",
+    enable_eastmoney_patch: bool = False,
     **kwargs,
 ):
     """Run an akshare call with a bounded wait time."""
@@ -320,7 +355,7 @@ def _akshare_call_with_timeout(
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     process = ctx.Process(
         target=_akshare_timeout_worker,
-        args=(child_conn, func, args, kwargs),
+        args=(child_conn, func, args, kwargs, enable_eastmoney_patch),
         name=f"akshare-{call_name}",
         daemon=True,
     )
@@ -347,8 +382,10 @@ def _akshare_call_with_timeout(
     raise value
 
 
-def _akshare_timeout_worker(conn, func, args, kwargs) -> None:
+def _akshare_timeout_worker(conn, func, args, kwargs, enable_eastmoney_patch: bool) -> None:
     try:
+        if enable_eastmoney_patch:
+            eastmoney_patch()
         conn.send((True, func(*args, **kwargs)))
     except BaseException as exc:
         try:
@@ -399,8 +436,10 @@ class AkshareFetcher(BaseFetcher):
         self.sleep_max = sleep_max
         self._last_request_time: Optional[float] = None
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
+        self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        self._enable_eastmoney_patch = get_config().enable_eastmoney_patch
+        if self._enable_eastmoney_patch:
             eastmoney_patch()
     
     def _set_random_user_agent(self) -> None:
@@ -415,9 +454,9 @@ class AkshareFetcher(BaseFetcher):
             # akshare 内部使用 requests，我们通过环境变量或直接设置来影响
             # 实际上 akshare 可能不直接暴露 session，这里通过 fake_useragent 作为补充
             random_ua = random.choice(USER_AGENTS)
-            logger.debug(f"设置 User-Agent: {random_ua[:50]}...")
+            logger.debug(f"Set User-Agent: {random_ua[:50]}...")
         except Exception as e:
-            logger.debug(f"设置 User-Agent 失败: {e}")
+            logger.debug(f"Failed to set User-Agent: {e}")
     
     def _enforce_rate_limit(self) -> None:
         """
@@ -433,7 +472,7 @@ class AkshareFetcher(BaseFetcher):
             min_interval = self.sleep_min
             if elapsed < min_interval:
                 additional_sleep = min_interval - elapsed
-                logger.debug(f"补充休眠 {additional_sleep:.2f} 秒")
+                logger.debug(f"Additional rate-limit sleep {additional_sleep:.2f}s")
                 time.sleep(additional_sleep)
         
         # 执行随机 jitter 休眠
@@ -451,6 +490,7 @@ class AkshareFetcher(BaseFetcher):
         从 Akshare 获取原始数据
         
         根据代码类型自动选择 API：
+        - 已登记 A 股指数：使用 ak.stock_zh_index_daily_em()
         - 美股：不支持，抛出异常由 YfinanceFetcher 处理（Issue #311）
         - 港股：使用 ak.stock_hk_hist()
         - ETF 基金：使用 ak.fund_etf_hist_em()
@@ -463,6 +503,10 @@ class AkshareFetcher(BaseFetcher):
         4. 调用对应的 akshare API
         5. 处理返回数据
         """
+        target = parse_analysis_target(stock_code)
+        if target.asset_type == ParseStatus.INDEX:
+            return self._fetch_index_data(target.canonical_id, start_date, end_date)
+
         # 根据代码类型选择不同的获取方法
         if _is_us_code(stock_code):
             # 美股：akshare 的 stock_us_daily 接口复权存在已知问题（参见 Issue #311）
@@ -476,6 +520,90 @@ class AkshareFetcher(BaseFetcher):
             return self._fetch_etf_data(stock_code, start_date, end_date)
         else:
             return self._fetch_stock_data(stock_code, start_date, end_date)
+
+    def _fetch_index_data(
+        self, stock_code: str, start_date: str, end_date: str
+    ) -> pd.DataFrame:
+        """Fetch a registry-recognized A-share index from Eastmoney."""
+        import akshare as ak
+
+        self._set_random_user_agent()
+        self._enforce_rate_limit()
+        logger.info(
+            "[API Call] ak.stock_zh_index_daily_em(symbol=%s, start_date=%s, end_date=%s)",
+            stock_code,
+            start_date.replace("-", ""),
+            end_date.replace("-", ""),
+        )
+        try:
+            df = _akshare_call_with_timeout(
+                ak.stock_zh_index_daily_em,
+                timeout=self._history_call_timeout,
+                call_name="ak.stock_zh_index_daily_em",
+                symbol=stock_code,
+                start_date=start_date.replace("-", ""),
+                end_date=end_date.replace("-", ""),
+            )
+        except (ConnectionError, TimeoutError):
+            raise
+        except RateLimitError:
+            raise
+        except Exception as exc:
+            error_msg = str(exc).lower()
+            if any(
+                keyword in error_msg
+                for keyword in ("banned", "blocked", "频率", "rate", "限制")
+            ):
+                raise RateLimitError(f"Akshare 指数接口可能被限流: {exc}") from exc
+            raise DataFetchError(f"Akshare 获取指数数据失败: {exc}") from exc
+
+        if df is None:
+            return pd.DataFrame()
+        if not isinstance(df, pd.DataFrame):
+            raise DataFetchError(
+                f"Akshare 指数接口返回无效类型: {type(df).__name__}"
+            )
+        if df.empty:
+            return df.copy()
+
+        required_columns = {"date", "open", "high", "low", "close", "volume"}
+        missing_columns = sorted(required_columns - set(df.columns))
+        if missing_columns:
+            raise DataFetchError(
+                "Akshare 指数数据缺少必需列: " + ", ".join(missing_columns)
+            )
+
+        result = df.copy()
+        parsed_dates = pd.to_datetime(result["date"], errors="coerce", format="mixed")
+        if parsed_dates.isna().any():
+            invalid_dates = result.loc[parsed_dates.isna(), "date"].astype(str).tolist()
+            raise DataFetchError(
+                "Akshare 指数数据包含无法解析的 date: "
+                + ", ".join(invalid_dates[:3])
+            )
+        result["_index_sort_date"] = parsed_dates
+        result = (
+            result.sort_values("_index_sort_date", kind="stable")
+            .drop(columns="_index_sort_date")
+            .reset_index(drop=True)
+        )
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
+        if "pct_chg" not in result.columns:
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                result.get("date"),
+                result["close"],
+            )
+            pct_chg = raw_pct_chg.copy()
+            if not pct_chg.empty and pd.isna(pct_chg.iloc[0]):
+                pct_chg.iloc[0] = 0.0
+            result["pct_chg"] = pct_chg
+        if "amount" not in result.columns:
+            result["amount"] = pd.NA
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
+        return result
     
     def _fetch_stock_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         """
@@ -497,15 +625,15 @@ class AkshareFetcher(BaseFetcher):
 
         for fetch_method, source_name in methods:
             try:
-                logger.info(f"[数据源] 尝试使用 {source_name} 获取 {stock_code}...")
+                logger.info(f"[Data Source] Trying {source_name} for {stock_code}...")
                 df = fetch_method(stock_code, start_date, end_date)
 
                 if df is not None and not df.empty:
-                    logger.info(f"[数据源] {source_name} 获取成功")
+                    logger.info(f"[Data Source] {source_name} succeeded")
                     return df
             except Exception as e:
                 last_error = e
-                logger.warning(f"[数据源] {source_name} 获取失败: {e}")
+                logger.warning(f"[Data Source] {source_name} failed: {e}")
                 # 继续尝试下一个
 
         # 所有都失败
@@ -524,7 +652,7 @@ class AkshareFetcher(BaseFetcher):
         # 防封禁策略 2: 强制休眠
         self._enforce_rate_limit()
 
-        logger.info(f"[API调用] ak.stock_zh_a_hist(symbol={stock_code}, ...)")
+        logger.info(f"[API Call] ak.stock_zh_a_hist(symbol={stock_code}, ...)")
 
         try:
             import time as _time
@@ -541,10 +669,12 @@ class AkshareFetcher(BaseFetcher):
             api_elapsed = _time.time() - api_start
 
             if df is not None and not df.empty:
-                logger.info(f"[API返回] ak.stock_zh_a_hist 成功: {len(df)} 行, 耗时 {api_elapsed:.2f}s")
+                logger.info(
+                    f"[API Response] ak.stock_zh_a_hist succeeded: {len(df)} rows, elapsed {api_elapsed:.2f}s"
+                )
                 return df
             else:
-                logger.warning(f"[API返回] ak.stock_zh_a_hist 返回空数据")
+                logger.warning("[API Response] ak.stock_zh_a_hist returned empty data")
                 return pd.DataFrame()
 
         except Exception as e:
@@ -593,8 +723,17 @@ class AkshareFetcher(BaseFetcher):
 
                 # 计算涨跌幅（新浪接口可能不返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -639,8 +778,17 @@ class AkshareFetcher(BaseFetcher):
                 if 'pct_chg' in df.columns:
                     df = df.rename(columns={'pct_chg': '涨跌幅'})
                 elif '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -670,8 +818,10 @@ class AkshareFetcher(BaseFetcher):
         # 防封禁策略 2: 强制休眠
         self._enforce_rate_limit()
         
-        logger.info(f"[API调用] ak.fund_etf_hist_em(symbol={stock_code}, period=daily, "
-                   f"start_date={start_date.replace('-', '')}, end_date={end_date.replace('-', '')}, adjust=qfq)")
+        logger.info(
+            f"[API Call] ak.fund_etf_hist_em(symbol={stock_code}, period=daily, "
+            f"start_date={start_date.replace('-', '')}, end_date={end_date.replace('-', '')}, adjust=qfq)"
+        )
         
         try:
             import time as _time
@@ -690,12 +840,16 @@ class AkshareFetcher(BaseFetcher):
             
             # 记录返回数据摘要
             if df is not None and not df.empty:
-                logger.info(f"[API返回] ak.fund_etf_hist_em 成功: 返回 {len(df)} 行数据, 耗时 {api_elapsed:.2f}s")
-                logger.info(f"[API返回] 列名: {list(df.columns)}")
-                logger.info(f"[API返回] 日期范围: {df['日期'].iloc[0]} ~ {df['日期'].iloc[-1]}")
-                logger.debug(f"[API返回] 最新3条数据:\n{df.tail(3).to_string()}")
+                logger.info(
+                    f"[API Response] ak.fund_etf_hist_em succeeded: {len(df)} rows, elapsed {api_elapsed:.2f}s"
+                )
+                logger.info(f"[API Response] Columns: {list(df.columns)}")
+                logger.info(f"[API Response] Date range: {df['日期'].iloc[0]} ~ {df['日期'].iloc[-1]}")
+                logger.debug(f"[API Response] Latest 3 rows:\n{df.tail(3).to_string()}")
             else:
-                logger.warning(f"[API返回] ak.fund_etf_hist_em 返回空数据, 耗时 {api_elapsed:.2f}s")
+                logger.warning(
+                    f"[API Response] ak.fund_etf_hist_em returned empty data, elapsed {api_elapsed:.2f}s"
+                )
             
             return df
             
@@ -704,7 +858,7 @@ class AkshareFetcher(BaseFetcher):
             
             # 检测反爬封禁
             if any(keyword in error_msg for keyword in ['banned', 'blocked', '频率', 'rate', '限制']):
-                logger.warning(f"检测到可能被封禁: {e}")
+                logger.warning(f"Possible rate limit/ban detected: {e}")
                 raise RateLimitError(f"Akshare 可能被限流: {e}") from e
             
             raise DataFetchError(f"Akshare 获取 ETF 数据失败: {e}") from e
@@ -734,7 +888,7 @@ class AkshareFetcher(BaseFetcher):
         # 美股代码直接使用大写
         symbol = stock_code.strip().upper()
         
-        logger.info(f"[API调用] ak.stock_us_daily(symbol={symbol}, adjust=qfq)")
+        logger.info(f"[API Call] ak.stock_us_daily(symbol={symbol}, adjust=qfq)")
         
         try:
             import time as _time
@@ -751,8 +905,10 @@ class AkshareFetcher(BaseFetcher):
             
             # 记录返回数据摘要
             if df is not None and not df.empty:
-                logger.info(f"[API返回] ak.stock_us_daily 成功: 返回 {len(df)} 行数据, 耗时 {api_elapsed:.2f}s")
-                logger.info(f"[API返回] 列名: {list(df.columns)}")
+                logger.info(
+                    f"[API Response] ak.stock_us_daily succeeded: {len(df)} rows, elapsed {api_elapsed:.2f}s"
+                )
+                logger.info(f"[API Response] Columns: {list(df.columns)}")
                 
                 # 按日期过滤
                 df['date'] = pd.to_datetime(df['date'])
@@ -761,10 +917,15 @@ class AkshareFetcher(BaseFetcher):
                 df = df[(df['date'] >= start_dt) & (df['date'] <= end_dt)]
                 
                 if not df.empty:
-                    logger.info(f"[API返回] 过滤后日期范围: {df['date'].iloc[0].strftime('%Y-%m-%d')} ~ {df['date'].iloc[-1].strftime('%Y-%m-%d')}")
-                    logger.debug(f"[API返回] 最新3条数据:\n{df.tail(3).to_string()}")
+                    logger.info(
+                        "[API Response] Filtered date range: "
+                        f"{df['date'].iloc[0].strftime('%Y-%m-%d')} ~ {df['date'].iloc[-1].strftime('%Y-%m-%d')}"
+                    )
+                    logger.debug(f"[API Response] Latest 3 rows:\n{df.tail(3).to_string()}")
                 else:
-                    logger.warning(f"[API返回] 过滤后数据为空，日期范围 {start_date} ~ {end_date} 无数据")
+                    logger.warning(
+                        f"[API Response] Filtered data is empty for date range {start_date} ~ {end_date}"
+                    )
                 
                 # 转换列名为中文格式以匹配 _normalize_data
                 # stock_us_daily 返回: date, open, high, low, close, volume
@@ -780,18 +941,30 @@ class AkshareFetcher(BaseFetcher):
                 
                 # 计算涨跌幅（美股接口不直接返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
                 
                 # 估算成交额（美股接口不返回）
                 if '成交量' in df.columns and '收盘' in df.columns:
                     df['成交额'] = df['成交量'] * df['收盘']
                 else:
                     df['成交额'] = 0
+                    df.attrs['amount_unavailable'] = True
                 
                 return df
             else:
-                logger.warning(f"[API返回] ak.stock_us_daily 返回空数据, 耗时 {api_elapsed:.2f}s")
+                logger.warning(
+                    f"[API Response] ak.stock_us_daily returned empty data, elapsed {api_elapsed:.2f}s"
+                )
                 return pd.DataFrame()
             
         except Exception as e:
@@ -799,7 +972,7 @@ class AkshareFetcher(BaseFetcher):
             
             # 检测反爬封禁
             if any(keyword in error_msg for keyword in ['banned', 'blocked', '频率', 'rate', '限制']):
-                logger.warning(f"检测到可能被封禁: {e}")
+                logger.warning(f"Possible rate limit/ban detected: {e}")
                 raise RateLimitError(f"Akshare 可能被限流: {e}") from e
             
             raise DataFetchError(f"Akshare 获取美股数据失败: {e}") from e
@@ -829,8 +1002,10 @@ class AkshareFetcher(BaseFetcher):
         # 确保代码格式正确（5位数字）
         code = stock_code.lower().replace('hk', '').zfill(5)
         
-        logger.info(f"[API调用] ak.stock_hk_hist(symbol={code}, period=daily, "
-                   f"start_date={start_date.replace('-', '')}, end_date={end_date.replace('-', '')}, adjust=qfq)")
+        logger.info(
+            f"[API Call] ak.stock_hk_hist(symbol={code}, period=daily, "
+            f"start_date={start_date.replace('-', '')}, end_date={end_date.replace('-', '')}, adjust=qfq)"
+        )
         
         try:
             import time as _time
@@ -849,12 +1024,16 @@ class AkshareFetcher(BaseFetcher):
             
             # 记录返回数据摘要
             if df is not None and not df.empty:
-                logger.info(f"[API返回] ak.stock_hk_hist 成功: 返回 {len(df)} 行数据, 耗时 {api_elapsed:.2f}s")
-                logger.info(f"[API返回] 列名: {list(df.columns)}")
-                logger.info(f"[API返回] 日期范围: {df['日期'].iloc[0]} ~ {df['日期'].iloc[-1]}")
-                logger.debug(f"[API返回] 最新3条数据:\n{df.tail(3).to_string()}")
+                logger.info(
+                    f"[API Response] ak.stock_hk_hist succeeded: {len(df)} rows, elapsed {api_elapsed:.2f}s"
+                )
+                logger.info(f"[API Response] Columns: {list(df.columns)}")
+                logger.info(f"[API Response] Date range: {df['日期'].iloc[0]} ~ {df['日期'].iloc[-1]}")
+                logger.debug(f"[API Response] Latest 3 rows:\n{df.tail(3).to_string()}")
             else:
-                logger.warning(f"[API返回] ak.stock_hk_hist 返回空数据, 耗时 {api_elapsed:.2f}s")
+                logger.warning(
+                    f"[API Response] ak.stock_hk_hist returned empty data, elapsed {api_elapsed:.2f}s"
+                )
             
             return df
             
@@ -863,7 +1042,7 @@ class AkshareFetcher(BaseFetcher):
             
             # 检测反爬封禁
             if any(keyword in error_msg for keyword in ['banned', 'blocked', '频率', 'rate', '限制']):
-                logger.warning(f"检测到可能被封禁: {e}")
+                logger.warning(f"Possible rate limit/ban detected: {e}")
                 raise RateLimitError(f"Akshare 可能被限流: {e}") from e
             
             raise DataFetchError(f"Akshare 获取港股数据失败: {e}") from e
@@ -878,6 +1057,7 @@ class AkshareFetcher(BaseFetcher):
         需要映射到标准列名：
         date, open, high, low, close, volume, amount, pct_chg
         """
+        inherited_attrs = dict(getattr(df, 'attrs', {}))
         df = df.copy()
         
         # 列名映射（Akshare 中文列名 -> 标准英文列名）
@@ -894,7 +1074,7 @@ class AkshareFetcher(BaseFetcher):
         
         # 重命名列
         df = df.rename(columns=column_mapping)
-        
+
         # 添加股票代码列
         df['code'] = stock_code
         
@@ -902,8 +1082,60 @@ class AkshareFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if inherited_attrs:
+            df.attrs.update(inherited_attrs)
         
         return df
+
+    def get_stock_name(self, stock_code: str) -> Optional[str]:
+        target = parse_analysis_target(stock_code)
+        if target.asset_type != ParseStatus.INDEX or target.matched_index is None:
+            return None
+
+        import akshare as ak
+
+        table_name = (
+            "上证系列指数"
+            if target.matched_index.exchange.upper() == "SH"
+            else "深证系列指数"
+        )
+        try:
+            self._set_random_user_agent()
+            self._enforce_rate_limit()
+            df = _akshare_call_with_timeout(
+                ak.stock_zh_index_spot_em,
+                timeout=self._history_call_timeout,
+                call_name="ak.stock_zh_index_spot_em",
+                symbol=table_name,
+            )
+            if df is None or df.empty or not {"代码", "名称"}.issubset(df.columns):
+                return None
+
+            bare_code = target.matched_index.bare_code
+
+            def normalize_index_code(value: Any) -> str:
+                text = str(value).strip()
+                if text.endswith(".0"):
+                    text = text[:-2]
+                return text.zfill(6) if text.isdigit() else text
+
+            matches = df[df["代码"].map(normalize_index_code) == bare_code]
+            if matches.empty:
+                return None
+            for name_value in matches["名称"]:
+                if pd.isna(name_value):
+                    continue
+                name = str(name_value).strip()
+                if name:
+                    return name
+            return None
+        except Exception:
+            logger.debug(
+                "Akshare index name lookup failed for %s",
+                target.canonical_id,
+                exc_info=True,
+            )
+            return None
     
     def get_realtime_quote(self, stock_code: str, source: str = "em") -> Optional[UnifiedRealtimeQuote]:
         """
@@ -926,20 +1158,20 @@ class AkshareFetcher(BaseFetcher):
         # 根据代码类型选择不同的获取方法
         if _is_us_code(stock_code):
             # 美股不使用 Akshare，由 YfinanceFetcher 处理
-            logger.debug(f"[API跳过] {stock_code} 是美股，Akshare 不支持美股实时行情")
+            logger.debug(f"[API Skip] {stock_code} is a US stock; Akshare does not support US realtime quotes")
             return None
         elif _is_hk_code(stock_code):
             return self._get_hk_realtime_quote(stock_code)
         elif _is_etf_code(stock_code):
             source_key = "akshare_etf"
             if not circuit_breaker.is_available(source_key):
-                logger.info(f"[熔断] 数据源 {source_key} 处于熔断状态，跳过")
+                logger.info(f"[Circuit Breaker] Data source {source_key} is open, skipping")
                 return None
             return self._get_etf_realtime_quote(stock_code)
         else:
             source_key = f"akshare_{source}"
             if not circuit_breaker.is_available(source_key):
-                logger.info(f"[熔断] 数据源 {source_key} 处于熔断状态，跳过")
+                logger.info(f"[Circuit Breaker] Data source {source_key} is open, skipping")
                 return None
             # 普通 A 股：根据 source 选择数据源
             if source == "sina":
@@ -968,10 +1200,12 @@ class AkshareFetcher(BaseFetcher):
                 current_time - _realtime_cache['timestamp'] < _realtime_cache['ttl']):
                 df = _realtime_cache['data']
                 cache_age = int(current_time - _realtime_cache['timestamp'])
-                logger.debug(f"[缓存命中] A股实时行情(东财) - 缓存年龄 {cache_age}s/{_realtime_cache['ttl']}s")
+                logger.debug(
+                    f"[Cache Hit] A-share realtime quotes (EM) - cache age {cache_age}s/{_realtime_cache['ttl']}s"
+                )
             else:
                 # 触发全量刷新
-                logger.info(f"[缓存未命中] 触发全量刷新 A股实时行情(东财)")
+                logger.info("[Cache Miss] Triggering full refresh of A-share realtime quotes (EM)")
                 last_error: Optional[Exception] = None
                 df = None
                 for attempt in range(1, 3):
@@ -980,38 +1214,48 @@ class AkshareFetcher(BaseFetcher):
                         self._set_random_user_agent()
                         self._enforce_rate_limit()
 
-                        logger.info(f"[API调用] ak.stock_zh_a_spot_em() 获取A股实时行情... (attempt {attempt}/2)")
+                        logger.info(
+                            f"[API Call] ak.stock_zh_a_spot_em() fetching A-share realtime quotes... "
+                            f"(attempt {attempt}/2)"
+                        )
                         import time as _time
                         api_start = _time.time()
 
                         df = ak.stock_zh_a_spot_em()
 
                         api_elapsed = _time.time() - api_start
-                        logger.info(f"[API返回] ak.stock_zh_a_spot_em 成功: 返回 {len(df)} 只股票, 耗时 {api_elapsed:.2f}s")
+                        logger.info(
+                            f"[API Response] ak.stock_zh_a_spot_em succeeded: {len(df)} stocks, "
+                            f"elapsed {api_elapsed:.2f}s"
+                        )
                         circuit_breaker.record_success(source_key)
                         break
                     except Exception as e:
                         last_error = e
-                        logger.info(f"[API错误] ak.stock_zh_a_spot_em 获取失败 (attempt {attempt}/2): {e}")
+                        logger.info(
+                            f"[API Error] ak.stock_zh_a_spot_em failed (attempt {attempt}/2): {e}"
+                        )
                         time.sleep(min(2 ** attempt, 5))
 
                 # 更新缓存：成功缓存数据；失败也缓存空数据，避免同一轮任务对同一接口反复请求
                 if df is None:
-                    logger.info(f"[API错误] ak.stock_zh_a_spot_em 最终失败: {last_error}")
+                    logger.info(f"[API Error] ak.stock_zh_a_spot_em final failure: {last_error}")
                     circuit_breaker.record_failure(source_key, str(last_error))
                     df = pd.DataFrame()
                 _realtime_cache['data'] = df
                 _realtime_cache['timestamp'] = current_time
-                logger.info(f"[缓存更新] A股实时行情(东财) 缓存已刷新，TTL={_realtime_cache['ttl']}s")
+                logger.info(
+                    f"[Cache Update] A-share realtime quotes (EM) cache refreshed, TTL={_realtime_cache['ttl']}s"
+                )
 
             if df is None or df.empty:
-                logger.info(f"[实时行情] A股实时行情数据为空，跳过 {stock_code}")
+                logger.info(f"[Realtime Quote] A-share realtime quote data is empty, skipping {stock_code}")
                 return None
             
             # 查找指定股票
             row = df[df['代码'] == stock_code]
             if row.empty:
-                logger.info(f"[API返回] 未找到股票 {stock_code} 的实时行情")
+                logger.info(f"[API Response] Realtime quote not found for stock {stock_code}")
                 return None
             
             row = row.iloc[0]
@@ -1041,12 +1285,14 @@ class AkshareFetcher(BaseFetcher):
                 low_52w=safe_float(row.get('52周最低')),
             )
             
-            logger.info(f"[实时行情-东财] {stock_code} {quote.name}: 价格={quote.price}, 涨跌={quote.change_pct}%, "
-                       f"量比={quote.volume_ratio}, 换手率={quote.turnover_rate}%")
+            logger.info(
+                f"[Realtime-EM] {stock_code} {quote.name}: price={quote.price}, change={quote.change_pct}%, "
+                f"volume_ratio={quote.volume_ratio}, turnover_rate={quote.turnover_rate}%"
+            )
             return quote
             
         except Exception as e:
-            logger.info(f"[API错误] 获取 {stock_code} 实时行情(东财)失败: {e}")
+            logger.info(f"[API Error] Failed to fetch {stock_code} realtime quote (EM): {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
     
@@ -1073,7 +1319,8 @@ class AkshareFetcher(BaseFetcher):
             }
             
             logger.info(
-                f"[API调用] 新浪财经接口获取 {stock_code} 实时行情: endpoint={SINA_REALTIME_ENDPOINT}, symbol={symbol}"
+                f"[API Call] Fetching {stock_code} realtime quote via Sina: "
+                f"endpoint={SINA_REALTIME_ENDPOINT}, symbol={symbol}"
             )
             
             self._enforce_rate_limit()
@@ -1179,8 +1426,8 @@ class AkshareFetcher(BaseFetcher):
             )
             
             logger.info(
-                f"[实时行情-新浪] {stock_code} {quote.name}: endpoint={SINA_REALTIME_ENDPOINT}, "
-                f"价格={quote.price}, 涨跌={quote.change_pct}, 成交量={quote.volume}, elapsed={api_elapsed:.2f}s"
+                f"[Realtime-Sina] {stock_code} {quote.name}: endpoint={SINA_REALTIME_ENDPOINT}, "
+                f"price={quote.price}, change={quote.change_pct}, volume={quote.volume}, elapsed={api_elapsed:.2f}s"
             )
             return quote
             
@@ -1224,7 +1471,8 @@ class AkshareFetcher(BaseFetcher):
             }
             
             logger.info(
-                f"[API调用] 腾讯财经接口获取 {stock_code} 实时行情: endpoint={TENCENT_REALTIME_ENDPOINT}, symbol={symbol}"
+                f"[API Call] Fetching {stock_code} realtime quote via Tencent: "
+                f"endpoint={TENCENT_REALTIME_ENDPOINT}, symbol={symbol}"
             )
             
             self._enforce_rate_limit()
@@ -1308,10 +1556,17 @@ class AkshareFetcher(BaseFetcher):
             # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
             # 使用 realtime_types.py 中的统一转换函数
             amount = _parse_tencent_amount(fields)
+            try:
+                provider_timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(
+                    tzinfo=ZoneInfo("Asia/Shanghai")
+                ).isoformat()
+            except ValueError:
+                provider_timestamp = None
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                provider_timestamp=provider_timestamp,
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
@@ -1331,9 +1586,9 @@ class AkshareFetcher(BaseFetcher):
             )
             
             logger.info(
-                f"[实时行情-腾讯] {stock_code} {quote.name}: endpoint={TENCENT_REALTIME_ENDPOINT}, "
-                f"价格={quote.price}, 涨跌={quote.change_pct}%, 量比={quote.volume_ratio}, "
-                f"换手率={quote.turnover_rate}%, elapsed={api_elapsed:.2f}s"
+                f"[Realtime-Tencent] {stock_code} {quote.name}: endpoint={TENCENT_REALTIME_ENDPOINT}, "
+                f"price={quote.price}, change={quote.change_pct}%, volume_ratio={quote.volume_ratio}, "
+                f"turnover_rate={quote.turnover_rate}%, elapsed={api_elapsed:.2f}s"
             )
             return quote
             
@@ -1377,7 +1632,7 @@ class AkshareFetcher(BaseFetcher):
             if (_etf_realtime_cache['data'] is not None and 
                 current_time - _etf_realtime_cache['timestamp'] < _etf_realtime_cache['ttl']):
                 df = _etf_realtime_cache['data']
-                logger.debug(f"[缓存命中] 使用缓存的ETF实时行情数据")
+                logger.debug("[Cache Hit] Using cached ETF realtime quote data")
             else:
                 last_error: Optional[Exception] = None
                 df = None
@@ -1387,36 +1642,42 @@ class AkshareFetcher(BaseFetcher):
                         self._set_random_user_agent()
                         self._enforce_rate_limit()
 
-                        logger.info(f"[API调用] ak.fund_etf_spot_em() 获取ETF实时行情... (attempt {attempt}/2)")
+                        logger.info(
+                            f"[API Call] ak.fund_etf_spot_em() fetching ETF realtime quotes... "
+                            f"(attempt {attempt}/2)"
+                        )
                         import time as _time
                         api_start = _time.time()
 
                         df = ak.fund_etf_spot_em()
 
                         api_elapsed = _time.time() - api_start
-                        logger.info(f"[API返回] ak.fund_etf_spot_em 成功: 返回 {len(df)} 只ETF, 耗时 {api_elapsed:.2f}s")
+                        logger.info(
+                            f"[API Response] ak.fund_etf_spot_em succeeded: {len(df)} ETFs, "
+                            f"elapsed {api_elapsed:.2f}s"
+                        )
                         circuit_breaker.record_success(source_key)
                         break
                     except Exception as e:
                         last_error = e
-                        logger.info(f"[API错误] ak.fund_etf_spot_em 获取失败 (attempt {attempt}/2): {e}")
+                        logger.info(f"[API Error] ak.fund_etf_spot_em failed (attempt {attempt}/2): {e}")
                         time.sleep(min(2 ** attempt, 5))
 
                 if df is None:
-                    logger.info(f"[API错误] ak.fund_etf_spot_em 最终失败: {last_error}")
+                    logger.info(f"[API Error] ak.fund_etf_spot_em final failure: {last_error}")
                     circuit_breaker.record_failure(source_key, str(last_error))
                     df = pd.DataFrame()
                 _etf_realtime_cache['data'] = df
                 _etf_realtime_cache['timestamp'] = current_time
 
             if df is None or df.empty:
-                logger.info(f"[实时行情] ETF实时行情数据为空，跳过 {stock_code}")
+                logger.info(f"[Realtime Quote] ETF realtime quote data is empty, skipping {stock_code}")
                 return None
             
             # 查找指定 ETF
             row = df[df['代码'] == stock_code]
             if row.empty:
-                logger.info(f"[API返回] 未找到 ETF {stock_code} 的实时行情")
+                logger.info(f"[API Response] Realtime quote not found for ETF {stock_code}")
                 return None
             
             row = row.iloc[0]
@@ -1444,12 +1705,14 @@ class AkshareFetcher(BaseFetcher):
                 low_52w=safe_float(row.get('52周最低')),
             )
             
-            logger.info(f"[ETF实时行情] {stock_code} {quote.name}: 价格={quote.price}, 涨跌={quote.change_pct}%, "
-                       f"换手率={quote.turnover_rate}%")
+            logger.info(
+                f"[ETF Realtime] {stock_code} {quote.name}: price={quote.price}, change={quote.change_pct}%, "
+                f"turnover_rate={quote.turnover_rate}%"
+            )
             return quote
             
         except Exception as e:
-            logger.info(f"[API错误] 获取 ETF {stock_code} 实时行情失败: {e}")
+            logger.info(f"[API Error] Failed to fetch ETF {stock_code} realtime quote: {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
     
@@ -1472,10 +1735,6 @@ class AkshareFetcher(BaseFetcher):
         em_key = "akshare_hk_em"
         sina_key = "akshare_hk_sina"
 
-        # 防封禁策略
-        self._set_random_user_agent()
-        self._enforce_rate_limit()
-
         # 确保代码格式正确（5位数字）
         raw_code = stock_code.strip().lower()
         if raw_code.endswith('.hk'):
@@ -1484,72 +1743,160 @@ class AkshareFetcher(BaseFetcher):
             raw_code = raw_code[2:]
         code = raw_code.zfill(5)
 
-        # --- 主数据源：东方财富 ---
-        if circuit_breaker.is_available(em_key):
+        def build_em_quote(df: pd.DataFrame) -> Optional[UnifiedRealtimeQuote]:
+            if df.empty:
+                logger.info("[API Response] HK realtime quote data is empty (stock_hk_spot_em)")
+                return None
+
+            row = df[df['代码'] == code]
+            if row.empty:
+                logger.info(f"[API Response] Realtime quote not found for HK stock {code} (stock_hk_spot_em)")
+                return None
+
+            row = row.iloc[0]
+            quote = UnifiedRealtimeQuote(
+                code=stock_code,
+                name=str(row.get('名称', '')),
+                source=RealtimeSource.AKSHARE_EM,
+                price=safe_float(row.get('最新价')),
+                change_pct=safe_float(row.get('涨跌幅')),
+                change_amount=safe_float(row.get('涨跌额')),
+                volume=safe_int(row.get('成交量')),
+                amount=safe_float(row.get('成交额')),
+                volume_ratio=safe_float(row.get('量比')),
+                turnover_rate=safe_float(row.get('换手率')),
+                amplitude=safe_float(row.get('振幅')),
+                pe_ratio=safe_float(row.get('市盈率')),
+                pb_ratio=safe_float(row.get('市净率')),
+                total_mv=safe_float(row.get('总市值')),
+                circ_mv=safe_float(row.get('流通市值')),
+                high_52w=safe_float(row.get('52周最高')),
+                low_52w=safe_float(row.get('52周最低')),
+            )
+            logger.info(
+                f"[HK Realtime] {stock_code} {quote.name}: price={quote.price}, "
+                f"change={quote.change_pct}%, turnover_rate={quote.turnover_rate}%"
+            )
+            return quote
+
+        def read_cached_em_quote() -> Tuple[bool, Optional[UnifiedRealtimeQuote]]:
+            current_time = time.time()
+            cache_data = _hk_realtime_cache['data']
+            cache_age = current_time - _hk_realtime_cache['timestamp']
+            if (
+                _hk_realtime_cache.get('last_result') == 'failure'
+                and cache_age < _hk_realtime_cache.get('failure_ttl', 0)
+            ):
+                logger.debug(
+                    f"[Cache Hit] HK realtime quotes (EM) - reusing recent failure "
+                    f"{int(cache_age)}s/{_hk_realtime_cache.get('failure_ttl', 0)}s"
+                )
+                return True, None
+
+            if cache_data is None or cache_age >= _hk_realtime_cache['ttl']:
+                return False, None
+
+            logger.debug(
+                f"[Cache Hit] HK realtime quotes (EM) - cache age "
+                f"{int(cache_age)}s/{_hk_realtime_cache['ttl']}s"
+            )
             try:
-                logger.info(f"[API调用] ak.stock_hk_spot_em() 获取港股实时行情...")
-                import time as _time
-                api_start = _time.time()
+                return True, build_em_quote(cache_data)
+            except Exception as e:
+                logger.warning(
+                    f"[Cache Error] Failed to parse HK realtime quote cache: {e}, "
+                    "trying fallback stock_hk_spot"
+                )
+                return True, None
 
-                df = ak.stock_hk_spot_em()
+        cache_hit, quote = read_cached_em_quote()
+        if quote is not None:
+            return quote
 
-                api_elapsed = _time.time() - api_start
-                logger.info(f"[API返回] ak.stock_hk_spot_em 成功: 返回 {len(df)} 只港股, 耗时 {api_elapsed:.2f}s")
-                circuit_breaker.record_success(em_key)
-
-                # 查找指定港股
-                row = df[df['代码'] == code]
-                if row.empty:
-                    logger.info(f"[API返回] 未找到港股 {code} 的实时行情 (stock_hk_spot_em)")
-                else:
-                    row = row.iloc[0]
-                    quote = UnifiedRealtimeQuote(
-                        code=stock_code,
-                        name=str(row.get('名称', '')),
-                        source=RealtimeSource.AKSHARE_EM,
-                        price=safe_float(row.get('最新价')),
-                        change_pct=safe_float(row.get('涨跌幅')),
-                        change_amount=safe_float(row.get('涨跌额')),
-                        volume=safe_int(row.get('成交量')),
-                        amount=safe_float(row.get('成交额')),
-                        volume_ratio=safe_float(row.get('量比')),
-                        turnover_rate=safe_float(row.get('换手率')),
-                        amplitude=safe_float(row.get('振幅')),
-                        pe_ratio=safe_float(row.get('市盈率')),
-                        pb_ratio=safe_float(row.get('市净率')),
-                        total_mv=safe_float(row.get('总市值')),
-                        circ_mv=safe_float(row.get('流通市值')),
-                        high_52w=safe_float(row.get('52周最高')),
-                        low_52w=safe_float(row.get('52周最低')),
-                    )
-                    logger.info(f"[港股实时行情] {stock_code} {quote.name}: 价格={quote.price}, 涨跌={quote.change_pct}%, "
-                                f"换手率={quote.turnover_rate}%")
+        # --- 主数据源：东方财富 ---
+        if not cache_hit:
+            # 组合快照会并发查询多个 symbol；锁内二次检查保证同一进程仅一次冷拉取。
+            with _hk_realtime_cache_lock:
+                cache_hit, quote = read_cached_em_quote()
+                if quote is not None:
                     return quote
 
-            except Exception as e:
-                logger.warning(f"[API错误] ak.stock_hk_spot_em 获取港股 {stock_code} 失败: {e}，尝试 stock_hk_spot 备用接口")
-                circuit_breaker.record_failure(em_key, str(e))
-        else:
-            logger.info(f"[熔断] 数据源 {em_key} 处于熔断状态，尝试使用备用链路")
+                if circuit_breaker.is_available(em_key) and not cache_hit:
+                    try:
+                        # 仅在真正发起网络请求前执行防封禁策略；热缓存命中不等待。
+                        self._set_random_user_agent()
+                        self._enforce_rate_limit()
+
+                        logger.info("[API Call] ak.stock_hk_spot_em() fetching HK realtime quotes...")
+                        import time as _time
+                        api_start = _time.time()
+
+                        df = ak.stock_hk_spot_em()
+
+                        api_elapsed = _time.time() - api_start
+                        logger.info(
+                            f"[API Response] ak.stock_hk_spot_em succeeded: {len(df)} HK stocks, "
+                            f"elapsed {api_elapsed:.2f}s"
+                        )
+
+                        if not isinstance(df, pd.DataFrame):
+                            raise TypeError("stock_hk_spot_em 未返回 DataFrame")
+                        if '代码' not in df.columns:
+                            raise KeyError("stock_hk_spot_em 返回结果缺少 代码 列")
+                        if df.empty:
+                            raise ValueError("stock_hk_spot_em 返回空市场快照")
+
+                        _hk_realtime_cache['data'] = df
+                        _hk_realtime_cache['timestamp'] = time.time()
+                        _hk_realtime_cache['last_result'] = 'success'
+                        logger.info(
+                            f"[Cache Update] HK realtime quotes (EM) cache refreshed, "
+                            f"TTL={_hk_realtime_cache['ttl']}s"
+                        )
+
+                        quote = build_em_quote(df)
+                        circuit_breaker.record_success(em_key)
+                        if quote is not None:
+                            return quote
+
+                    except Exception as e:
+                        _hk_realtime_cache['data'] = None
+                        _hk_realtime_cache['timestamp'] = time.time()
+                        _hk_realtime_cache['last_result'] = 'failure'
+                        logger.warning(
+                            f"[API Error] ak.stock_hk_spot_em failed for HK stock {stock_code}: "
+                            f"{e}, trying fallback stock_hk_spot"
+                        )
+                        circuit_breaker.record_failure(em_key, str(e))
+                elif not cache_hit:
+                    logger.info(
+                        f"[Circuit Breaker] Data source {em_key} is open, trying fallback"
+                    )
 
         # --- 备用数据源：新浪 ---
         if not circuit_breaker.is_available(sina_key):
-            logger.info(f"[熔断] 数据源 {sina_key} 处于熔断状态，跳过备用链路")
+            logger.info(f"[Circuit Breaker] Data source {sina_key} is open, skipping fallback")
             return None
 
         try:
-            logger.info(f"[API调用] ak.stock_hk_spot() 获取港股实时行情（备用）...")
+            self._set_random_user_agent()
+            self._enforce_rate_limit()
+
+            logger.info("[API Call] ak.stock_hk_spot() fetching HK realtime quotes (fallback)...")
             import time as _time
             api_start = _time.time()
 
             df_spot = ak.stock_hk_spot()
 
             api_elapsed = _time.time() - api_start
-            logger.info(f"[API返回] ak.stock_hk_spot 成功: 返回 {len(df_spot)} 只港股, 耗时 {api_elapsed:.2f}s")
+            logger.info(
+                f"[API Response] ak.stock_hk_spot succeeded: {len(df_spot)} HK stocks, "
+                f"elapsed {api_elapsed:.2f}s"
+            )
 
             row = df_spot[df_spot['代码'] == code]
             if row.empty:
-                logger.info(f"[API返回] 未找到港股 {code} 的实时行情 (stock_hk_spot)")
+                logger.info(f"[API Response] Realtime quote not found for HK stock {code} (stock_hk_spot)")
                 return None
 
             row = row.iloc[0]
@@ -1564,11 +1911,14 @@ class AkshareFetcher(BaseFetcher):
                 amount=safe_float(row.get('成交额')),
             )
             circuit_breaker.record_success(sina_key)
-            logger.info(f"[港股实时行情-备用] {stock_code} {quote.name}: 价格={quote.price}, 涨跌={quote.change_pct}%")
+            logger.info(
+                f"[HK Realtime-Fallback] {stock_code} {quote.name}: "
+                f"price={quote.price}, change={quote.change_pct}%"
+            )
             return quote
 
         except Exception as e:
-            logger.info(f"[API错误] ak.stock_hk_spot 备用接口也失败: {e}")
+            logger.info(f"[API Error] Fallback ak.stock_hk_spot also failed: {e}")
             circuit_breaker.record_failure(sina_key, str(e))
             return None
     
@@ -1591,25 +1941,25 @@ class AkshareFetcher(BaseFetcher):
 
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
-            logger.debug(f"[API跳过] {stock_code} 是美股，无筹码分布数据")
-            return None
+            logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
+            return chip_unavailable('Unsupported')
 
         # 港股没有筹码分布数据（stock_cyq_em 是 A 股专属接口）
         if _is_hk_code(stock_code):
-            logger.debug(f"[API跳过] {stock_code} 是港股，无筹码分布数据")
-            return None
+            logger.debug(f"[API Skip] {stock_code} is an HK stock, no chip distribution data")
+            return chip_unavailable('Unsupported')
 
         # ETF/指数没有筹码分布数据
         if _is_etf_code(stock_code):
-            logger.debug(f"[API跳过] {stock_code} 是 ETF/指数，无筹码分布数据")
-            return None
+            logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
+            return chip_unavailable('Unsupported')
         
         try:
             # 防封禁策略
             self._set_random_user_agent()
             self._enforce_rate_limit()
             
-            logger.info(f"[API调用] ak.stock_cyq_em(symbol={stock_code}) 获取筹码分布...")
+            logger.info(f"[API Call] ak.stock_cyq_em(symbol={stock_code}) fetching chip distribution...")
             import time as _time
             api_start = _time.time()
             
@@ -1618,15 +1968,24 @@ class AkshareFetcher(BaseFetcher):
             api_elapsed = _time.time() - api_start
             
             if df.empty:
-                logger.warning(f"[API返回] ak.stock_cyq_em 返回空数据, 耗时 {api_elapsed:.2f}s")
+                logger.warning(f"[API Response] ak.stock_cyq_em returned empty data, elapsed {api_elapsed:.2f}s")
                 return None
             
-            logger.info(f"[API返回] ak.stock_cyq_em 成功: 返回 {len(df)} 天数据, 耗时 {api_elapsed:.2f}s")
-            logger.debug(f"[API返回] 筹码数据列名: {list(df.columns)}")
+            logger.info(f"[API Response] ak.stock_cyq_em succeeded: {len(df)} days, elapsed {api_elapsed:.2f}s")
+            logger.debug(f"[API Response] Chip distribution columns: {list(df.columns)}")
             
-            # 取最新一天的数据
+            from src.services.history_loader import get_frozen_target_date
+            from .realtime_types import chip_session_date
+
+            target_date = get_frozen_target_date()
+            if target_date is not None:
+                if '日期' not in df:
+                    return chip_unavailable("ChipDateMismatch")
+                df = df[df['日期'].map(chip_session_date) == target_date]
+                if df.empty:
+                    return chip_unavailable("ChipDateMismatch")
             latest = df.iloc[-1]
-            
+
             # 使用 realtime_types.py 中的统一转换函数
             chip = ChipDistribution(
                 code=stock_code,
@@ -1641,14 +2000,19 @@ class AkshareFetcher(BaseFetcher):
                 concentration_70=safe_float(latest.get('70集中度')),
             )
             
-            logger.info(f"[筹码分布] {stock_code} 日期={chip.date}: 获利比例={chip.profit_ratio:.1%}, "
-                       f"平均成本={chip.avg_cost}, 90%集中度={chip.concentration_90:.2%}, "
-                       f"70%集中度={chip.concentration_70:.2%}")
+            if None in (chip.avg_cost, chip.profit_ratio, chip.concentration_90, chip.concentration_70):
+                return chip_unavailable("empty")
+            logger.info(
+                f"[Chip Distribution] {stock_code} date={chip.date}: profit_ratio={chip.profit_ratio:.1%}, "
+                f"avg_cost={chip.avg_cost}, 90%_concentration={chip.concentration_90:.2%}, "
+                f"70%_concentration={chip.concentration_70:.2%}"
+            )
             return chip
             
         except Exception as e:
-            logger.error(f"[API错误] 获取 {stock_code} 筹码分布失败: {e}")
-            return None
+            reason = chip_error_code(e)
+            logger.warning("Chip distribution failed for %s (%s)", stock_code, reason)
+            return chip_unavailable(reason)
     
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
         """
@@ -1673,7 +2037,7 @@ class AkshareFetcher(BaseFetcher):
             df = self.get_daily_data(stock_code, days=days)
             result['daily_data'] = df
         except Exception as e:
-            logger.error(f"获取 {stock_code} 日线数据失败: {e}")
+            logger.error(f"Failed to fetch daily data for {stock_code}: {e}")
         
         # 获取实时行情
         result['realtime_quote'] = self.get_realtime_quote(stock_code)
@@ -1746,16 +2110,18 @@ class AkshareFetcher(BaseFetcher):
             return results
 
         except Exception as e:
-            logger.error(f"[Akshare] 获取指数行情失败: {e}")
+            logger.error(f"[Akshare] Failed to fetch main index quotes: {e}")
             return None
 
-    def get_market_stats(self) -> Optional[Dict[str, Any]]:
+    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[Dict[str, Any]]:
         """
         获取市场涨跌统计
 
         数据源优先级：
         1. 东财接口 (ak.stock_zh_a_spot_em)
         2. 新浪接口 (ak.stock_zh_a_spot)
+
+        两条路径都发起新行情请求。
         """
         import akshare as ak
 
@@ -1769,7 +2135,11 @@ class AkshareFetcher(BaseFetcher):
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=request_start"
             )
-            df = ak.stock_zh_a_spot_em()
+            df = _akshare_call_with_timeout(
+                ak.stock_zh_a_spot_em,
+                timeout=self._market_stats_call_timeout,
+                call_name="ak.stock_zh_a_spot_em",
+            )
             elapsed = time.monotonic() - started_at
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
@@ -1777,10 +2147,21 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                if stats is not None:
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=parse status=empty"
+            )
+        except TimeoutError as e:
+            elapsed = time.monotonic() - started_at
+            logger.warning(
+                "[MarketStats] component=market_stats provider=AkshareFetcher "
+                "api=ak.stock_zh_a_spot_em action=request_timeout elapsed=%.2fs "
+                "error=%s fallback=ak.stock_zh_a_spot",
+                elapsed,
+                e,
             )
         except Exception as e:
             logger.warning(
@@ -1799,7 +2180,11 @@ class AkshareFetcher(BaseFetcher):
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot action=request_start"
             )
-            df = ak.stock_zh_a_spot()
+            df = _akshare_call_with_timeout(
+                ak.stock_zh_a_spot,
+                timeout=self._market_stats_call_timeout,
+                call_name="ak.stock_zh_a_spot",
+            )
             elapsed = time.monotonic() - started_at
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
@@ -1807,10 +2192,21 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = self._calc_market_stats(df)
+                if stats is not None:
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot action=parse status=empty"
+            )
+        except TimeoutError as e:
+            elapsed = time.monotonic() - started_at
+            logger.error(
+                "[MarketStats] component=market_stats provider=AkshareFetcher "
+                "api=ak.stock_zh_a_spot action=request_timeout elapsed=%.2fs "
+                "error=%s fallback=none",
+                elapsed,
+                e,
             )
         except Exception as e:
             logger.error(
@@ -1848,13 +2244,15 @@ class AkshareFetcher(BaseFetcher):
             df[code_col], df[name_col], df[close_col], df[pre_close_col], df[amount_col]
         ):
             
-            # 停牌过滤 efinance 的停牌数据有时候会缺失价格显示为 '-'，em 显示为none
-            if pd.isna(current_price) or pd.isna(pre_close) or current_price in ['-'] or pre_close in ['-'] or amount == 0:
+            # 跳过停牌或价格无效的行情行。
+            current_price = safe_float(current_price)
+            pre_close = safe_float(pre_close)
+            if (
+                current_price is None or not np.isfinite(current_price) or current_price <= 0
+                or pre_close is None or not np.isfinite(pre_close) or pre_close <= 0
+                or safe_float(amount) == 0
+            ):
                 continue
-            
-            # em、efinance 为str 需要转换为float
-            current_price = float(current_price)
-            pre_close = float(pre_close)
             
             # 获取去除前缀的纯数字代码
             pure_code = normalize_stock_code(str(code)) 
@@ -1893,6 +2291,9 @@ class AkshareFetcher(BaseFetcher):
                 else:
                     flat_count += 1
                 
+        if up_count + down_count + flat_count == 0:
+            return None
+
         # 统计数量
         stats = {
             'up_count': up_count,
@@ -1943,7 +2344,7 @@ class AkshareFetcher(BaseFetcher):
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
-            logger.info("[API调用] ak.stock_board_industry_name_em() 获取板块排行...")
+            logger.info("[API Call] ak.stock_board_industry_name_em() fetching sector rankings...")
             df = ak.stock_board_industry_name_em()
             if df is not None and not df.empty:
                 change_col = '涨跌幅'
@@ -1951,14 +2352,14 @@ class AkshareFetcher(BaseFetcher):
                 return _get_rank_top_n(df, change_col, name, n)
             
         except Exception as e:
-            logger.warning(f"[Akshare] 东财接口获取行业板块排行失败: {e}，尝试新浪接口")
+            logger.warning(f"[Akshare] Eastmoney sector rankings failed: {e}, trying Sina")
 
         # 东财失败后，尝试新浪接口
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
-            logger.info("[API调用] ak.stock_sector_spot() 获取行业板块排行(新浪)...")
+            logger.info("[API Call] ak.stock_sector_spot() fetching sector rankings (Sina)...")
             df = ak.stock_sector_spot(indicator='行业')
             if df is None or df.empty:
                 return None
@@ -1967,45 +2368,59 @@ class AkshareFetcher(BaseFetcher):
             return _get_rank_top_n(df, change_col, name, n)
         
         except Exception as e:
-            logger.error(f"[Akshare] 新浪接口获取板块排行也失败: {e}")
+            logger.error(f"[Akshare] Sina sector rankings also failed: {e}")
             return None
 
-    def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
-        """获取概念/题材涨跌榜。"""
+    def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Optional[Tuple[List[Dict], List[Dict]]]:
+        """Get the official concept quote rankings."""
         import akshare as ak
 
+        return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n, specific_themes=specific_themes)
+
+    def get_board_movers_sample_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
+        """Rank the board-movers sample used by the screening hotspot view."""
+        import akshare as ak
+
+        return self._get_board_quote_rankings(ak.stock_board_change_em, n, specific_themes=True, sampled=True)
+
+    def _get_board_quote_rankings(
+        self, method, n: int, *, specific_themes: bool, sampled: bool = False,
+    ) -> Optional[Tuple[List[Dict], List[Dict]]]:
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
-
-            logger.info("[API调用] ak.stock_board_concept_name_em() 获取概念排行...")
-            df = ak.stock_board_concept_name_em()
-            if df is None or df.empty:
-                return None
-
-            change_col = '涨跌幅'
-            name_col = '板块名称'
-            if change_col not in df.columns or name_col not in df.columns:
-                return None
-
-            df = df.copy()
-            df[change_col] = pd.to_numeric(df[change_col], errors='coerce')
-            df = df.dropna(subset=[change_col])
-            top = df.nlargest(n, change_col)
-            bottom = df.nsmallest(n, change_col)
-            return (
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in top.iterrows()
-                ],
-                [
-                    {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
-                    for _, row in bottom.iterrows()
-                ],
-            )
-        except Exception as e:
-            logger.warning(f"[Akshare] 获取概念排行失败: {e}")
+            if multiprocessing.current_process().daemon:
+                # Screening already runs the provider chain in a killable worker.
+                frame = method()
+            else:
+                frame = _akshare_call_with_timeout(
+                    method, timeout=_AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT, call_name=method.__name__,
+                    enable_eastmoney_patch=self._enable_eastmoney_patch,
+                )
+        except Exception as exc:
+            logger.warning("[Akshare] Failed to fetch board rankings method=%s: %s", method.__name__, exc)
             return None
+
+        if not isinstance(frame, pd.DataFrame) or not {"板块名称", "涨跌幅"}.issubset(frame.columns):
+            return None
+        names = frame["板块名称"].fillna("").astype(str).str.strip()
+        changes = pd.to_numeric(frame["涨跌幅"], errors="coerce")
+        rows = pd.DataFrame({"name": names, "change_pct": changes})
+        rows = rows[names.ne("") & changes.abs().lt(float("inf"))].drop_duplicates(subset="name")
+        if rows.empty:
+            return None
+        if sampled:
+            rows = rows.assign(source=BOARD_MOVERS_SAMPLE_SOURCE)
+        if specific_themes:
+            rows = rows[~rows["name"].map(is_broad_hotspot_board)]
+            leading = rows[rows["change_pct"] > 0]
+            lagging = rows[rows["change_pct"] < 0]
+        else:
+            leading = lagging = rows
+        return (
+            leading.nlargest(n, "change_pct").to_dict("records"),
+            lagging.nsmallest(n, "change_pct").to_dict("records"),
+        )
 
     def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
         """获取人气股榜，按免配置热榜数据源降级。"""
@@ -2024,9 +2439,9 @@ class AkshareFetcher(BaseFetcher):
                     return rows[:n]
             except Exception as e:
                 last_error = f"{source}: {e}"
-                logger.debug("[Akshare] 人气股候选源失败 source=%s: %s", source, e)
+                logger.debug("[Akshare] Hot stock candidate source failed source=%s: %s", source, e)
         if last_error:
-            logger.warning("[Akshare] 获取人气股全部候选源失败: %s", last_error)
+            logger.warning("[Akshare] All hot stock candidate sources failed: %s", last_error)
         return None
 
     def _get_eastmoney_hot_stocks(self, ak: Any, n: int = 10) -> Optional[List[Dict[str, Any]]]:
@@ -2034,7 +2449,7 @@ class AkshareFetcher(BaseFetcher):
         self._set_random_user_agent()
         self._enforce_rate_limit()
 
-        logger.info("[API调用] ak.stock_hot_rank_em() 获取东方财富人气股...")
+        logger.info("[API Call] ak.stock_hot_rank_em() fetching Eastmoney hot stocks...")
         df = ak.stock_hot_rank_em()
         if df is None or df.empty:
             return None
@@ -2056,7 +2471,7 @@ class AkshareFetcher(BaseFetcher):
         self._set_random_user_agent()
         self._enforce_rate_limit()
 
-        logger.info("[API调用] ak.stock_hot_up_em() 获取东方财富飙升榜...")
+        logger.info("[API Call] ak.stock_hot_up_em() fetching Eastmoney hot-up stocks...")
         df = ak.stock_hot_up_em()
         if df is None or df.empty:
             return None
@@ -2086,7 +2501,7 @@ class AkshareFetcher(BaseFetcher):
         self._set_random_user_agent()
         self._enforce_rate_limit()
 
-        logger.info("[API调用] ak.stock_hot_follow_xq() 获取雪球关注榜...")
+        logger.info("[API Call] ak.stock_hot_follow_xq() fetching Xueqiu hot-follow stocks...")
         df = ak.stock_hot_follow_xq(symbol='最热门')
         if df is None or df.empty:
             return None
@@ -2116,7 +2531,7 @@ class AkshareFetcher(BaseFetcher):
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
-            logger.info("[API调用] ak.stock_zt_pool_em(date=%s) 获取涨停池...", query_date)
+            logger.info("[API Call] ak.stock_zt_pool_em(date=%s) fetching limit-up pool...", query_date)
             df = ak.stock_zt_pool_em(date=query_date)
             if df is None or df.empty:
                 return None
@@ -2152,7 +2567,7 @@ class AkshareFetcher(BaseFetcher):
                 })
             return rows
         except Exception as e:
-            logger.warning(f"[Akshare] 获取涨停池失败: {e}")
+            logger.warning(f"[Akshare] Failed to fetch limit-up pool: {e}")
             return None
 
     @staticmethod

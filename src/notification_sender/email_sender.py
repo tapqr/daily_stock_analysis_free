@@ -6,7 +6,7 @@ Email 发送提醒服务
 1. 通过 SMTP 发送 Email 消息
 """
 import logging
-from typing import Optional, List
+from typing import Any, Optional, List
 from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -17,7 +17,8 @@ import smtplib
 
 from data_provider.base import normalize_stock_code
 from src.config import Config
-from src.formatters import markdown_to_html_document
+from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
+from src.services.email_card_renderer import render_email_card_html
 
 
 logger = logging.getLogger(__name__)
@@ -138,6 +139,7 @@ class EmailSender:
         receivers: Optional[List[str]] = None,
         *,
         timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         通过 SMTP 发送邮件（自动识别 SMTP 服务器）
@@ -146,12 +148,13 @@ class EmailSender:
             content: 邮件内容（支持 Markdown，会转换为 HTML）
             subject: 邮件主题（可选，默认自动生成）
             receivers: 收件人列表（可选，默认使用配置的 receivers）
+            viewmodel: 可选结构化报告 ViewModel；提供时优先渲染机构研报卡片 HTML，失败自动回退 Markdown HTML
             
         Returns:
             是否发送成功
         """
         if not self._is_email_configured():
-            logger.warning("邮件配置不完整，跳过推送")
+            logger.warning("Email configuration incomplete, skipping notification")
             return False
         
         sender = self._email_config['sender']
@@ -164,9 +167,19 @@ class EmailSender:
             if subject is None:
                 date_str = datetime.now().strftime('%Y-%m-%d')
                 subject = f"📈 股票智能分析报告 - {date_str}"
-            
-            # 将 Markdown 转换为简单 HTML
-            html_content = markdown_to_html_document(content)
+
+            sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
+            if not sanitized_content and viewmodel is not None:
+                sanitized_content = strip_hidden_markdown_metadata(
+                    str(getattr(viewmodel, "markdown_fallback", "") or "")
+                ).strip()
+
+            # 优先使用结构化 ViewModel 渲染卡片 HTML，失败或未提供时回退 Markdown HTML
+            html_content: Optional[str] = None
+            if viewmodel is not None:
+                html_content = render_email_card_html(viewmodel)
+            if not html_content:
+                html_content = markdown_to_html_document(sanitized_content)
             
             # 构建邮件
             msg = MIMEMultipart('alternative')
@@ -175,7 +188,7 @@ class EmailSender:
             msg['To'] = ', '.join(receivers)
             
             # 添加纯文本和 HTML 两个版本
-            text_part = MIMEText(content, 'plain', 'utf-8')
+            text_part = MIMEText(sanitized_content, 'plain', 'utf-8')
             html_part = MIMEText(html_content, 'html', 'utf-8')
             msg.attach(text_part)
             msg.attach(html_part)
@@ -188,13 +201,13 @@ class EmailSender:
                 smtp_server = smtp_config['server']
                 smtp_port = smtp_config['port']
                 use_ssl = smtp_config['ssl']
-                logger.info(f"自动识别邮箱类型: {domain} -> {smtp_server}:{smtp_port}")
+                logger.info(f"Auto-detected email provider: {domain} -> {smtp_server}:{smtp_port}")
             else:
                 # 未知邮箱，尝试通用配置
                 smtp_server = f"smtp.{domain}"
                 smtp_port = 465
                 use_ssl = True
-                logger.warning(f"未知邮箱类型 {domain}，尝试通用配置: {smtp_server}:{smtp_port}")
+                logger.warning(f"Unknown email provider {domain}, trying generic config: {smtp_server}:{smtp_port}")
             
             # 根据配置选择连接方式
             if use_ssl:
@@ -208,17 +221,17 @@ class EmailSender:
             server.login(sender, password)
             server.send_message(msg)
             
-            logger.info(f"邮件发送成功，收件人: {receivers}")
+            logger.info(f"Email sent successfully to recipients: {receivers}")
             return True
             
         except smtplib.SMTPAuthenticationError:
-            logger.error("邮件发送失败：认证错误，请检查邮箱和授权码是否正确")
+            logger.error("Email send failed: authentication error, please check email and auth code")
             return False
         except smtplib.SMTPConnectError as e:
-            logger.error(f"邮件发送失败：无法连接 SMTP 服务器 - {e}")
+            logger.error(f"Email send failed: unable to connect to SMTP server - {e}")
             return False
         except Exception as e:
-            logger.error(f"发送邮件失败: {e}")
+            logger.error(f"Failed to send email: {e}")
             return False
         finally:
             self._close_server(server)
@@ -271,10 +284,10 @@ class EmailSender:
                 server.starttls()
             server.login(sender, password)
             server.send_message(msg)
-            logger.info("邮件（内联图片）发送成功，收件人: %s", receivers)
+            logger.info("Email (inline image) sent successfully to recipients: %s", receivers)
             return True
         except Exception as e:
-            logger.error("邮件（内联图片）发送失败: %s", e)
+            logger.error("Email (inline image) send failed: %s", e)
             return False
         finally:
             self._close_server(server)

@@ -13,6 +13,7 @@
 import logging
 import copy
 import uuid
+from datetime import datetime
 from typing import Optional, Dict, Any, Callable, List
 
 from src.repositories.analysis_repo import AnalysisRepository
@@ -25,14 +26,42 @@ from src.report_language import (
 )
 from src.market_phase_summary import extract_market_phase_summary
 from src.schemas.decision_action import build_action_fields
+from src.schemas.decision_scale import extract_decision_guardrail_reason
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     build_run_diagnostic_summary,
     get_current_diagnostic_context,
     reset_run_diagnostic_context,
 )
+from src.services.empty_news import empty_news_disclosure
 
 logger = logging.getLogger(__name__)
+
+
+def asset_type_from_canonical_code(code: Any) -> Optional[str]:
+    """Derive the authoritative ``asset_type`` for a canonical stock/index code.
+
+    Uses :func:`parse_analysis_target` — the single asset-type authority — on
+    the *canonical* code, never the display code, so ``sh000016`` (index) and
+    bare ``000016`` (stock) are distinguished by the parser rather than by
+    display normalization. Returns ``None`` for market review / empty /
+    unsupported codes, so legacy clients and market reviews simply omit the
+    optional field.
+    """
+    text = str(code or "").strip()
+    if not text:
+        return None
+    if text.upper() == "MARKET":
+        return None
+
+    from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+    target = parse_analysis_target(text)
+    if target.asset_type == ParseStatus.INDEX:
+        return "index"
+    if target.asset_type == ParseStatus.STOCK:
+        return "stock"
+    return None
 
 
 class AnalysisService:
@@ -61,6 +90,8 @@ class AnalysisService:
         query_source: str = "api",
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
+        analysis_target: Optional[Any] = None,
+        cross_asset_reference_time: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -72,6 +103,8 @@ class AnalysisService:
             query_id: 查询 ID（可选）
             send_notification: 是否发送通知（API 触发默认发送）
             analysis_phase: 请求的分析阶段覆盖（auto/premarket/intraday/postmarket）
+            analysis_target: 可选的结构化分析目标（指数目标贯穿到 pipeline，
+                否则指数会退化为股票语义）
             
         Returns:
             分析结果字典，包含:
@@ -122,21 +155,31 @@ class AnalysisService:
             rt = ReportType.from_str(report_type)
             
             # 执行分析
-            result = pipeline.process_single_stock(
-                code=stock_code,
-                skip_analysis=False,
-                single_stock_notify=send_notification,
-                report_type=rt,
-            )
+            process_kwargs: Dict[str, Any] = {
+                "code": stock_code,
+                "skip_analysis": False,
+                "single_stock_notify": send_notification,
+                "report_type": rt,
+                "force_refresh": force_refresh,
+                "analysis_target": analysis_target,
+            }
+            if cross_asset_reference_time is not None:
+                process_kwargs["cross_asset_cutoff_at"] = cross_asset_reference_time
+            result = pipeline.process_single_stock(**process_kwargs)
             
             if result is None:
-                logger.warning(f"分析股票 {stock_code} 返回空结果")
+                logger.warning(f"Stock analysis for {stock_code} returned empty result")
                 self.last_error = self.last_error or f"分析股票 {stock_code} 返回空结果"
                 return None
 
             if not getattr(result, "success", True):
-                self.last_error = getattr(result, "error_message", None) or f"分析股票 {stock_code} 失败"
-                logger.warning(f"分析股票 {stock_code} 未成功完成: {self.last_error}")
+                err_msg = getattr(result, "error_message", None)
+                self.last_error = err_msg or f"分析股票 {stock_code} 失败"
+                logger.warning(
+                    "Stock analysis for %s did not complete successfully: %s",
+                    stock_code,
+                    err_msg or "analysis failed",
+                )
                 return None
             
             # 构建响应
@@ -144,7 +187,7 @@ class AnalysisService:
             
         except Exception as e:
             self.last_error = str(e)
-            logger.error(f"分析股票 {stock_code} 失败: {e}", exc_info=True)
+            logger.error(f"Stock analysis for {stock_code} failed: {e}", exc_info=True)
             return None
         finally:
             reset_run_diagnostic_context(locals().get("diag_token"))
@@ -175,13 +218,22 @@ class AnalysisService:
         report_language = normalize_report_language(getattr(result, "report_language", "zh"))
         sentiment_label = get_sentiment_label(result.sentiment_score, report_language)
         stock_name = get_localized_stock_name(getattr(result, "name", None), result.code, report_language)
+        guardrail_reason = extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        )
         action_fields = build_action_fields(
             operation_advice=getattr(result, "operation_advice", None),
             explicit_action=getattr(result, "action", None),
             report_type=report_type,
             report_language=report_language,
             sentiment_score=getattr(result, "sentiment_score", None),
-            guardrail_reason=getattr(result, "guardrail_reason", None),
+            guardrail_reason=guardrail_reason,
             align_with_score=True,
         )
         diagnostic_context = get_current_diagnostic_context()
@@ -218,6 +270,7 @@ class AnalysisService:
                 "change_pct": result.change_pct,
                 "model_used": getattr(result, "model_used", None),
                 "market_phase_summary": market_phase_summary,
+                "asset_type": asset_type_from_canonical_code(result.code),
             },
             "summary": {
                 "analysis_summary": result.analysis_summary,
@@ -236,6 +289,7 @@ class AnalysisService:
             },
             "details": {
                 "news_summary": result.news_summary,
+                "empty_news_disclosure": empty_news_disclosure(result, report_language),
                 "technical_analysis": result.technical_analysis,
                 "fundamental_analysis": result.fundamental_analysis,
                 "risk_warning": result.risk_warning,
@@ -245,6 +299,13 @@ class AnalysisService:
             raw_result_payload = result.to_dict()
             if isinstance(raw_result_payload, dict):
                 report["details"]["raw_result"] = raw_result_payload
+        from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+        normalized_patterns = normalize_candlestick_patterns(
+            getattr(result, "candlestick_patterns", None)
+        )
+        if normalized_patterns:
+            report["details"]["candlestick_patterns"] = normalized_patterns
 
         return {
             "query_id": query_id,

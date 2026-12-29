@@ -8,13 +8,14 @@ objects that look like daily OHLC bars.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence
 
 
 OVERALL_SENTINEL_CODE = "__overall__"
+_LEGACY_PRE_V1_2_VERSIONS = frozenset({"v1", "1", "1.0", "v1.1", "1.1"})
 
 
 class DailyBarLike(Protocol):
@@ -46,11 +47,21 @@ class BacktestResultLike(Protocol):
 class EvaluationConfig:
     eval_window_days: int
     neutral_band_pct: float = 2.0
-    engine_version: str = "v1"
+    engine_version: str = "v1.2"
 
 
 class BacktestEngine:
     """Long-only daily-bar backtesting engine."""
+
+    @staticmethod
+    def uses_v1_2_semantics(engine_version: Optional[str]) -> bool:
+        """Return False for explicit legacy v1/v1.1 engines to preserve version parity."""
+        if engine_version is None:
+            return True
+        normalized = str(engine_version).strip().lower()
+        if not normalized:
+            return True
+        return normalized not in _LEGACY_PRE_V1_2_VERSIONS
 
     # Operation advice keywords (Chinese + English)
     _BULLISH_KEYWORDS = (
@@ -170,8 +181,13 @@ class BacktestEngine:
 
         Notes:
         - Daily bars cannot determine intraday ordering. If stop-loss and
-          take-profit are both touched in the same bar, we record
+          take-profit are both touched in the same bar, v1.2 semantics can
+          still resolve the order from a usable open that gaps outside the
+          target range. When the open is between both targets, unavailable,
+          or the evaluation uses legacy v1 semantics, we record
           first_hit="ambiguous" and assume stop-loss first for simulated exit.
+        - Targets invalid relative to start_price retain direction evaluation
+          but have no simulated return or applicable target-hit flags.
         """
 
         if start_price is None or start_price <= 0:
@@ -229,10 +245,12 @@ class BacktestEngine:
             simulated_exit_reason,
         ) = cls._evaluate_targets(
             position=position,
+            start_price=start_price,
             stop_loss=stop_loss,
             take_profit=take_profit,
             window_bars=window_bars,
             end_close=end_close,
+            use_gap_open_stop_fill=cls.uses_v1_2_semantics(config.engine_version),
         )
 
         simulated_entry_price = start_price if position == "long" else None
@@ -451,6 +469,12 @@ class BacktestEngine:
 
         advice_breakdown = cls._compute_advice_breakdown(completed)
         diagnostics = cls._compute_diagnostics(results_list)
+        quant_metrics = cls._compute_quant_metrics(
+            completed,
+            eval_window_days=int(eval_window_days),
+            engine_version=engine_version,
+        )
+        diagnostics["quant_metrics"] = quant_metrics
 
         return {
             "scope": scope,
@@ -476,6 +500,7 @@ class BacktestEngine:
             "avg_days_to_first_hit": avg_days_to_first_hit,
             "advice_breakdown": advice_breakdown,
             "diagnostics": diagnostics,
+            "quant_metrics": quant_metrics,
         }
 
     @staticmethod
@@ -689,10 +714,12 @@ class BacktestEngine:
         cls,
         *,
         position: str,
+        start_price: float,
         stop_loss: Optional[float],
         take_profit: Optional[float],
         window_bars: List[DailyBarLike],
         end_close: Optional[float],
+        use_gap_open_stop_fill: bool = True,
     ) -> tuple[
         Optional[bool],
         Optional[bool],
@@ -712,6 +739,21 @@ class BacktestEngine:
                 None,
                 "cash",
             )
+
+        # Targets were authored at analysis time; a later entry anchor can make
+        # the original plan invalid. Keep direction evaluation, but exclude this
+        # plan from simulated returns and target-hit denominators.
+        for target, is_stop in ((stop_loss, True), (take_profit, False)):
+            if target is None:
+                continue
+            value = cls._finite_optional_float(target)
+            if (
+                value is None
+                or value <= 0
+                or (is_stop and value >= start_price)
+                or (not is_stop and value <= start_price)
+            ):
+                return (None, None, "not_applicable", None, None, None, "invalid_targets")
 
         has_any_target = stop_loss is not None or take_profit is not None
         if not has_any_target:
@@ -736,8 +778,21 @@ class BacktestEngine:
         for idx, bar in enumerate(window_bars, start=1):
             low = bar.low
             high = bar.high
-            stop_hit = stop_loss is not None and low is not None and low <= stop_loss
-            tp_hit = take_profit is not None and high is not None and high >= take_profit
+            open_price = (
+                cls._finite_optional_float(getattr(bar, "open", None))
+                if use_gap_open_stop_fill
+                else None
+            )
+            if open_price is not None and open_price <= 0:
+                open_price = None
+            stop_hit = stop_loss is not None and (
+                (low is not None and low <= stop_loss)
+                or (open_price is not None and open_price <= stop_loss)
+            )
+            tp_hit = take_profit is not None and (
+                (high is not None and high >= take_profit)
+                or (open_price is not None and open_price >= take_profit)
+            )
 
             if stop_hit:
                 hit_sl = True
@@ -749,16 +804,31 @@ class BacktestEngine:
 
             first_hit_date = bar.date
             first_hit_days = idx
+            stop_fill_price = (
+                min(stop_loss, open_price)
+                if use_gap_open_stop_fill and stop_loss is not None and open_price is not None
+                else stop_loss
+            )
 
             if stop_hit and tp_hit:
+                if open_price is not None and take_profit is not None and open_price >= take_profit:
+                    first_hit = "take_profit"
+                    exit_price = take_profit
+                    exit_reason = "take_profit"
+                    break
+                if open_price is not None and stop_loss is not None and open_price <= stop_loss:
+                    first_hit = "stop_loss"
+                    exit_price = stop_fill_price
+                    exit_reason = "stop_loss"
+                    break
                 first_hit = "ambiguous"
-                exit_price = stop_loss
+                exit_price = stop_fill_price
                 exit_reason = "ambiguous_stop_loss"
                 break
 
             if stop_hit:
                 first_hit = "stop_loss"
-                exit_price = stop_loss
+                exit_price = stop_fill_price
                 exit_reason = "stop_loss"
                 break
 
@@ -817,4 +887,288 @@ class BacktestEngine:
         return {
             "eval_status": status_counts,
             "first_hit": first_hit_counts,
+        }
+
+    @staticmethod
+    def _parse_analysis_date(raw_date: Any) -> tuple[Optional[date], Optional[str]]:
+        if isinstance(raw_date, datetime):
+            parsed = raw_date.date()
+            return parsed, parsed.isoformat()
+        if isinstance(raw_date, date):
+            return raw_date, raw_date.isoformat()
+        if isinstance(raw_date, str) and raw_date.strip():
+            label = raw_date.strip()[:10]
+            try:
+                return date.fromisoformat(label), label
+            except ValueError:
+                return None, label
+        return None, None
+
+    @classmethod
+    def _quant_chronological_sort_key(cls, item: tuple[int, BacktestResultLike]) -> tuple[date, int, str, int]:
+        idx, row = item
+        parsed_date, _ = cls._parse_analysis_date(getattr(row, "analysis_date", None))
+        sort_date = parsed_date if parsed_date is not None else date.min
+
+        raw_hist_id = getattr(row, "analysis_history_id", None)
+        sort_hist_id = int(raw_hist_id) if isinstance(raw_hist_id, int) else 0
+        sort_code = str(getattr(row, "code", None) or "")
+        return (sort_date, sort_hist_id, sort_code, idx)
+
+    @staticmethod
+    def _quant_streak_counts(returns: List[float]) -> tuple[int, int]:
+        max_wins = 0
+        max_losses = 0
+        cur_wins = 0
+        cur_losses = 0
+        for ret in returns:
+            if ret > 0:
+                cur_wins += 1
+                cur_losses = 0
+                if cur_wins > max_wins:
+                    max_wins = cur_wins
+            elif ret < 0:
+                cur_losses += 1
+                cur_wins = 0
+                if cur_losses > max_losses:
+                    max_losses = cur_losses
+            else:
+                cur_wins = 0
+                cur_losses = 0
+        return max_wins, max_losses
+
+    @classmethod
+    def _compute_quant_metrics(
+        cls,
+        completed: List[BacktestResultLike],
+        *,
+        eval_window_days: int,
+        engine_version: Optional[str] = "v1.2",
+    ) -> Dict[str, Any]:
+        """Compute quantitative risk-adjusted metrics and equity curve from completed rows.
+
+        Under ``v1.2+``, trade-level expectancy, win/loss payoff, and consecutive
+        win/loss streaks are computed strictly across active ``long`` trades so
+        ``cash`` (wait/hold-off) rows do not dilute expectancy or reset active
+        streaks, and portfolio compounding / Sharpe / Sortino group concurrent
+        same-``analysis_date`` ``long`` signals into an equal-weight daily cohort.
+        Explicit legacy ``v1`` / ``v1.1`` engine versions preserve per-sample
+        sequential compounding so cached and date-filtered summaries remain consistent.
+        """
+        use_v1_2 = cls.uses_v1_2_semantics(engine_version)
+        ordered_rows = [
+            row
+            for _, row in sorted(enumerate(completed), key=cls._quant_chronological_sort_key)
+        ]
+
+        exit_reason_counts: Dict[str, int] = {}
+        sample_count = 0
+        ordered_returns: List[float] = []
+        active_returns: List[float] = []
+        cohorts: List[Dict[str, Any]] = []
+
+        for row in ordered_rows:
+            reason = str(getattr(row, "simulated_exit_reason", None) or "").strip()
+            if reason:
+                exit_reason_counts[reason] = exit_reason_counts.get(reason, 0) + 1
+
+            trade_ret = cls._finite_optional_float(getattr(row, "simulated_return_pct", None))
+            if trade_ret is None:
+                continue
+
+            sample_count += 1
+            ordered_returns.append(trade_ret)
+            row_date, date_label = cls._parse_analysis_date(getattr(row, "analysis_date", None))
+            is_active = (getattr(row, "position_recommendation", None) or "") == "long"
+            if is_active:
+                active_returns.append(trade_ret)
+
+            if use_v1_2 and row_date is not None and cohorts and cohorts[-1]["row_date"] == row_date:
+                cohorts[-1]["items"].append((row, trade_ret, is_active))
+            else:
+                cohorts.append(
+                    {
+                        "row_date": row_date,
+                        "date_label": date_label,
+                        "items": [(row, trade_ret, is_active)],
+                    }
+                )
+
+        if sample_count == 0:
+            return {
+                "sample_count": 0,
+                "active_trade_count": 0,
+                "profit_factor": None,
+                "expectancy_pct": None,
+                "payoff_ratio": None,
+                "avg_win_pct": None,
+                "avg_loss_pct": None,
+                "cumulative_return_pct": None,
+                "max_drawdown_pct": None,
+                "sharpe_ratio": None,
+                "sortino_ratio": None,
+                "calmar_ratio": None,
+                "best_trade_pct": None,
+                "worst_trade_pct": None,
+                "max_consecutive_wins": 0,
+                "max_consecutive_losses": 0,
+                "exit_reason_breakdown": dict(sorted(exit_reason_counts.items())),
+                "equity_curve": [],
+            }
+
+        log_equity = 0.0
+        peak_log_equity = 0.0
+        equity_zeroed = False
+        max_drawdown_pct = 0.0
+        first_valid_date: Optional[date] = None
+        last_valid_date: Optional[date] = None
+        active_cohort_returns: List[float] = []
+        equity_curve: List[Dict[str, Any]] = []
+
+        for cohort in cohorts:
+            items = cohort["items"]
+            if not use_v1_2:
+                rep_row, cohort_ret, _ = items[0]
+                cohort_code = getattr(rep_row, "code", None)
+                cohort_outcome = getattr(rep_row, "outcome", None)
+            else:
+                long_items = [(r, ret) for r, ret, active in items if active]
+                if long_items:
+                    cohort_ret = sum(ret for _, ret in long_items) / len(long_items)
+                    active_cohort_returns.append(cohort_ret)
+                    if len(long_items) == 1:
+                        rep_row = long_items[0][0]
+                        cohort_code = getattr(rep_row, "code", None)
+                        cohort_outcome = getattr(rep_row, "outcome", None)
+                    else:
+                        codes = [str(getattr(r, "code", None) or "") for r, _ in long_items if getattr(r, "code", None)]
+                        unique_codes = list(dict.fromkeys(codes))
+                        cohort_code = (
+                            unique_codes[0]
+                            if len(unique_codes) == 1
+                            else (f"{unique_codes[0]}+{len(long_items) - 1}" if unique_codes else None)
+                        )
+                        cohort_outcome = "win" if cohort_ret > 0 else ("loss" if cohort_ret < 0 else "neutral")
+                else:
+                    cohort_ret = 0.0
+                    rep_row = items[0][0]
+                    cohort_code = getattr(rep_row, "code", None)
+                    cohort_outcome = getattr(rep_row, "outcome", None)
+
+            step_factor = max(0.0, 1.0 + cohort_ret / 100.0)
+            if equity_zeroed or step_factor <= 0.0:
+                equity_zeroed = True
+                drawdown_pct = 100.0
+                equity_pct_val: Optional[float] = -100.0
+            else:
+                log_equity += math.log(step_factor)
+                if log_equity > peak_log_equity:
+                    peak_log_equity = log_equity
+                drawdown_pct = (1.0 - math.exp(log_equity - peak_log_equity)) * 100.0
+                if log_equity <= 700.0:
+                    raw_pct = math.expm1(log_equity) * 100.0
+                    equity_pct_val = round(raw_pct, 2) if math.isfinite(raw_pct) else None
+                else:
+                    equity_pct_val = None
+            if drawdown_pct > max_drawdown_pct:
+                max_drawdown_pct = drawdown_pct
+
+            row_date = cohort["row_date"]
+            if row_date is not None:
+                if first_valid_date is None or row_date < first_valid_date:
+                    first_valid_date = row_date
+                if last_valid_date is None or row_date > last_valid_date:
+                    last_valid_date = row_date
+
+            equity_curve.append(
+                {
+                    "index": len(equity_curve) + 1,
+                    "date": cohort["date_label"],
+                    "code": cohort_code,
+                    "return_pct": round(cohort_ret, 2),
+                    "equity_pct": equity_pct_val,
+                    "outcome": cohort_outcome,
+                }
+            )
+
+        active_trade_count = len(active_returns)
+        metric_returns = active_returns if use_v1_2 else ordered_returns
+        pos_wins = [r for r in metric_returns if r > 0]
+        neg_losses = [r for r in metric_returns if r < 0]
+        gross_profit = sum(pos_wins)
+        gross_loss = abs(sum(neg_losses))
+        profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 1e-9 else None
+        avg_win_pct = round(gross_profit / len(pos_wins), 2) if pos_wins else None
+        avg_loss_pct = round(sum(neg_losses) / len(neg_losses), 2) if neg_losses else None
+        payoff_ratio = (
+            round(avg_win_pct / abs(avg_loss_pct), 2)
+            if avg_win_pct is not None and avg_loss_pct is not None and abs(avg_loss_pct) > 1e-9
+            else None
+        )
+
+        expectancy_pct = round(sum(metric_returns) / len(metric_returns), 2) if metric_returns else None
+        if equity_zeroed:
+            cumulative_return_pct: Optional[float] = -100.0
+        elif log_equity <= 700.0:
+            raw_cum_pct = math.expm1(log_equity) * 100.0
+            cumulative_return_pct = round(raw_cum_pct, 2) if math.isfinite(raw_cum_pct) else None
+        else:
+            cumulative_return_pct = None
+        max_drawdown_rounded = round(max_drawdown_pct, 2)
+
+        ann_factor = math.sqrt(252.0 / max(1, int(eval_window_days or 1)))
+        sharpe_ratio: Optional[float] = None
+        sortino_ratio: Optional[float] = None
+        risk_returns = active_cohort_returns if use_v1_2 else ordered_returns
+        risk_count = len(risk_returns)
+        if risk_count >= 2:
+            risk_mean = sum(risk_returns) / risk_count
+            variance = sum((r - risk_mean) ** 2 for r in risk_returns) / (risk_count - 1)
+            stdev = math.sqrt(variance) if variance > 0 else 0.0
+            if stdev > 1e-9:
+                sharpe_ratio = round((risk_mean / stdev) * ann_factor, 2)
+
+            downside_sq = sum(min(0.0, r) ** 2 for r in risk_returns) / risk_count
+            downside_rms = math.sqrt(downside_sq) if downside_sq > 0 else 0.0
+            if downside_rms > 1e-9:
+                sortino_ratio = round((risk_mean / downside_rms) * ann_factor, 2)
+
+        calmar_ratio: Optional[float] = None
+        if (
+            not equity_zeroed
+            and max_drawdown_pct >= 0.01
+            and max_drawdown_rounded > 1e-6
+            and first_valid_date is not None
+            and last_valid_date is not None
+        ):
+            span_days = (last_valid_date - first_valid_date).days
+            if span_days >= 30:
+                years = span_days / 365.25
+                ann_log = log_equity / years
+                if math.isfinite(ann_log) and ann_log <= 700.0:
+                    cagr_pct = math.expm1(ann_log) * 100.0
+                    calmar_val = cagr_pct / max_drawdown_pct
+                    if math.isfinite(calmar_val):
+                        calmar_ratio = round(calmar_val, 2)
+        max_wins, max_losses = cls._quant_streak_counts(metric_returns)
+
+        return {
+            "sample_count": sample_count,
+            "active_trade_count": active_trade_count,
+            "profit_factor": profit_factor,
+            "expectancy_pct": expectancy_pct,
+            "payoff_ratio": payoff_ratio,
+            "avg_win_pct": avg_win_pct,
+            "avg_loss_pct": avg_loss_pct,
+            "cumulative_return_pct": cumulative_return_pct,
+            "max_drawdown_pct": max_drawdown_rounded,
+            "sharpe_ratio": sharpe_ratio,
+            "sortino_ratio": sortino_ratio,
+            "calmar_ratio": calmar_ratio,
+            "best_trade_pct": round(max(metric_returns), 2) if metric_returns else None,
+            "worst_trade_pct": round(min(metric_returns), 2) if metric_returns else None,
+            "max_consecutive_wins": max_wins,
+            "max_consecutive_losses": max_losses,
+            "exit_reason_breakdown": dict(sorted(exit_reason_counts.items())),
+            "equity_curve": equity_curve[-40:],
         }

@@ -1,9 +1,37 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 
-import { buildChatFollowUpContext } from '../chatFollowUp';
+import { buildChatFollowUpContext, buildFollowUpPrompt } from '../chatFollowUp';
+import { UI_LANGUAGE_STORAGE_KEY } from '../uiLanguage';
 import type { AnalysisReport } from '../../types/analysis';
 
 describe('chat follow-up context', () => {
+  test.each([
+    ['600519', '300750', undefined, undefined, false],
+    ['005930.KS', '005930.KQ', undefined, undefined, false],
+    ['sh000001', '000001', undefined, 'stock', false],
+    ['sh000001', 'sh000001', 'index', 'stock', false],
+    ['sh000001', 'SH000001', 'index', 'index', true],
+    ['005930.KS', '005930.KS', 'stock', 'stock', true],
+    ['600519', '600519', undefined, undefined, true],
+  ] as const)('only attaches the report for matching identity %s / %s', (code, reportCode, type, reportType, matches) => {
+    const report = { meta: { stockCode: reportCode, assetType: reportType },
+      summary: { analysisSummary: 'report for this identity' },
+      strategy: { buyPrice: 'controlled' }, details: { marketStructure: { status: 'ok' } },
+    } as unknown as AnalysisReport;
+    const context = buildChatFollowUpContext(code, null, report, [], type);
+    expect('previous_analysis_summary' in context).toBe(matches);
+    expect('previous_strategy' in context).toBe(matches);
+    expect('market_structure_context' in context).toBe(matches);
+  });
+
+  test('uses exact registry identity aliases without conflating SH and SZ stocks', () => {
+    const index = [{ canonicalCode: '000001.SZ', displayCode: '000001', assetType: 'stock' as const }];
+    const report = { meta: { stockCode: '000001.SZ', assetType: 'stock' },
+      summary: { analysisSummary: 'stock report' } } as AnalysisReport;
+    expect(buildChatFollowUpContext('000001', null, report, index)).toHaveProperty('previous_analysis_summary');
+    expect(buildChatFollowUpContext('SZ000001', null, report, index)).toHaveProperty('previous_analysis_summary');
+    expect(buildChatFollowUpContext('SH000001', null, report, index)).not.toHaveProperty('previous_analysis_summary');
+  });
   test('includes market_structure_context in snake_case for history follow-up', () => {
     const report = {
       meta: {
@@ -100,5 +128,29 @@ describe('chat follow-up context', () => {
     const context = buildChatFollowUpContext('600519', '贵州茅台', report);
 
     expect(context).not.toHaveProperty('market_structure_context');
+  });
+});
+
+describe('buildFollowUpPrompt', () => {
+  afterEach(() => {
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
+  });
+
+  test('uses Chinese by default and includes optional stock name', () => {
+    expect(buildFollowUpPrompt('600519', '贵州茅台')).toBe('请深入分析 贵州茅台(600519)');
+    expect(buildFollowUpPrompt('AAPL', null)).toBe('请深入分析 AAPL');
+  });
+
+  test('uses English when explicitly requested or when active UI language is en', () => {
+    expect(buildFollowUpPrompt('600519', '贵州茅台', 'en')).toBe('Please analyze 贵州茅台(600519) in depth');
+    expect(buildFollowUpPrompt('AAPL', null, 'en')).toBe('Please analyze AAPL in depth');
+
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    expect(buildFollowUpPrompt('AAPL', null)).toBe('Please analyze AAPL in depth');
+
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = 'en';
+    expect(buildFollowUpPrompt('AAPL', null)).toBe('Please analyze AAPL in depth');
   });
 });

@@ -1,11 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { StrictMode } from 'react';
+import { StrictMode, useState } from 'react';
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createParsedApiError } from '../../api/error';
-import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UiLanguageProvider, useUiLanguage } from '../../contexts/UiLanguageContext';
 import { historyApi } from '../../api/history';
+import type { ActiveStockContext } from '../../api/agent';
 import type { Message, ProgressStep } from '../../stores/agentChatStore';
+import type { StockIndexItem } from '../../types/stockIndex';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import ChatPage from '../ChatPage';
 import { extractStockCodeFromMessage, extractStockCodesFromMessage } from '../../utils/chatStockCode';
@@ -32,37 +34,61 @@ const {
   mockRemoveFromWatchlist,
   mockDownloadSession,
   mockFormatSessionAsMarkdown,
+  mockFormatSessionForNotification,
   mockStockIndex,
-} = vi.hoisted(() => ({
-  mockGetSkills: vi.fn(),
-  mockGetStatus: vi.fn(),
-  mockDeleteChatSession: vi.fn(),
-  mockSendChat: vi.fn(),
-  mockGetSystemConfig: vi.fn(),
-  mockUpdateSystemConfig: vi.fn(),
-  mockGetWatchlist: vi.fn(),
-  mockAddToWatchlist: vi.fn(),
-  mockRemoveFromWatchlist: vi.fn(),
-  mockDownloadSession: vi.fn(),
-  mockFormatSessionAsMarkdown: vi.fn(),
-  mockStockIndex: [
+  mockStockIndexState,
+} = vi.hoisted(() => {
+  const mockStockIndex = [
     { canonicalCode: '600519.SH', displayCode: '600519', nameZh: '贵州茅台', aliases: ['茅台'], market: 'CN', assetType: 'stock', active: true },
     { canonicalCode: '300750.SZ', displayCode: '300750', nameZh: '宁德时代', aliases: [], market: 'CN', assetType: 'stock', active: true },
+    { canonicalCode: '000001.SZ', displayCode: '000001', nameZh: '平安银行', aliases: [], market: 'CN', assetType: 'stock', active: true },
     { canonicalCode: 'BABA', displayCode: 'BABA', nameZh: '阿里巴巴', aliases: [], market: 'US', assetType: 'stock', active: true },
     { canonicalCode: '09988.HK', displayCode: '09988', nameZh: '阿里巴巴', aliases: [], market: 'HK', assetType: 'stock', active: true },
-  ],
-}));
+    { canonicalCode: 'sh000001', displayCode: 'sh000001', nameZh: '上证指数', aliases: ['000001.SH'], market: 'CN', assetType: 'index', active: true },
+    { canonicalCode: 'sh000016', displayCode: 'sh000016', nameZh: '上证50', aliases: ['000016.SH'], market: 'CN', assetType: 'index', active: true },
+    { canonicalCode: 'sz399001', displayCode: 'sz399001', nameZh: '深证成指', aliases: ['399001.SZ'], market: 'CN', assetType: 'index', active: true },
+    { canonicalCode: 'sh000300', displayCode: 'sh000300', nameZh: '沪深300', aliases: ['sz399300', '399300.SZ', '000300.SH', '000300.CSI'], market: 'CN', assetType: 'index', active: true },
+    { canonicalCode: 'csi930955', displayCode: '930955.CSI', nameZh: '红利低波100', aliases: [], market: 'CN', assetType: 'index', active: true },
+  ];
+  return {
+    mockGetSkills: vi.fn(),
+    mockGetStatus: vi.fn(),
+    mockDeleteChatSession: vi.fn(),
+    mockSendChat: vi.fn(),
+    mockGetSystemConfig: vi.fn(),
+    mockUpdateSystemConfig: vi.fn(),
+    mockGetWatchlist: vi.fn(),
+    mockAddToWatchlist: vi.fn(),
+    mockRemoveFromWatchlist: vi.fn(),
+    mockDownloadSession: vi.fn(),
+    mockFormatSessionAsMarkdown: vi.fn(),
+    mockFormatSessionForNotification: vi.fn(),
+    mockStockIndex,
+    // Mutable registry-load state for the async window shared by every backend.
+    mockStockIndexState: {
+      index: mockStockIndex,
+      loading: false,
+      error: null as Error | null,
+      fallback: false,
+      loaded: true,
+    },
+  };
+});
 
 const mockLoadSessions = vi.fn();
 const mockLoadInitialSession = vi.fn();
 const mockSwitchSession = vi.fn();
 const mockStartStream = vi.fn();
 const mockStopStream = vi.fn();
+const mockRefreshSession = vi.fn();
 const mockClearCompletionBadge = vi.fn();
 const mockStartNewChat = vi.fn();
 
 const mockStoreState = {
   messages: [] as Message[],
+  selectedSkillIds: null as string[] | null,
+  activeStockContext: null as ActiveStockContext | null,
+  stateContract: 'unbound' as 'unbound' | 'authoritative' | 'legacy',
   loading: false,
   progressSteps: [] as ProgressStep[],
   sessionId: 'session-1',
@@ -76,14 +102,13 @@ const mockStoreState = {
     },
   ],
   sessionsLoading: false,
-  chatError: null,
-  stopping: false,
-  terminalStatus: null as 'cancelled' | 'timeout' | null,
-  stopError: false,
+  chatError: null as ReturnType<typeof createParsedApiError> | null,
+  terminalStatus: null as 'timeout' | null,
   loadSessions: mockLoadSessions,
   loadInitialSession: mockLoadInitialSession,
   switchSession: mockSwitchSession,
   stopStream: mockStopStream,
+  refreshSession: mockRefreshSession,
   startStream: mockStartStream,
   clearCompletionBadge: mockClearCompletionBadge,
 };
@@ -110,6 +135,7 @@ vi.mock('../../api/systemConfig', () => ({
 vi.mock('../../utils/chatExport', () => ({
   downloadSession: mockDownloadSession,
   formatSessionAsMarkdown: mockFormatSessionAsMarkdown,
+  formatSessionForNotification: mockFormatSessionForNotification,
 }));
 
 vi.mock('../../api/history', () => ({
@@ -120,18 +146,33 @@ vi.mock('../../api/history', () => ({
 
 vi.mock('../../hooks/useStockIndex', () => ({
   useStockIndex: () => ({
-    index: mockStockIndex,
-    loading: false,
-    error: null,
-    fallback: false,
-    loaded: true,
+    index: mockStockIndexState.index,
+    loading: mockStockIndexState.loading,
+    error: mockStockIndexState.error,
+    fallback: mockStockIndexState.fallback,
+    loaded: mockStockIndexState.loaded,
   }),
 }));
 
 vi.mock('../../stores/agentChatStore', () => {
+  type MockStore = typeof mockStoreState & {
+    setSelectedSkillIds: (skillIds: string[]) => void;
+  };
   const useAgentChatStore = (
-    selector?: (state: typeof mockStoreState) => unknown
-  ) => (typeof selector === 'function' ? selector(mockStoreState) : mockStoreState);
+    selector?: (state: MockStore) => unknown
+  ) => {
+    const [selectedSkillIds, setSelectedSkillIdsState] = useState(
+      mockStoreState.selectedSkillIds,
+    );
+    const state: MockStore = {
+      ...mockStoreState,
+      selectedSkillIds,
+      setSelectedSkillIds: (skillIds) => {
+        setSelectedSkillIdsState(skillIds);
+      },
+    };
+    return typeof selector === 'function' ? selector(state) : state;
+  };
 
   useAgentChatStore.getState = () => ({
     startNewChat: mockStartNewChat,
@@ -176,12 +217,13 @@ beforeEach(() => {
   window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
   mockGetStatus.mockReset();
   mockStoreState.messages = [];
+  mockStoreState.activeStockContext = null;
+  mockStoreState.stateContract = 'unbound';
+  mockStoreState.selectedSkillIds = null;
   mockStoreState.loading = false;
   mockStoreState.progressSteps = [];
   mockStoreState.chatError = null;
-  mockStoreState.stopping = false;
   mockStoreState.terminalStatus = null;
-  mockStoreState.stopError = false;
   mockStoreState.sessionsLoading = false;
   mockStoreState.sessionId = 'session-1';
   mockStoreState.sessions = [
@@ -240,30 +282,15 @@ beforeEach(() => {
   });
   mockDownloadSession.mockImplementation(() => {});
   mockFormatSessionAsMarkdown.mockReturnValue('# exported session');
+  mockFormatSessionForNotification.mockReturnValue('# exported session');
+  mockStockIndexState.index = mockStockIndex;
+  mockStockIndexState.loading = false;
+  mockStockIndexState.error = null;
+  mockStockIndexState.fallback = false;
+  mockStockIndexState.loaded = true;
 });
 
 describe('ChatPage', () => {
-  it('lets the user stop an active Codex analysis from the existing Chat composer', async () => {
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-    mockStoreState.loading = true;
-
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    fireEvent.click(await screen.findByRole('button', { name: '停止分析' }));
-
-    expect(mockStopStream).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole('button', { name: '发送' })).not.toBeInTheDocument();
-  });
 
   it('keeps the existing waiting state for LiteLLM without offering a false stop', async () => {
     mockStoreState.loading = true;
@@ -279,87 +306,6 @@ describe('ChatPage', () => {
     expect(mockStopStream).not.toHaveBeenCalled();
   });
 
-  it('labels the stop action in English when the UI language is English', async () => {
-    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-    mockStoreState.loading = true;
-
-    render(
-      <UiLanguageProvider>
-        <MemoryRouter initialEntries={['/chat']}>
-          <ChatPage />
-        </MemoryRouter>
-      </UiLanguageProvider>,
-    );
-
-    expect(await screen.findByRole('button', { name: 'Stop analysis' })).toBeInTheDocument();
-  });
-
-  it('shows a disabled stopping state until Codex confirms cleanup', async () => {
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-    mockStoreState.loading = true;
-    mockStoreState.stopping = true;
-
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>,
-    );
-
-    const button = await screen.findByRole('button', { name: '正在停止…' });
-    expect(button).toBeDisabled();
-  });
-
-  it('shows a plain-language terminal status after cancellation', async () => {
-    mockStoreState.terminalStatus = 'cancelled';
-
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByRole('status')).toHaveTextContent('本次分析已停止，后台任务也已结束。');
-  });
-
-  it('shows the current backend in the existing Chat header', async () => {
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByText('Codex Agent · 实验')).toBeInTheDocument();
-    expect(screen.getByText('Codex 当前可用范围')).toBeInTheDocument();
-    expect(screen.getByText(/实时行情、新闻、市场热点/)).toBeInTheDocument();
-    expect(screen.getByText('使用已保存的分析上下文和回测汇总，向 Codex 询问个股。')).toBeInTheDocument();
-    expect(screen.getByText(/Codex 将基于已保存的分析上下文和回测汇总回答/)).toBeInTheDocument();
-    expect(screen.queryByText(/AI 将调用实时数据工具/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '切换问股方式' })).toBeInTheDocument();
-    expect(mockGetStatus).toHaveBeenCalledTimes(1);
-    expect(screen.getByPlaceholderText(/分析 600519/)).toBeEnabled();
-  });
-
   it('finishes the compatibility check when React Strict Mode remounts effects', async () => {
     render(
       <StrictMode>
@@ -369,7 +315,8 @@ describe('ChatPage', () => {
       </StrictMode>,
     );
 
-    expect(await screen.findByPlaceholderText(/分析 600519/)).toBeEnabled();
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
     expect(screen.queryByText('正在确认问股运行环境')).not.toBeInTheDocument();
   });
 
@@ -395,9 +342,9 @@ describe('ChatPage', () => {
     expect(screen.getByRole('button', { name: '分析比亚迪趋势' })).toBeDisabled();
     expect(screen.getByText(/不会调用模型或读取股票数据/)).toBeInTheDocument();
     status.resolve({
-      backend: 'codex_app_server',
+      backend: 'litellm',
       available: true,
-      experimental: true,
+      experimental: false,
       errorCode: null,
       message: null,
     });
@@ -411,9 +358,9 @@ describe('ChatPage', () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
       available: false,
-      experimental: true,
-      errorCode: 'command_not_found',
-      message: 'Codex was not found',
+      experimental: false,
+      errorCode: 'backend_removed',
+      message: 'Codex App Server has been removed',
     });
     const router = createMemoryRouter(
       [
@@ -425,10 +372,15 @@ describe('ChatPage', () => {
     render(<RouterProvider router={router} />);
 
     const input = await screen.findByPlaceholderText(/分析 600519/);
+    const settingsButton = await screen.findByRole('button', { name: '前往 Agent 设置' });
     expect(input).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '前往 Agent 设置' }));
+    fireEvent.click(settingsButton);
     expect(await screen.findByText('Agent settings destination')).toBeInTheDocument();
-    expect(router.state.location.search).toBe('?category=agent');
+    // React Router v7 applies navigations asynchronously; waitFor keeps the
+    // assertion in an act-wrapped retry loop instead of reading a stale router state.
+    await waitFor(() => {
+      expect(router.state.location.search).toBe('?category=agent');
+    });
   });
 
   it('keeps sending disabled when backend status cannot be established', async () => {
@@ -452,7 +404,7 @@ describe('ChatPage', () => {
     const stream = createDeferred<void>();
     let onAccepted: ((event: {
       type: 'accepted';
-      backend: 'litellm' | 'codex_app_server';
+      backend: 'litellm';
       request_id: string;
       session_id: string;
     }) => void) | undefined;
@@ -477,7 +429,7 @@ describe('ChatPage', () => {
     act(() => {
       onAccepted?.({
         type: 'accepted',
-        backend: 'codex_app_server',
+        backend: 'litellm',
         request_id: 'request-accepted',
         session_id: 'session-1',
       });
@@ -490,14 +442,103 @@ describe('ChatPage', () => {
     });
   });
 
+  it.each(['litellm'] as const)(
+    'delegates code and name resolution to the server under %s, without waiting for a client registry',
+    async (backend) => {
+      mockGetStatus.mockResolvedValueOnce({ backend, available: true, experimental: false, errorCode: null, message: null });
+      mockStockIndexState.index = [];
+      mockStockIndexState.loading = true;
+      render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+      const input = await screen.findByPlaceholderText(/分析 600519/);
+      for (const message of ['分析上证指数', '分析 005930.KS', '换成 000001', '比较 sh000001 和 000001']) {
+        fireEvent.change(input, { target: { value: message } });
+        fireEvent.click(screen.getByRole('button', { name: '发送' }));
+        await waitFor(() => expect(mockStartStream).toHaveBeenLastCalledWith(
+          expect.objectContaining({ message, context: undefined }), expect.anything()));
+      }
+      expect(screen.getByLabelText('当前讨论对象')).toHaveTextContent('未确认');
+    },
+  );
+
+  it.each([
+    ['sh000001', 'index', '上证指数'],
+    ['000001', 'stock', '平安银行'],
+    ['005930.KS', 'stock', '三星电子'],
+  ] as const)('shows the accepted server identity %s and uses its type for watchlist eligibility', async (code, type, name) => {
+    mockStoreState.stateContract = 'authoritative';
+    mockStoreState.activeStockContext = {
+      stock_code: code, canonical_id: code, stock_name: name, asset_type: type,
+    };
+    mockStockIndexState.index = [];
+    mockStockIndexState.loading = true;
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    expect(await screen.findByLabelText('当前讨论对象')).toHaveTextContent(name);
+    if (type === 'index') expect(screen.queryByText('加入自选')).not.toBeInTheDocument();
+    else expect(await screen.findByText('加入自选')).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), { target: { value: '风险呢' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(mockStartStream).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: '风险呢', context: undefined }), expect.anything()));
+  });
+
+  it('keeps input and explicit Skill draft on an acceptance conflict and provides manual refresh, not auto resend', async () => {
+    mockStoreState.chatError = createParsedApiError({
+      title: '会话已更新', message: '请刷新会话后重试', code: 'session_state_conflict', category: 'http_error',
+    });
+    mockStartStream.mockImplementationOnce(async () => undefined);
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    fireEvent.change(input, { target: { value: '风险呢' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(1));
+    expect(input).toHaveValue('风险呢');
+    fireEvent.click(screen.getByRole('button', { name: /刷新会话/ }));
+    expect(mockRefreshSession).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue('风险呢');
+    expect(mockStartStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the draft after backend_removed and links to settings without resending', async () => {
+    mockStoreState.chatError = createParsedApiError({ title: 'Removed', message: 'Codex App Server 已移除',
+      code: 'backend_removed', status: 400, category: 'http_error' });
+    mockStartStream.mockImplementationOnce(async () => undefined);
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    fireEvent.change(input, { target: { value: '风险呢' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(1));
+    expect(input).toHaveValue('风险呢');
+    expect(screen.getByRole('button', { name: '前往 Agent 设置' })).toBeInTheDocument();
+    expect(mockStartStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('can display a historical Codex backend label without enabling that backend', async () => {
+    mockStoreState.messages = [{ id: 'historical', role: 'assistant', content: '历史回答', backend: 'codex_app_server' }];
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    expect(await screen.findByText('Codex Agent · 历史记录')).toBeInTheDocument();
+    expect(screen.getByText('历史回答')).toBeInTheDocument();
+    expect(mockStartStream).not.toHaveBeenCalled();
+  });
+
+  it('renders authoritative object and manual conflict refresh in English', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockStoreState.activeStockContext = { stock_code: '005930.KS', canonical_id: '005930.KS',
+      stock_name: 'Samsung', asset_type: 'stock' };
+    mockStoreState.chatError = createParsedApiError({ title: 'Session changed', message: 'Refresh',
+      code: 'session_state_conflict', category: 'http_error' });
+    render(<UiLanguageProvider><MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter></UiLanguageProvider>);
+    expect(await screen.findByLabelText('Current discussion object')).toHaveTextContent('Discussing: Samsung · 005930.KS');
+    expect(screen.getByRole('button', { name: 'Refresh session (keep your draft and retry)' })).toBeInTheDocument();
+  });
+
   it('renders the new Codex status copy in English when the UI language is English', async () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
       available: false,
-      experimental: true,
-      errorCode: 'command_not_found',
-      message: 'Codex was not found',
+      experimental: false,
+      errorCode: 'backend_removed',
+      message: 'Codex App Server has been removed',
     });
 
     render(
@@ -508,8 +549,8 @@ describe('ChatPage', () => {
       </UiLanguageProvider>,
     );
 
-    expect(await screen.findByText('Codex Agent · Experimental')).toBeInTheDocument();
-    expect(screen.getByText('This device does not currently meet the basic Codex ask-stock requirements. Open Agent settings to check installation and Single Agent mode.')).toBeInTheDocument();
+    expect(await screen.findByText('Codex App Server (removed)')).toBeInTheDocument();
+    expect(screen.getByText('The Codex App Server Chat backend has been removed. Choose Auto or Default model and save, then configure the required model source. Standalone Codex CLI reports are unaffected.')).toBeInTheDocument();
     expect(screen.queryByText(/当前不可用|前往 Agent 设置检查/)).not.toBeInTheDocument();
   });
 
@@ -544,89 +585,72 @@ describe('ChatPage', () => {
     expect(mockClearCompletionBadge).toHaveBeenCalled();
   });
 
-  it('loads and saves the global context compression setting from the chat input area', async () => {
+  it('does not render the global context compression checkbox or reload .env from the chat composer', async () => {
     render(
       <MemoryRouter initialEntries={['/chat']}>
         <ChatPage />
       </MemoryRouter>
     );
 
-    const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
-
-    await waitFor(() => {
-      expect(compressionToggle).not.toBeDisabled();
-    });
-
-    expect(compressionToggle).not.toBeChecked();
-
-    fireEvent.click(compressionToggle);
-
-    await waitFor(() => {
-      expect(mockUpdateSystemConfig).toHaveBeenCalledWith({
-        configVersion: 'cfg-v1',
-        maskToken: 'mask-token',
-        reloadNow: true,
-        items: [
-          {
-            key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-            value: 'true',
-          },
-        ],
-      });
-    });
-
-    expect(compressionToggle).toBeChecked();
-    expect(screen.getByText('已启用')).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText(/分析 600519/)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /上下文压缩|Context compression/ })).not.toBeInTheDocument();
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
+    expect(mockUpdateSystemConfig).not.toHaveBeenCalled();
   });
 
-  it('rolls back the context compression switch when saving fails', async () => {
-    mockGetSystemConfig.mockResolvedValue({
-      configVersion: 'cfg-v1',
-      maskToken: 'mask-token',
-      items: [
-        {
-          key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-          value: 'true',
-          rawValueExists: true,
-          isMasked: false,
-        },
-      ],
-    });
-    mockUpdateSystemConfig.mockRejectedValue(
-      createParsedApiError({
-        title: '保存失败',
-        message: '配置服务不可用',
-        category: 'unknown',
-      }),
-    );
+  it('renders semantic tool_done step summaries subtly next to tool duration in thinking steps and live stage', async () => {
+    mockStoreState.loading = true;
+    mockStoreState.progressSteps = [
+      {
+        type: 'tool_done',
+        tool: 'get_realtime_quote',
+        display_name: '获取实时行情',
+        duration: 0.3,
+        success: true,
+        summary: '600519 1880.50 (+1.25%)',
+      },
+    ];
+    mockStoreState.messages = [
+      {
+        id: 'assistant-summary-1',
+        role: 'assistant',
+        content: '茅台走势稳健。',
+        thinkingSteps: [
+          {
+            type: 'tool_done',
+            tool: 'get_realtime_quote',
+            display_name: '获取实时行情',
+            duration: 0.3,
+            success: true,
+            summary: '600519 1880.50 (+1.25%)',
+          },
+          {
+            type: 'tool_done',
+            tool: 'analyze_trend',
+            display_name: '技术指标分析',
+            duration: 0.2,
+            success: true,
+          },
+        ],
+      },
+    ];
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/chat']}>
         <ChatPage />
       </MemoryRouter>
     );
 
-    const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
+    expect(await screen.findByText(/600519 1880\.50 \(\+1\.25%\)/)).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(compressionToggle).toBeChecked();
-      expect(compressionToggle).not.toBeDisabled();
-    });
+    const thinkingToggle = container.querySelector('button[class*="mb-2"][class*="w-full"]') as HTMLButtonElement;
+    fireEvent.click(thinkingToggle);
 
-    fireEvent.click(compressionToggle);
-
-    await waitFor(() => {
-      expect(mockUpdateSystemConfig).toHaveBeenCalledWith(expect.objectContaining({
-        items: [
-          {
-            key: 'AGENT_CONTEXT_COMPRESSION_ENABLED',
-            value: 'false',
-          },
-        ],
-      }));
-      expect(compressionToggle).toBeChecked();
-    });
-    expect(screen.getByText('配置服务不可用')).toBeInTheDocument();
+    const progressItems = container.querySelectorAll('.chat-progress-item');
+    expect(progressItems).toHaveLength(2);
+    expect(progressItems[0]).toHaveTextContent('获取实时行情 (0.3s)· 600519 1880.50 (+1.25%)');
+    expect(progressItems[1]).toHaveTextContent('技术指标分析 (0.2s)');
+    expect(progressItems[1]).not.toHaveTextContent('·');
   });
 
   it('does not switch when clicking the current session card', async () => {
@@ -689,8 +713,9 @@ describe('ChatPage', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: '导出会话为 Markdown 文件' }));
 
-    expect(mockDownloadSession).toHaveBeenCalledWith(mockStoreState.messages);
+    expect(mockDownloadSession).toHaveBeenCalledWith(mockStoreState.messages, 'zh', expect.any(Array));
     expect(mockFormatSessionAsMarkdown).not.toHaveBeenCalled();
+    expect(mockFormatSessionForNotification).not.toHaveBeenCalled();
   });
 
   it('renders assistant skill labels with shared badge semantics', async () => {
@@ -813,6 +838,84 @@ describe('ChatPage', () => {
     expect(screen.getByRole('checkbox', { name: '通用分析' })).not.toBeChecked();
   });
 
+  it('keeps the restored session skills when the Skill catalog finishes loading', async () => {
+    mockStoreState.selectedSkillIds = ['ma_golden_cross'];
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'bull_trend', name: '趋势分析', description: '默认趋势' },
+        { id: 'ma_golden_cross', name: '均线金叉', description: '均线交叉' },
+      ],
+      default_skill_id: 'bull_trend',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('checkbox', { name: '均线金叉' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '趋势分析' })).not.toBeChecked();
+
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
+      target: { value: '继续分析' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({ skills: ['ma_golden_cross'] }),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it('omits skills for an untouched new session so the server resolves its default', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('checkbox', { name: '趋势分析' })).toBeChecked();
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
+      target: { value: '分析 AAPL' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalled());
+    expect(mockStartStream.mock.calls.at(-1)?.[0]).not.toHaveProperty('skills');
+  });
+
+  it('omits skills when continuing a legacy session without persisted Skill state', async () => {
+    mockStoreState.messages = [
+      { id: 'legacy-user', role: 'user', content: '分析 AAPL' },
+      { id: 'legacy-assistant', role: 'assistant', content: '历史分析结果' },
+    ];
+    mockStoreState.selectedSkillIds = null;
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('checkbox', { name: '趋势分析' })).toBeChecked();
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
+      target: { value: '继续分析' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalled());
+    expect(mockStartStream.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        message: '继续分析',
+        session_id: 'session-1',
+      }),
+    );
+    expect(mockStartStream.mock.calls.at(-1)?.[0]).not.toHaveProperty('skills');
+  });
+
   it('sends multiple selected skills in order', async () => {
     mockGetSkills.mockResolvedValue({
       skills: [
@@ -848,11 +951,11 @@ describe('ChatPage', () => {
     });
   });
 
-  it('adds the quick-question stock context only for Codex', async () => {
+  it('sends shortcut hints without treating them as confirmed state', async () => {
     mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
+      backend: 'litellm',
       available: true,
-      experimental: true,
+      experimental: false,
       errorCode: null,
       message: null,
     });
@@ -866,7 +969,10 @@ describe('ChatPage', () => {
         <ChatPage />
       </MemoryRouter>
     );
-    fireEvent.click(await screen.findByRole('button', { name: '用缠论分析茅台' }));
+    const shortcut = await screen.findByRole('button', { name: '用缠论分析茅台' });
+    // Shortcuts stay disabled until the agent status has loaded.
+    await waitFor(() => expect(shortcut).toBeEnabled());
+    fireEvent.click(shortcut);
 
     await waitFor(() => {
       expect(mockStartStream).toHaveBeenCalledWith(
@@ -926,7 +1032,7 @@ describe('ChatPage', () => {
     expect(skillPanel).toHaveClass('hidden');
   });
 
-  it('omits skills when all concrete skills are cleared', async () => {
+  it('sends an explicit empty skills list when all concrete skills are cleared', async () => {
     render(
       <MemoryRouter initialEntries={['/chat']}>
         <ChatPage />
@@ -945,8 +1051,10 @@ describe('ChatPage', () => {
       expect(mockStartStream).toHaveBeenCalled();
     });
     const lastCall = mockStartStream.mock.calls[mockStartStream.mock.calls.length - 1];
-    expect(lastCall[0]).toEqual(expect.objectContaining({ message: '分析 AAPL' }));
-    expect(lastCall[0]).not.toHaveProperty('skills');
+    expect(lastCall[0]).toEqual(expect.objectContaining({
+      message: '分析 AAPL',
+      skills: [],
+    }));
     expect(lastCall[1]).toEqual(expect.objectContaining({
       skillNames: ['通用'],
       skillName: '通用',
@@ -980,6 +1088,52 @@ describe('ChatPage', () => {
     expect(wave).not.toBeDisabled();
   });
 
+  it('renders built-in strategy names and picker labels in English', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'chan_theory', name: '缠论', description: '基于缠论笔、线段、中枢结构，判断趋势级别、买卖点与背驰信号。' },
+        { id: 'ma_golden_cross', name: '均线金叉', description: '检测均线金叉配合量能确认信号，经典的趋势反转/延续信号。' },
+        { id: 'my_strategy', name: '我的策略', description: '自定义' },
+        { id: 'constructor', name: '原型同名策略', description: '自定义' },
+      ],
+      default_skill_id: 'chan_theory',
+    });
+
+    render(
+      <UiLanguageProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>
+      </UiLanguageProvider>,
+    );
+
+    expect(await screen.findByRole('checkbox', { name: 'Chan Theory' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'MA Golden Cross' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '我的策略' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '原型同名策略' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'General analysis' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Expand strategy selection' })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: '缠论' })).not.toBeInTheDocument();
+    expect(screen.queryByText('通用分析')).not.toBeInTheDocument();
+
+    // Quick questions stay verbatim: the server confirms the target stock from
+    // the Chinese message text, so only the strategy label is translated.
+    fireEvent.click(screen.getByRole('button', { name: '用缠论分析茅台' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: '用缠论分析茅台',
+          skills: ['chan_theory'],
+        }),
+        expect.objectContaining({
+          skillNames: ['Chan Theory'],
+        }),
+      );
+    });
+  });
+
   it('quick questions override the current multi-skill selection', async () => {
     mockGetSkills.mockResolvedValue({
       skills: [
@@ -1011,7 +1165,7 @@ describe('ChatPage', () => {
         }),
       );
     });
-    expect(mockStartStream.mock.calls.at(-1)?.[0]?.context).toBeUndefined();
+    expect(mockStartStream.mock.calls.at(-1)?.[0]?.context).toEqual({ stock_code: '600519', stock_name: '贵州茅台' });
   });
 
   it('keeps a quick question in the input until the server accepts it', async () => {
@@ -1037,9 +1191,9 @@ describe('ChatPage', () => {
 
   it('submits the A-share SMIC quick question with an unambiguous stock context', async () => {
     mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
+      backend: 'litellm',
       available: true,
-      experimental: true,
+      experimental: false,
       errorCode: null,
       message: null,
     });
@@ -1054,8 +1208,11 @@ describe('ChatPage', () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText('Codex Agent · 实验');
-    fireEvent.click(await screen.findByRole('button', { name: '用箱体震荡分析 A 股中芯国际 688981' }));
+    await screen.findByText('默认模型');
+    const shortcut = await screen.findByRole('button', { name: '用箱体震荡分析 A 股中芯国际 688981' });
+    // Shortcuts stay disabled until the agent status has loaded.
+    await waitFor(() => expect(shortcut).toBeEnabled());
+    fireEvent.click(shortcut);
 
     await waitFor(() => {
       expect(mockStartStream).toHaveBeenCalledWith(
@@ -1075,43 +1232,21 @@ describe('ChatPage', () => {
     });
   });
 
-  it('reuses the stock index for one unambiguous stock name', async () => {
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    fireEvent.change(await screen.findByPlaceholderText(/分析 600519/), {
-      target: { value: '茅台现在适合买入吗？' },
-    });
+  it('does not send a client-selected identity for a name-only question', async () => {
+    mockGetStatus.mockResolvedValueOnce({ backend: 'litellm', available: true, experimental: false, errorCode: null, message: null });
+    render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    fireEvent.change(input, { target: { value: '分析茅台' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenCalledWith(
-        expect.objectContaining({
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.any(Object),
-      );
-    });
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledWith(
+      expect.objectContaining({ message: '分析茅台', context: undefined }), expect.anything()));
   });
 
   it('does not guess when one stock name maps to multiple markets', async () => {
     mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
+      backend: 'litellm',
       available: true,
-      experimental: true,
+      experimental: false,
       errorCode: null,
       message: null,
     });
@@ -1160,11 +1295,11 @@ describe('ChatPage', () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
       available: false,
-      experimental: true,
-      errorCode: 'command_not_found',
-      message: 'Codex was not found',
+      experimental: false,
+      errorCode: 'backend_removed',
+      message: 'Codex App Server has been removed',
     });
-    mockFormatSessionAsMarkdown.mockReturnValue('# exported markdown');
+    mockFormatSessionForNotification.mockReturnValue('# exported markdown');
 
     render(
       <MemoryRouter initialEntries={['/chat']}>
@@ -1175,7 +1310,7 @@ describe('ChatPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: '发送到已配置的通知机器人/邮箱' }));
 
     await waitFor(() => {
-      expect(mockFormatSessionAsMarkdown).toHaveBeenCalledWith(mockStoreState.messages);
+      expect(mockFormatSessionForNotification).toHaveBeenCalledWith(mockStoreState.messages, 'zh', expect.any(Array));
       expect(mockSendChat).toHaveBeenCalledWith('# exported markdown');
     });
 
@@ -1307,10 +1442,7 @@ describe('ChatPage', () => {
       expect(mockStartStream).toHaveBeenLastCalledWith(
         expect.objectContaining({
           message: '继续分析成交量',
-          context: expect.objectContaining({
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          }),
+          context: undefined,
         }),
         expect.objectContaining({
           skillName: '趋势分析',
@@ -1327,10 +1459,7 @@ describe('ChatPage', () => {
       expect(mockStartStream).toHaveBeenLastCalledWith(
         expect.objectContaining({
           message: '如果不考虑 TTM 呢',
-          context: expect.objectContaining({
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          }),
+          context: undefined,
         }),
         expect.objectContaining({
           skillName: '趋势分析',
@@ -1433,10 +1562,7 @@ describe('ChatPage', () => {
       expect(mockStartStream).toHaveBeenLastCalledWith(
         expect.objectContaining({
           message: '继续看估值',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
+          context: undefined,
         }),
         expect.objectContaining({
           skillName: '趋势分析',
@@ -1445,475 +1571,40 @@ describe('ChatPage', () => {
     });
   });
 
-  it('switches active stock context for explicit switch messages', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '换成 AAPL 看看' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '换成 AAPL 看看',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('switches Codex stock context when an explicit switch names one stock', async () => {
-    mockGetStatus.mockResolvedValueOnce({
-      backend: 'codex_app_server',
-      available: true,
-      experimental: true,
-      errorCode: null,
-      message: null,
-    });
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '分析宁德时代' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenCalledWith(
-        expect.objectContaining({
-          message: '分析宁德时代',
-          context: {
-            stock_code: '300750',
-            stock_name: '宁德时代',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('switches to the single new stock when the current stock appears first', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '先不看 600519，换成 AAPL 看看' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '先不看 600519，换成 AAPL 看看',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看支撑位' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看支撑位',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('keeps active stock context for compare messages', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '比较 600519 和 AAPL' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '比较 600519 和 AAPL',
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('keeps active stock context for difference-style compare messages', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '分析 600519 和 AAPL 的差异' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '分析 600519 和 AAPL 的差异',
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('keeps active stock context when the compared stock appears first', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '分析 AAPL 和 600519 的差异' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '分析 AAPL 和 600519 的差异',
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('keeps active stock context for choice-style multi-stock messages', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: 'AAPL 和 TSLA 哪个更值得买' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: 'AAPL 和 TSLA 哪个更值得买',
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('switches active stock context for single-stock difference phrasing', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '分析 AAPL 的差异化优势' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '分析 AAPL 的差异化优势',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('switches active stock context for lowercase US ticker switch messages', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '分析tsla' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '分析tsla',
-          context: {
-            stock_code: 'TSLA',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('keeps active stock context when clicking the current session', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '切换到对话 请简要分析 600519' }));
-    expect(mockSwitchSession).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看成交量' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看成交量',
-          context: {
-            stock_code: '600519',
-            stock_name: '贵州茅台',
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('restores active stock context from loaded session messages', async () => {
+  it('never replays history or a prior report hint as authority after the first acceptance', async () => {
     mockStoreState.messages = [
-      { id: 'm-1', role: 'user', content: '请分析 600519' },
-      { id: 'm-2', role: 'assistant', content: '600519 分析结果' },
-      { id: 'm-3', role: 'user', content: '先不看 600519，换成 AAPL 看看' },
-      { id: 'm-4', role: 'assistant', content: 'AAPL 分析结果' },
+      { id: '1', role: 'user', content: '分析600519' },
+      { id: '2', role: 'user', content: '改看宁德时代' },
+      { id: '3', role: 'assistant', content: '模型猜测正在讨论300750' },
     ];
-
-    render(
-      <MemoryRouter initialEntries={['/chat']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByTestId('chat-workspace')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看支撑位' },
-    });
+    mockStoreState.stateContract = 'authoritative';
+    render(<MemoryRouter initialEntries={['/chat?stock=AAPL&name=Apple']}><ChatPage /></MemoryRouter>);
+    const input = await screen.findByDisplayValue('请深入分析 Apple(AAPL)');
+    expect(screen.getByLabelText('当前讨论对象')).toHaveTextContent('未确认');
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看支撑位',
-          context: {
-            stock_code: 'AAPL',
-            stock_name: null,
-          },
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(1));
+    expect(mockStartStream.mock.calls[0][0].context).toEqual({ stock_code: 'AAPL', stock_name: 'Apple' });
+    fireEvent.change(input, { target: { value: '风险呢' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(2));
+    expect(mockStartStream.mock.calls[1][0].context).toBeUndefined();
+    expect(screen.getByLabelText('当前讨论对象')).toHaveTextContent('未确认');
   });
 
-  it('clears active stock context when starting a new chat or switching sessions', async () => {
-    mockStoreState.sessions = [
-      ...mockStoreState.sessions,
-      {
-        session_id: 'session-2',
-        title: '旧会话',
-        message_count: 1,
-        created_at: '2026-03-16T09:00:00Z',
-        last_active: '2026-03-16T09:05:00Z',
-      },
-    ];
-
-    const { unmount } = render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '开启新对话' }));
-    expect(mockStartNewChat).toHaveBeenCalled();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看成交量' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看成交量',
-          context: undefined,
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-
-    unmount();
-    mockStartStream.mockClear();
-
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '切换到对话 旧会话' }));
-    expect(mockSwitchSession).toHaveBeenCalledWith('session-2');
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看成交量' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看成交量',
-          context: undefined,
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
-
-  it('clears active stock context when deleting the current session', async () => {
-    render(
-      <MemoryRouter initialEntries={['/chat?stock=600519&name=%E8%B4%B5%E5%B7%9E%E8%8C%85%E5%8F%B0']}>
-        <ChatPage />
-      </MemoryRouter>
-    );
-
-    expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '删除对话 请简要分析 600519' }));
-    fireEvent.click(screen.getByRole('button', { name: '删除' }));
-
-    await waitFor(() => {
-      expect(mockDeleteChatSession).toHaveBeenCalledWith('session-1');
-    });
-    expect(mockStartNewChat).toHaveBeenCalled();
-
-    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
-      target: { value: '继续看成交量' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
-
-    await waitFor(() => {
-      expect(mockStartStream).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          message: '继续看成交量',
-          context: undefined,
-        }),
-        expect.objectContaining({
-          skillName: '趋势分析',
-        }),
-      );
-    });
-  });
+  it.each(['风险呢', '改看300750', '比较600519和AAPL', 'AAPL与600519哪个更好'])(
+    'does not overwrite or retransmit server state when submitting %s', async (message) => {
+      mockStoreState.activeStockContext = { stock_code: '600519', canonical_id: 'sh600519',
+        stock_name: '贵州茅台', asset_type: 'stock' };
+      mockStoreState.stateContract = 'authoritative';
+      render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+      const input = await screen.findByPlaceholderText(/分析 600519/);
+      fireEvent.change(input, { target: { value: message } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({ message, context: undefined }), expect.anything()));
+      expect(screen.getByLabelText('当前讨论对象')).toHaveTextContent('贵州茅台');
+    },
+  );
 
   it('ignores malformed follow-up query params', async () => {
     render(
@@ -1947,7 +1638,9 @@ describe('ChatPage', () => {
     expect(await screen.findByDisplayValue('请深入分析 贵州茅台(600519)')).toBeInTheDocument();
     expect(screen.getByText('正在加载历史分析上下文；现在可直接发送追问。')).toBeInTheDocument();
 
-    await router.navigate('/chat?stock=AAPL&name=Apple&recordId=2');
+    await act(async () => {
+      await router.navigate('/chat?stock=AAPL&name=Apple&recordId=2');
+    });
 
     expect(await screen.findByDisplayValue('请深入分析 Apple(AAPL)')).toBeInTheDocument();
 
@@ -2022,6 +1715,137 @@ describe('ChatPage', () => {
     });
   });
 
+  it.each([
+    ['sh000016', 'sh000016'],
+    ['csi930955', 'csi930955'],
+    ['000016.SH', 'sh000016'],
+  ] as const)('restores the %s follow-up URL to the registry canonical and hides the stock-only watchlist action', async (stockParam, expectedCanonical) => {
+    render(
+      <MemoryRouter initialEntries={[`/chat?stock=${stockParam}`]}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const expectedPrompt = `请深入分析 ${expectedCanonical}`;
+    expect(await screen.findByDisplayValue(expectedPrompt)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          message: expectedPrompt,
+          context: {
+            stock_code: expectedCanonical,
+            stock_name: null,
+          },
+        }),
+        expect.any(Object),
+      );
+    });
+
+    // The index canonical hides the stock-only watchlist action immediately.
+    expect(screen.queryByText('加入自选')).not.toBeInTheDocument();
+    expect(screen.queryByText('从自选删除')).not.toBeInTheDocument();
+  });
+
+  it('defers a default-backend index follow-up until the registry settles', async () => {
+    mockStockIndexState.index = [];
+    mockStockIndexState.loading = true;
+    mockStockIndexState.loaded = false;
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/chat?stock=sh000016']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByDisplayValue(/请深入分析/)).not.toBeInTheDocument();
+
+    mockStockIndexState.index = mockStockIndex;
+    mockStockIndexState.loading = false;
+    mockStockIndexState.loaded = true;
+    rerender(
+      <MemoryRouter initialEntries={['/chat?stock=sh000016']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByDisplayValue('请深入分析 sh000016')).toBeInTheDocument();
+  });
+
+  type RegistrySettleRow = [
+    string,
+    { index: typeof mockStockIndexState.index; error: Error | null; fallback: boolean },
+    string,
+  ];
+
+  it.each<RegistrySettleRow>([
+    [
+      'success settle with index data',
+      { index: mockStockIndex, error: null, fallback: false },
+      '请深入分析 sh000016',
+    ],
+    [
+      'explicit load failure fail-open',
+      { index: [], error: new Error('registry unavailable'), fallback: true },
+      '请深入分析 SH000016',
+    ],
+    [
+      'successful-empty registry fail-open',
+      { index: [], error: null, fallback: false },
+      '请深入分析 SH000016',
+    ],
+  ])(
+    'releases the default-backend index follow-up after the shared registry settles: %s',
+    async (_scenario, finalRegistry, expectedPrompt) => {
+      mockStockIndexState.index = [];
+      mockStockIndexState.loading = true;
+      mockStockIndexState.error = null;
+      mockStockIndexState.fallback = false;
+      mockStockIndexState.loaded = false;
+
+      const { rerender } = render(
+        <MemoryRouter initialEntries={['/chat?stock=sh000016']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByDisplayValue(/请深入分析 (SH000016|sh000016)/)).not.toBeInTheDocument();
+      });
+
+      // Settle regardless of outcome: success consumes the registry canonical;
+      // failure and an empty registry fail open to the stock path.
+      mockStockIndexState.index = finalRegistry.index;
+      mockStockIndexState.loading = false;
+      mockStockIndexState.error = finalRegistry.error;
+      mockStockIndexState.fallback = finalRegistry.fallback;
+      mockStockIndexState.loaded = true;
+      rerender(
+        <MemoryRouter initialEntries={['/chat?stock=sh000016']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByDisplayValue(expectedPrompt)).toBeInTheDocument();
+    },
+  );
+
+  it.each(['authoritative', 'legacy'] as const)(
+    'does not restore a guessed stock from %s history when the store explicitly has no object', async (contract) => {
+      mockStoreState.stateContract = contract;
+      mockStoreState.messages = [{ id: 'm-1', role: 'user', content: '分析 sh000016' }];
+      render(<MemoryRouter initialEntries={['/chat']}><ChatPage /></MemoryRouter>);
+      const input = await screen.findByPlaceholderText(/分析 600519/);
+      expect(screen.getByLabelText('当前讨论对象')).toHaveTextContent('未确认');
+      expect(screen.queryByText('加入自选')).not.toBeInTheDocument();
+      fireEvent.change(input, { target: { value: '继续看支撑位' } });
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(mockStartStream).toHaveBeenLastCalledWith(
+        expect.objectContaining({ context: undefined }), expect.anything()));
+    },
+  );
+
   it('shows a jump-to-latest action when new content arrives while the user is away from bottom', async () => {
     mockStoreState.messages = [
       { id: 'user-1', role: 'user', content: '请分析 600519' },
@@ -2054,10 +1878,104 @@ describe('ChatPage', () => {
 
     const jumpButton = await screen.findByRole('button', { name: '查看最新消息' });
     expect(jumpButton).toBeInTheDocument();
+    expect(jumpButton).toHaveTextContent('有新消息');
 
     fireEvent.click(jumpButton);
 
     expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+  });
+
+  it('shows jump-to-bottom anchored inside the message region above the input area and reserves desktop top clearance', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '长篇问股报告内容', skillName: '趋势分析' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const workspace = await screen.findByTestId('chat-workspace');
+    expect(workspace.className).toContain('lg:h-[calc(100vh-4.5rem)]');
+    expect(workspace.className).not.toContain('lg:h-[calc(100vh-2rem)]');
+
+    const viewport = await screen.findByTestId('chat-message-scroll');
+    Object.defineProperty(viewport, 'scrollTop', { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1200 });
+
+    fireEvent.scroll(viewport);
+
+    const jumpButton = await screen.findByRole('button', { name: '回到底部' });
+    expect(jumpButton).toBeInTheDocument();
+    expect(jumpButton).toHaveTextContent('回到底部');
+
+    const messageRegion = screen.getByTestId('chat-message-region');
+    const inputRegion = screen.getByTestId('chat-input-region');
+    const jumpAnchor = screen.getByTestId('chat-jump-bottom-anchor');
+    expect(messageRegion.contains(jumpAnchor)).toBe(true);
+    expect(inputRegion.contains(jumpAnchor)).toBe(false);
+    expect(
+      messageRegion.compareDocumentPosition(inputRegion) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(jumpButton);
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+    expect(screen.queryByRole('button', { name: '回到底部' })).not.toBeInTheDocument();
+  });
+
+  it('keeps static jump-to-bottom label when a stream times out without appending an assistant reply', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '既有历史回复', skillName: '趋势分析' },
+    ];
+    mockStoreState.loading = true;
+    mockStoreState.progressSteps = [{ type: 'thinking', step: 1, message: '正在检索行情' }];
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const viewport = await screen.findByTestId('chat-message-scroll');
+    Object.defineProperty(viewport, 'scrollTop', { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1200 });
+    fireEvent.scroll(viewport);
+
+    expect(await screen.findByRole('button', { name: '回到底部' })).toHaveTextContent('回到底部');
+
+    // Progress can arrive while reading earlier messages, then disappear on timeout.
+    mockStoreState.progressSteps = [
+      ...mockStoreState.progressSteps,
+      { type: 'thinking', step: 2, message: '正在汇总' },
+    ];
+    rerender(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    // Stream terminates with timeout: loading & progressSteps clear, no assistant reply appended
+    mockStoreState.loading = false;
+    mockStoreState.progressSteps = [];
+    mockStoreState.terminalStatus = 'timeout';
+
+    rerender(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    const jumpButton = await screen.findByRole('button', { name: '回到底部' });
+    expect(jumpButton).toHaveTextContent('回到底部');
+    expect(screen.queryByRole('button', { name: '查看最新消息' })).not.toBeInTheDocument();
   });
 });
 
@@ -2167,8 +2085,78 @@ describe('extractStockCodeFromMessage', () => {
   });
 });
 
+describe('extractStockCodesFromMessage with index registry', () => {
+  // The hoisted mock widens market/assetType to plain strings; the extraction
+  // parameter is StockIndexItem[], so a structural cast keeps the registry rows.
+  const registeredIndex = mockStockIndex as unknown as StockIndexItem[];
+
+  it('resolves explicit SH-prefixed index tokens to the registry canonical only', () => {
+    expect(extractStockCodesFromMessage('分析 sh000016', registeredIndex)).toEqual(['sh000016']);
+    expect(extractStockCodesFromMessage('分析 SH000016', registeredIndex)).toEqual(['sh000016']);
+  });
+
+  it('resolves dotted SH index aliases without leaking the inner bare digits', () => {
+    expect(extractStockCodesFromMessage('分析 000016.SH', registeredIndex)).toEqual(['sh000016']);
+    expect(extractStockCodesFromMessage('分析 000016.sh', registeredIndex)).toEqual(['sh000016']);
+  });
+
+  it('resolves CSI display and prefix forms to the single csi canonical', () => {
+    expect(extractStockCodesFromMessage('分析 930955.CSI', registeredIndex)).toEqual(['csi930955']);
+    expect(extractStockCodesFromMessage('分析 CSI930955', registeredIndex)).toEqual(['csi930955']);
+    expect(extractStockCodesFromMessage('分析 csi930955', registeredIndex)).toEqual(['csi930955']);
+  });
+
+  it('resolves a registered SZ index code via its registry canonical', () => {
+    expect(extractStockCodesFromMessage('分析 sz399001', registeredIndex)).toEqual(['sz399001']);
+  });
+
+  it('keeps the bare same-code stock distinct from a registered index', () => {
+    expect(extractStockCodesFromMessage('分析 000016', registeredIndex)).toEqual(['000016']);
+    expect(extractStockCodesFromMessage('SH000016 和 000016', registeredIndex)).toEqual(['sh000016', '000016']);
+    expect(extractStockCodesFromMessage('000016 和 sh000016', registeredIndex)).toEqual(['000016', 'sh000016']);
+  });
+
+  it('keeps stock semantics for unregistered explicit forms when the registry is loaded', () => {
+    expect(extractStockCodesFromMessage('分析 sh600519', registeredIndex)).toEqual(['600519']);
+    expect(extractStockCodesFromMessage('分析 SZ000001', registeredIndex)).toEqual(['000001']);
+  });
+
+  it('fails open to the stock path when no registry is passed', () => {
+    expect(extractStockCodesFromMessage('分析 sh000016')).toEqual(['000016']);
+  });
+
+  it('keeps the legacy no-registry baseline for dotted index forms without leaking the suffix token', () => {
+    // Without a registry, `930955.CSI` must behave EXACTLY as before this
+    // change: the dotted form is NOT a registered index hit, so only the bare
+    // digits surface (the `.CSI` suffix never leaks as a separate token).
+    expect(extractStockCodesFromMessage('分析 930955.CSI')).toEqual(['930955']);
+  });
+
+  it('keeps the legacy baseline for csi-prefixed forms without a registry (no output)', () => {
+    expect(extractStockCodesFromMessage('CSI930955')).toEqual([]);
+    expect(extractStockCodesFromMessage('csi930955')).toEqual([]);
+  });
+
+  it('keeps SH/SZ stock alias normalization unchanged when the registry miss falls through', () => {
+    expect(extractStockCodesFromMessage('分析 000016.SH')).toEqual(['000016']);
+    expect(extractStockCodesFromMessage('分析 SH600519')).toEqual(['600519']);
+  });
+
+  it('does NOT surface the whole dotted form for an UNREGISTERED index even when the registry is loaded', () => {
+    // The shared mock registry DOES contain the `930955.CSI` alias (csi930955),
+    // so build a registry WITHOUT it to exercise the genuinely unregistered
+    // case: it must fall through to the legacy bare-digit behavior, not emit
+    // the whole token nor suppress the legacy patterns.
+    const registryWithoutCsi = mockStockIndex.filter(
+      (item) => item.canonicalCode !== 'csi930955',
+    ) as StockIndexItem[];
+    expect(extractStockCodesFromMessage('分析 930955.CSI', registryWithoutCsi)).toEqual(['930955']);
+  });
+});
+
 describe('watchlist button with code variants', () => {
   it('shows "从自选删除" when canonical code is in watchlist and user inputs variant', async () => {
+    mockStoreState.activeStockContext = { stock_code: '600519', canonical_id: 'sh600519', stock_name: null, asset_type: 'stock' };
     mockGetWatchlist.mockResolvedValue(['600519', 'HK01810']);
 
     render(
@@ -2185,6 +2173,7 @@ describe('watchlist button with code variants', () => {
   });
 
   it('shows "从自选删除" for HK variant codes', async () => {
+    mockStoreState.activeStockContext = { stock_code: 'HK01810', canonical_id: 'hk01810', stock_name: null, asset_type: 'stock' };
     mockGetWatchlist.mockResolvedValue(['HK01810']);
 
     render(
@@ -2201,6 +2190,7 @@ describe('watchlist button with code variants', () => {
   });
 
   it('matches raw HK watchlist entries before rendering the watchlist action', async () => {
+    mockStoreState.activeStockContext = { stock_code: 'HK01810', canonical_id: 'hk01810', stock_name: null, asset_type: 'stock' };
     mockGetWatchlist.mockResolvedValue(['01810']);
 
     render(
@@ -2216,7 +2206,8 @@ describe('watchlist button with code variants', () => {
     expect(await screen.findByText('从自选删除')).toBeInTheDocument();
   });
 
-  it('removes the matched raw HK watchlist entry instead of adding a duplicate variant', async () => {
+  it('removes an HK watchlist entry by the active stock code', async () => {
+    mockStoreState.activeStockContext = { stock_code: 'HK00700', canonical_id: 'hk00700', stock_name: null, asset_type: 'stock' };
     mockGetWatchlist.mockResolvedValue(['00700']);
     mockRemoveFromWatchlist.mockResolvedValue([]);
 
@@ -2232,8 +2223,682 @@ describe('watchlist button with code variants', () => {
     fireEvent.click(await screen.findByText('从自选删除'));
 
     await waitFor(() => {
-      expect(mockRemoveFromWatchlist).toHaveBeenCalledWith('00700');
+      expect(mockRemoveFromWatchlist).toHaveBeenCalledWith('HK00700');
     });
     expect(mockAddToWatchlist).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['000016', '000016.SH'],
+    ['000001', '000001.SS'],
+  ])('adds stock %s when the watchlist only contains index %s', async (stock, index) => {
+    mockStoreState.activeStockContext = { stock_code: stock, canonical_id: `sz${stock}`, stock_name: null, asset_type: 'stock' };
+    mockGetWatchlist.mockResolvedValue([index]);
+    mockAddToWatchlist.mockResolvedValue([index, stock]);
+
+    await act(async () => {
+      render(
+        <MemoryRouter>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(mockGetWatchlist).toHaveBeenCalled();
+    fireEvent.click(screen.getByText('加入自选'));
+    await waitFor(() => expect(mockAddToWatchlist).toHaveBeenCalledWith(stock));
+    expect(await screen.findByText(`已加入自选 ${stock}`)).toBeInTheDocument();
+    expect(screen.getByText('从自选删除')).toBeInTheDocument();
+    expect(mockRemoveFromWatchlist).not.toHaveBeenCalled();
+  });
+
+  it('copies assistant reply via legacy fallback when navigator.clipboard is unavailable', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    mockStoreState.messages = [
+      { id: 'assistant-copy', role: 'assistant', content: '测试 HTTP 回退复制内容' },
+    ];
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      const copyButton = await screen.findByRole('button', { name: '复制' });
+      await act(async () => {
+        fireEvent.click(copyButton);
+        await Promise.resolve();
+      });
+
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(await screen.findByRole('button', { name: '已复制' })).toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
+
+  it('surfaces copy failure and clears stale copied state on retry failure', async () => {
+    vi.useFakeTimers();
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    const execCommand = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    mockStoreState.messages = [
+      { id: 'assistant-copy-fail', role: 'assistant', content: '复制失败状态测试' },
+    ];
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      // Initial failure shows '复制失败' and resets back to '复制' after 2000ms.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '复制' }));
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: '复制失败' })).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.getByRole('button', { name: '复制' })).toBeInTheDocument();
+
+      // Succeed first -> '已复制', then retry and fail before timer expires -> immediately '复制失败'.
+      execCommand.mockReturnValueOnce(true).mockReturnValueOnce(false);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '复制' }));
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '已复制' }));
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: '复制失败' })).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.getByRole('button', { name: '复制' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+      consoleErrorSpy.mockRestore();
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
+
+  it('skips execCommand fallback when an older message writeText rejects after copying a newer message', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    let rejectFirstMessage!: (reason?: unknown) => void;
+    const writeText = vi
+      .fn()
+      .mockImplementationOnce(
+        () => new Promise<void>((_resolve, reject) => {
+          rejectFirstMessage = reject;
+        }),
+      )
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    mockStoreState.messages = [
+      { id: 'assistant-msg-a', role: 'assistant', content: '消息 A 内容' },
+      { id: 'assistant-msg-b', role: 'assistant', content: '消息 B 内容' },
+    ];
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      const copyButtons = await screen.findAllByRole('button', { name: '复制' });
+      expect(copyButtons).toHaveLength(2);
+
+      // Copy message A (pending), then copy message B (succeeds).
+      fireEvent.click(copyButtons[0]);
+      await act(async () => {
+        fireEvent.click(copyButtons[1]);
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+
+      // Message A's pending writeText rejects -> must NOT run execCommand or show failure.
+      await act(async () => {
+        rejectFirstMessage(new DOMException('Denied', 'NotAllowedError'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '复制失败' })).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
+
+  it('does not leave a retried message button stuck on copied when superseded by another message copy', async () => {
+    vi.useFakeTimers();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    let rejectRetryA!: (reason?: unknown) => void;
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(
+        () => new Promise<void>((_resolve, reject) => {
+          rejectRetryA = reject;
+        }),
+      )
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    mockStoreState.messages = [
+      { id: 'assistant-msg-a', role: 'assistant', content: '消息 A 内容' },
+      { id: 'assistant-msg-b', role: 'assistant', content: '消息 B 内容' },
+    ];
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>,
+      );
+
+      const [btnA, btnB] = screen.getAllByRole('button', { name: '复制' });
+      // 1) Copy A -> '已复制'
+      await act(async () => {
+        fireEvent.click(btnA);
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+
+      // 2) Retry A (pending) -> immediately copy B (succeeds) -> A retry rejects
+      fireEvent.click(screen.getByRole('button', { name: '已复制' }));
+      await act(async () => {
+        fireEvent.click(btnB);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        rejectRetryA(new DOMException('Denied', 'NotAllowedError'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(screen.getAllByRole('button', { name: '已复制' })).toHaveLength(1);
+      expect(screen.getAllByRole('button', { name: '复制' })).toHaveLength(1);
+
+      // 3) After 2000ms, both buttons reset cleanly to '复制' (no stuck '已复制').
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.queryByRole('button', { name: '已复制' })).not.toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: '复制' })).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
+
+  it('filters strategies by quant category when catalog has 6 or more skills and keeps selection across category switches', async () => {
+    mockStoreState.selectedSkillIds = [];
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'bull_trend', name: '默认多头趋势', description: '趋势分析', category: 'trend' },
+        { id: 'ma_golden_cross', name: '均线金叉', description: '均线交叉', category: 'trend' },
+        { id: 'bottom_volume', name: '底部放量', description: '底部形态', category: 'pattern' },
+        { id: 'growth_quality', name: '成长质量', description: '基本面成长', category: 'framework' },
+        { id: 'vcp_breakout', name: 'VCP 波动收敛突破', description: 'VCP 量价策略', category: 'quant' },
+        { id: 'turtle_donchian', name: '海龟唐奇安趋势', description: '海龟趋势策略', category: 'quant' },
+      ],
+      default_skill_id: 'bull_trend',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const quantPill = await screen.findByRole('button', { name: '量化因子 (2)' });
+    fireEvent.click(quantPill);
+
+    expect(screen.queryByRole('checkbox', { name: '均线金叉' })).not.toBeInTheDocument();
+    const vcpBox = screen.getByRole('checkbox', { name: 'VCP 波动收敛突破' });
+    fireEvent.click(vcpBox);
+    expect(vcpBox).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: '趋势顺势 (2)' }));
+    const maBox = screen.getByRole('checkbox', { name: '均线金叉' });
+    fireEvent.click(maBox);
+    expect(maBox).toBeChecked();
+
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
+      target: { value: '综合分析 600519' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          skills: expect.arrayContaining(['vcp_breakout', 'ma_golden_cross']),
+        }),
+        expect.any(Object),
+      );
+    });
+  });
+});
+
+const LanguageSwitchControl = () => {
+  const { setLanguage } = useUiLanguage();
+  return (
+    <button type="button" onClick={() => setLanguage('zh')}>
+      Switch to ZH
+    </button>
+  );
+};
+
+describe('ChatPage English UI localization', () => {
+  it('renders Ask AI header, sidebar, empty state, and composer in English without context compression clutter', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+    render(
+      <UiLanguageProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <ChatPage />
+        </MemoryRouter>
+      </UiLanguageProvider>,
+    );
+
+    expect(document.title).toBe('Ask AI - DSA');
+    expect(await screen.findByRole('heading', { name: 'Ask AI' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'History' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start new chat' })).toBeInTheDocument();
+    expect(screen.getByText('2 messages')).toBeInTheDocument();
+    expect(screen.getByText('Start asking')).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText('e.g. Analyze AAPL / Is Apple a buy now? (Enter to send, Shift+Enter for new line)'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /Context compression/ })).not.toBeInTheDocument();
+  });
+
+  it('renders message actions, thinking summary, delete modal, watchlist feedback, and markdown export in English', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: 'Analyze 600519' },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: 'Strong uptrend.',
+        skillName: 'Trend Analysis',
+        thinkingSteps: [
+          { type: 'thinking', step: 1 },
+          { type: 'tool_done', tool: 'get_quote', display_name: 'Quote', duration: 1.2, success: true },
+        ],
+      },
+    ];
+    mockStoreState.activeStockContext = {
+      stock_code: '600519',
+      canonical_id: 'sh600519',
+      stock_name: 'Kweichow Moutai',
+      asset_type: 'stock',
+    };
+    mockAddToWatchlist.mockResolvedValue(['600519']);
+
+    const capturedBlobs: Blob[] = [];
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((blob: Blob) => {
+        capturedBlobs.push(blob);
+        return 'blob:chat-msg-test';
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter initialEntries={['/chat']}>
+            <ChatPage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      expect(await screen.findByRole('button', { name: 'Export session as Markdown' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Send to configured notification bot/email' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
+
+      expect(screen.getByText('Thinking process')).toBeInTheDocument();
+      expect(screen.getByText('1 tool call · 1.2s')).toBeInTheDocument();
+      fireEvent.click(screen.getByText('Thinking process'));
+      expect(await screen.findByText('Step 1: Thinking')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Export message as Markdown' }));
+      expect(capturedBlobs).toHaveLength(1);
+      const exportedMarkdown = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(capturedBlobs[0]);
+      });
+      expect(exportedMarkdown).toContain('# AI Response · Trend Analysis');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Add to watchlist' }));
+      await waitFor(() => expect(mockAddToWatchlist).toHaveBeenCalledWith('600519'));
+      expect(await screen.findByText('Added 600519 to watchlist')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Remove from watchlist' })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /Delete conversation 请简要分析 600519/ }));
+      expect(await screen.findByText('Once deleted, this conversation cannot be recovered. Delete it?')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalRevokeObjectURL,
+      });
+    }
+  });
+
+  it('renders empty sidebar and connecting stage in English and localizes across language toggle without systemConfig fetches', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockStoreState.sessions = [];
+    mockStoreState.loading = true;
+    mockStoreState.progressSteps = [];
+
+    render(
+      <UiLanguageProvider>
+        <MemoryRouter initialEntries={['/chat']}>
+          <LanguageSwitchControl />
+          <ChatPage />
+        </MemoryRouter>
+      </UiLanguageProvider>,
+    );
+
+    expect(await screen.findByText('No chat history yet')).toBeInTheDocument();
+    expect(screen.getByText('Connecting...')).toBeInTheDocument();
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to ZH' }));
+    expect(await screen.findByText('暂无历史对话')).toBeInTheDocument();
+    expect(screen.getByText('正在连接...')).toBeInTheDocument();
+    expect(mockGetSystemConfig).not.toHaveBeenCalled();
+  });
+
+  it('localizes multi-skill badges with English delimiters, passes language to exports, and updates watchlist/send toast on language switch', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: 'Analyze 600519' },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: 'Bullish alignment',
+        skills: ['chan_theory', 'ma_golden_cross'],
+        skillNames: ['缠论', '均线金叉'],
+      },
+    ];
+    mockStoreState.activeStockContext = {
+      stock_code: '600519',
+      canonical_id: 'sh600519',
+      stock_name: 'Kweichow Moutai',
+      asset_type: 'stock',
+    };
+    mockAddToWatchlist.mockResolvedValue(['600519']);
+    mockFormatSessionForNotification.mockReturnValue('# Ask AI Session');
+
+    const capturedBlobs: Blob[] = [];
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((blob: Blob) => {
+        capturedBlobs.push(blob);
+        return 'blob:multi-skill-test';
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter initialEntries={['/chat']}>
+            <LanguageSwitchControl />
+            <ChatPage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      expect(await screen.findByText('Chan Theory, MA Golden Cross')).toBeInTheDocument();
+      expect(screen.getByLabelText('Skill Chan Theory, MA Golden Cross')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Export session as Markdown' }));
+      expect(mockDownloadSession).toHaveBeenCalledWith(mockStoreState.messages, 'en', expect.any(Array));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send to configured notification bot/email' }));
+      await waitFor(() => {
+        expect(mockFormatSessionForNotification).toHaveBeenCalledWith(mockStoreState.messages, 'en', expect.any(Array));
+      });
+      expect(await screen.findByText('Sent to notification channels')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Export message as Markdown' }));
+      const exportedMessage = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(capturedBlobs[0]);
+      });
+      expect(exportedMessage).toContain('# AI Response · Chan Theory, MA Golden Cross');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Add to watchlist' }));
+      expect(await screen.findByText('Added 600519 to watchlist')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Switch to ZH' }));
+      expect(await screen.findByText('已发送到通知渠道')).toBeInTheDocument();
+      expect(screen.getByText('已加入自选 600519')).toBeInTheDocument();
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalRevokeObjectURL,
+      });
+    }
+  });
+
+  it('preserves custom skill names matching built-in IDs and caps EN notification length within 50000 chars', async () => {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'ma_golden_cross', name: '均线金叉', description: 'Built-in' },
+        { id: 'volume_custom', name: 'ma_golden_cross', description: 'Custom volume rule' },
+      ],
+      default_skill_id: 'ma_golden_cross',
+      default_skill_ids: ['ma_golden_cross'],
+    });
+    const bodyChunk = 'a'.repeat(1239);
+    const longMessages: Message[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      longMessages.push({ id: `u-${i}`, role: 'user', content: `Q${i}:${bodyChunk.slice(0, 1239 - (`Q${i}:`).length)}` });
+      longMessages.push({
+        id: `a-${i}`,
+        role: 'assistant',
+        content: `A${i}:${bodyChunk.slice(0, 1239 - (`A${i}:`).length)}`,
+        ...(i === 0 ? { skills: ['volume_custom'], skillNames: ['ma_golden_cross'] } : {}),
+      });
+    }
+    mockStoreState.messages = longMessages;
+
+    const actualExport = await vi.importActual<typeof import('../../utils/chatExport')>('../../utils/chatExport');
+    mockFormatSessionForNotification.mockImplementation((msgs, lang, sks) =>
+      actualExport.formatSessionForNotification(msgs, lang, sks),
+    );
+
+    const capturedBlobs: Blob[] = [];
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((blob: Blob) => {
+        capturedBlobs.push(blob);
+        return 'blob:custom-skill-test';
+      }),
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      render(
+        <UiLanguageProvider>
+          <MemoryRouter initialEntries={['/chat']}>
+            <ChatPage />
+          </MemoryRouter>
+        </UiLanguageProvider>,
+      );
+
+      expect(await screen.findByLabelText('Skill ma_golden_cross')).toBeInTheDocument();
+      expect(screen.queryByLabelText('Skill MA Golden Cross')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getAllByRole('button', { name: 'Export message as Markdown' })[0]);
+      const exportedMessage = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(capturedBlobs[0]);
+      });
+      expect(exportedMessage).toContain('# AI Response · ma_golden_cross');
+      expect(exportedMessage).not.toContain('MA Golden Cross');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send to configured notification bot/email' }));
+      await waitFor(() => {
+        expect(mockSendChat).toHaveBeenCalledTimes(1);
+      });
+      const sentMarkdown = String(mockSendChat.mock.calls[0][0]);
+      expect(sentMarkdown.length).toBeLessThanOrEqual(50_000);
+      expect(sentMarkdown).not.toContain('MA Golden Cross');
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalCreateObjectURL,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: originalRevokeObjectURL,
+      });
+    }
   });
 });

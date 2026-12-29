@@ -5,6 +5,7 @@ import { getFieldDescriptionZh, getFieldOptionLabelZh, getFieldTitleZh } from '.
 
 const requiredLocalizedKeys = [
   'TICKFLOW_API_KEY',
+  'HITHINK_FINANCE_API_KEY',
   'TICKFLOW_PRIORITY',
   'TICKFLOW_KLINE_ADJUST',
   'TICKFLOW_BATCH_DAILY_ENABLED',
@@ -13,6 +14,7 @@ const requiredLocalizedKeys = [
   'SEARXNG_BASE_URLS',
   'ENABLE_REALTIME_QUOTE',
   'ENABLE_CHIP_DISTRIBUTION',
+  'ENABLE_CHIP_ESTIMATE',
   'PYTDX_HOST',
   'PYTDX_PORT',
   'PYTDX_SERVERS',
@@ -70,6 +72,8 @@ const requiredLocalizedKeys = [
   'NOTIFICATION_MIN_SEVERITY',
   'NOTIFICATION_DAILY_DIGEST_ENABLED',
   'SCHEDULE_ENABLED',
+  'DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS',
+  'DSA_TIMEOUT_PARTIAL_NOTIFY',
   'SCHEDULE_RUN_IMMEDIATELY',
   'TRADING_DAY_CHECK_ENABLED',
   'WEBUI_HOST',
@@ -118,6 +122,31 @@ describe('systemConfigI18n required key coverage', () => {
     expect(en?.summary).toContain('HMAC');
     expect(en?.notes?.join(' ')).toContain('Do not');
   });
+
+  it('documents the runtime scheduler timeout in both UI languages', () => {
+    const zh = getSettingsHelpContent('settings.system.DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS', undefined, 'zh-CN');
+    const en = getSettingsHelpContent('settings.system.DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS', undefined, 'en');
+
+    expect(zh?.usage).toContain('2700');
+    expect(zh?.usage).toContain('60');
+    expect(en?.usage).toContain('2700');
+    expect(en?.usage).toContain('60');
+  });
+
+  it('documents timeout partial notification in both UI languages', () => {
+    const zh = getSettingsHelpContent('settings.system.DSA_TIMEOUT_PARTIAL_NOTIFY', undefined, 'zh-CN');
+    const en = getSettingsHelpContent('settings.system.DSA_TIMEOUT_PARTIAL_NOTIFY', undefined, 'en');
+
+    expect(getFieldTitleZh('DSA_TIMEOUT_PARTIAL_NOTIFY', 'DSA_TIMEOUT_PARTIAL_NOTIFY')).toBe('超时部分完成通知');
+    expect(getFieldDescriptionZh('DSA_TIMEOUT_PARTIAL_NOTIFY', 'schema fallback description')).toContain('部分完成');
+    expect(zh?.summary).toContain('部分完成');
+    expect(en?.summary).toContain('partial notification');
+    expect(en?.summary).not.toContain('Controls daily scheduled analysis');
+    expect(zh?.valueNotes?.join(' ')).toContain('不按本轮标识或超时时刻限定');
+    expect(en?.valueNotes?.join(' ')).toContain('no run identifier or upper time bound');
+    expect(zh?.impact?.join(' ')).toContain('不保证每次超时都收到推送');
+    expect(en?.impact?.join(' ')).toContain('does not guarantee a push on every timeout');
+  });
 });
 
 describe('systemConfigI18n option label localization', () => {
@@ -131,6 +160,7 @@ describe('systemConfigI18n option label localization', () => {
     ['REPORT_TYPE', 'brief', undefined, '简报'],
     ['REPORT_LANGUAGE', 'zh', 'Chinese', '中文'],
     ['REPORT_LANGUAGE', 'en', 'English', '英文'],
+    ['REPORT_LANGUAGE', 'ko', 'Korean', '韩文'],
     ['NOTIFICATION_MIN_SEVERITY', '', 'Not set', '未设置'],
     ['NOTIFICATION_MIN_SEVERITY', 'info', 'info', '信息'],
     ['NOTIFICATION_MIN_SEVERITY', 'warning', 'warning', '警告'],

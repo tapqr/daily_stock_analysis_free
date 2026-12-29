@@ -10,33 +10,48 @@
 3. 使用大模型生成每日大盘复盘报告
 """
 
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from inspect import getattr_static
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple, Callable
 
 import pandas as pd
 
+from src.agent.provider_trace import resolved_model_provider_identity
 from src.config import get_config
 from src.report_language import normalize_report_language
 from src.search_service import SearchService
 from src.core.market_profile import get_profile, MarketProfile
 from src.core.market_strategy import get_market_strategy_blueprint
+from src.core.trading_calendar import get_market_now
 from src.llm.backend_registry import (
+    LOCAL_CLI_GENERATION_BACKEND_IDS,
+    LITELLM_BACKEND_ID,
     resolve_generation_backend_id,
     resolve_generation_fallback_backend_id,
 )
-from src.llm.generation_backend import GenerationError
-from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
+from src.llm.generation_backend import GenerationError, GenerationResult
+from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightQuoteCoverage, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
 from data_provider.base import DataFetcherManager
+from data_provider.board_rankings import BOARD_MOVERS_SAMPLE_SOURCE
+from data_provider.us_index_mapping import get_us_index_yf_symbol
 
 logger = logging.getLogger(__name__)
 
+_LEGACY_ANALYZER_BACKEND_ID = "legacy_analyzer"
+
+_DATA_LIMITS_TITLES = {"zh": "数据边界", "en": "Data Limits", "ko": "데이터 한계"}
+_MARKET_STATS_UNAVAILABLE = {
+    "zh": "行情源未返回本次市场统计，涨跌家数、涨跌停家数和两市成交额暂无数据。",
+    "en": "Quote providers returned no market statistics. Advance/decline counts, limit-up/down counts, and aggregate turnover are unavailable.",
+    "ko": "시세 제공처에서 시장 통계를 받지 못했습니다. 상승·하락 종목 수, 상한가·하한가 종목 수 및 전체 거래대금은 확인할 수 없습니다.",
+}
 
 _ENGLISH_SECTION_PATTERNS = {
     "market_summary": r"###\s*(?:1\.\s*)?Market Summary",
@@ -51,6 +66,118 @@ _CHINESE_SECTION_PATTERNS = {
     "funds_sentiment": r"###\s*四、(?:资金与情绪|资金动向)",
     "news_catalysts": r"###\s*五、(?:消息催化|后市展望)",
 }
+
+# ---------------------------------------------------------------------------
+# Issue #1584: 大盘复盘结构化字段（可选增强，全部 fail-open）
+# LLM 在报告末尾输出一个 fenced JSON 附录，后端提取并剥离后并入 payload。
+# ---------------------------------------------------------------------------
+
+# 附录 JSON 命中任一已知字段才会被采纳，避免误吞正文中的普通代码块。
+_MARKET_REVIEW_STRUCTURED_KEYS = frozenset({
+    "summary",
+    "indices",
+    "breadth",
+    "style_rotation",
+    "catalysts",
+    "next_day_plan",
+    "cross_market_note",
+})
+
+_MARKET_REVIEW_FENCE_PATTERN = re.compile(
+    r"```[ \t]*(?:json)?[ \t]*\r?\n(?P<body>.*?)```",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+# OR-COR-50abc372：JSON 解码会保留未配对的 UTF-16 代理码点（\ud800–\udfff）。它们无法编码为
+# UTF-8，一旦进入 payload，历史快照写 SQLite 会抛 UnicodeEncodeError 并丢掉整条复盘记录。
+_MARKET_REVIEW_LONE_SURROGATE_PATTERN = re.compile(r"[\ud800-\udfff]")
+
+# OR-COR-f4725a90：指数点评按内部代码挂载，但模型常按行情习惯回传 Yahoo 符号或带
+# 交易所前后缀的代码（^N225、000001.SH、SZ399001）。下面把它们归一成匹配键；
+# 美股别名（SPX / GSPC / DJIA …）直接复用 data_provider 的既有映射。
+_MARKET_REVIEW_INDEX_EXCHANGE_PREFIXES = frozenset({"sh", "sz", "bj"})
+_MARKET_REVIEW_INDEX_EXCHANGE_SUFFIXES = frozenset({"sh", "sz", "ss", "bj", "hk"})
+# Yahoo 符号与内部代码不一致、且无法由去前缀/后缀推导的别名（小写、已去掉 ^）。
+_MARKET_REVIEW_INDEX_SYMBOL_ALIASES = {
+    "hsce": "hscei",  # 恒生国企指数：内部 HSCEI，Yahoo ^HSCE
+}
+
+# catalysts[].direction 归一化映射（中英文均接受）。
+_MARKET_REVIEW_CATALYST_DIRECTIONS = {
+    "bullish": "bullish",
+    "positive": "bullish",
+    "up": "bullish",
+    "利好": "bullish",
+    "偏多": "bullish",
+    "bearish": "bearish",
+    "negative": "bearish",
+    "down": "bearish",
+    "利空": "bearish",
+    "偏空": "bearish",
+    "neutral": "neutral",
+    "中性": "neutral",
+}
+
+_MARKET_REVIEW_DIGESTED_TRUE = {"true", "yes", "y", "1", "是", "已消化", "已兑现"}
+_MARKET_REVIEW_DIGESTED_FALSE = {"false", "no", "n", "0", "否", "未消化", "未兑现"}
+
+_MARKET_REVIEW_APPENDIX_SPEC_ZH = """【结构化数据附录（系统解析用，必须输出在报告最后）】
+在报告全部内容输出完毕后，最后追加一个 ```json 代码块（这是全文唯一允许出现的代码块），内容为如下结构的 JSON：
+- 无法判断的字段一律填 null，严禁编造（尤其是成交额等数值）
+- 若本市场不提供某类数据（如美股无涨跌家数），相关字段填 null
+- indices[].code 必须原样回传【主要指数】中每行括号内的指数代码（如 N225、SPX、sh000001），不要改写成 ^N225、000001.SH 等行情符号
+{
+  "summary": {
+    "temperature": <0-100 整数或 null，市场温度>,
+    "market_status": "<弱势调整/震荡分化/强势扩散/指数强但个股弱等> 或 null",
+    "position_advice": "<0-3成/4-5成/5-7成等> 或 null",
+    "core_conclusion": "<一句话结论，点明普涨/普跌/权重护盘/成长杀跌/风险偏好回落等结构> 或 null"
+  },
+  "indices": [
+    {"code": "<原样回传【主要指数】括号内的指数代码>", "name": "<指数名称，如 日经225>", "comment": "<一句话点评> 或 null"}
+  ],
+  "breadth": {"divergence_diagnosis": "<结合涨跌家数/涨跌停/成交额与指数结构的宽度与分化诊断> 或 null"},
+  "style_rotation": {"signal": "<如 成长→防御> 或 null", "comment": "<风格切换说明> 或 null"},
+  "catalysts": [
+    {"title": "<事件>", "direction": "bullish|bearish|neutral", "scope": "<影响范围>", "persistence": "<一次性/短期/中期>", "digested": <true/false，该消息是否已被市场消化>}
+  ],
+  "next_day_plan": {
+    "watchlist": ["<明日观察点1>", "<明日观察点2>"],
+    "position_advice": "<仓位调整建议>",
+    "invalidation": "<触发失效条件> 或 null",
+    "notes": null
+  },
+  "cross_market_note": "<其他市场（美/日/韩等）对明日走势的综合参考> 或 null"
+}"""
+
+_MARKET_REVIEW_APPENDIX_SPEC_EN = """[Structured Data Appendix (machine-readable, must be the last element of the report)]
+After the report content, append ONE ```json fenced block (the only code block allowed in the whole output) with this exact shape:
+- Use null for any field you cannot determine from the provided data. Never fabricate values (especially turnover and other figures).
+- If a data category is unavailable for this market (e.g. no advancers/decliners stats), fill the related fields with null.
+- indices[].code must echo verbatim the code in parentheses after each index under "## Major Indices" (e.g. N225, SPX, sh000001); do not rewrite it as a quote symbol such as ^N225 or 000001.SH
+{
+  "summary": {
+    "temperature": <integer 0-100 or null, market temperature>,
+    "market_status": "<weak pullback / choppy divergence / broad strength / index-strong-stock-weak ...> or null",
+    "position_advice": "<e.g. 0-30% / 40-50% invested> or null",
+    "core_conclusion": "<one sentence naming the structure: broad rally / broad selloff / heavyweight support / growth selloff / risk-appetite pullback> or null"
+  },
+  "indices": [
+    {"code": "<echo the code given in parentheses under Major Indices, verbatim>", "name": "<index name, e.g. Nikkei 225>", "comment": "<one-line comment> or null"}
+  ],
+  "breadth": {"divergence_diagnosis": "<breadth/divergence diagnosis from advancers, limit counts, turnover and index structure> or null"},
+  "style_rotation": {"signal": "<e.g. growth -> defensives> or null", "comment": "<style rotation note> or null"},
+  "catalysts": [
+    {"title": "<event>", "direction": "bullish|bearish|neutral", "scope": "<impact scope>", "persistence": "<one-off / short-term / mid-term>", "digested": <true/false, whether the market has already priced it in>}
+  ],
+  "next_day_plan": {
+    "watchlist": ["<watch item 1>", "<watch item 2>"],
+    "position_advice": "<position adjustment advice>",
+    "invalidation": "<invalidation trigger> or null",
+    "notes": null
+  },
+  "cross_market_note": "<cross-market reference from US/JP/KR etc.> or null"
+}"""
 
 
 @dataclass
@@ -103,6 +230,17 @@ class MarketOverview:
     bottom_sectors: List[Dict] = field(default_factory=list)  # 跌幅前5板块
     top_concepts: List[Dict] = field(default_factory=list)    # 涨幅前5概念
     bottom_concepts: List[Dict] = field(default_factory=list) # 跌幅前5概念
+    market_stats_received: bool = False
+
+    @property
+    def has_market_stats(self) -> bool:
+        """Distinguish a provider response from the overview's default zeros."""
+        return self.market_stats_received or any((
+            self.up_count, self.down_count, self.flat_count,
+            self.limit_up_count, self.limit_down_count, self.total_amount,
+        ))
+
+    tencent_stats_coverage: tuple[int, int] | None = None
 
 
 @dataclass
@@ -140,19 +278,143 @@ class MarketAnalyzer:
         Args:
             search_service: 搜索服务实例
             analyzer: AI分析器实例（用于调用LLM）
-            region: 市场区域 cn=A股 hk=港股 us=美股 jp=日本 kr=韩国
+            region: 市场区域 cn=A股 hk=港股 us=美股 jp=日本 kr=韩国 tw=台股
             config: 本次复盘使用的配置；未传时读取全局配置
         """
         self.config = config or get_config()
         self.search_service = search_service
         self.analyzer = analyzer
         self.data_manager = DataFetcherManager()
-        self.region = region if region in ("cn", "us", "hk", "jp", "kr") else "cn"
+        self.region = region if region in ("cn", "us", "hk", "jp", "kr", "tw", "au") else "cn"
         self.profile: MarketProfile = get_profile(self.region)
         self.strategy = get_market_strategy_blueprint(self.region)
 
     def _log_context(self) -> str:
         return f"component=market_review region={self.region}"
+
+    @staticmethod
+    def _resolve_configured_response_provider(
+        configured_model: str,
+        response_model: str,
+        model_list: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        """Match the actual response model against all deployments of one alias."""
+        normalized_configured_model = str(configured_model or "").strip()
+        normalized_response_model = str(response_model or "").strip().lower()
+        if not normalized_configured_model or not normalized_response_model or not model_list:
+            return ""
+
+        for entry in model_list:
+            params = entry.get("litellm_params", {}) or {}
+            model_name = str(entry.get("model_name") or "").strip()
+            if not model_name:
+                model_name = str(params.get("model") or "").strip()
+            if model_name != normalized_configured_model:
+                continue
+
+            deployment_model = str(params.get("model") or "").strip()
+            if deployment_model.lower() != normalized_response_model:
+                continue
+
+            normalized_deployment_model = deployment_model.lower()
+            if normalized_deployment_model.startswith("openai/~") or "openrouter" in normalized_deployment_model:
+                return "openrouter"
+
+            _resolved_model, resolved_provider = resolved_model_provider_identity(
+                deployment_model,
+            )
+            if resolved_provider:
+                return resolved_provider
+        return ""
+
+    def _resolve_recorded_provider(
+        self,
+        *,
+        provider: str,
+        model: str,
+        backend: str,
+        usage_provider: str = "",
+        response_model: str = "",
+    ) -> str:
+        """Resolve LiteLLM router aliases before persisting diagnostics."""
+        normalized_backend = str(backend or "").strip().lower()
+        normalized_model = str(model or "").strip()
+        normalized_usage_provider = str(usage_provider or "").strip()
+        normalized_response_model = str(response_model or "").strip()
+        normalized_provider = str(provider or "").strip()
+        resolved_route_provider = ""
+        if normalized_backend == "litellm" and normalized_model:
+            resolved_route_model, resolved_route_provider = resolved_model_provider_identity(
+                normalized_model,
+                getattr(self.config, "llm_model_list", None) or [],
+            )
+            normalized_route = str(resolved_route_model or normalized_model).strip().lower()
+            if normalized_route.startswith("openai/~") or "openrouter" in normalized_route:
+                resolved_route_provider = "openrouter"
+        resolved_response_provider = ""
+        if normalized_response_model:
+            resolved_response_provider = self._resolve_configured_response_provider(
+                normalized_model,
+                normalized_response_model,
+                getattr(self.config, "llm_model_list", None) or [],
+            )
+            if resolved_response_provider == "openrouter":
+                return resolved_response_provider
+        if normalized_usage_provider:
+            return normalized_usage_provider
+        if normalized_response_model:
+            if resolved_response_provider:
+                return resolved_response_provider
+            if resolved_route_provider == "openrouter":
+                return resolved_route_provider
+            _wire_model, resolved_provider = resolved_model_provider_identity(
+                normalized_response_model,
+            )
+            if resolved_provider:
+                return resolved_provider
+        if normalized_backend != "litellm" or not normalized_model:
+            return normalized_provider
+        return resolved_route_provider or normalized_provider or "openai"
+
+    def _resolve_recorded_error_model(
+        self,
+        *,
+        error: Any,
+        fallback_model: str = "",
+    ) -> str:
+        """Preserve route/model diagnostics for LiteLLM configuration failures."""
+        details = getattr(error, "details", None)
+        if isinstance(details, dict):
+            visited: set[int] = set()
+
+            def _find_error_model(payload: Dict[str, Any]) -> str:
+                payload_id = id(payload)
+                if payload_id in visited:
+                    return ""
+                visited.add(payload_id)
+                for key in ("last_model", "route_name"):
+                    candidate = str(payload.get(key) or "").strip()
+                    if candidate:
+                        return candidate
+                fallback_error = payload.get("fallback_error")
+                if isinstance(fallback_error, dict):
+                    nested_details = fallback_error.get("details")
+                    if isinstance(nested_details, dict):
+                        candidate = _find_error_model(nested_details)
+                        if candidate:
+                            return candidate
+                    return _find_error_model(fallback_error)
+                return ""
+
+            candidate = _find_error_model(details)
+            if candidate:
+                return candidate
+        backend = str(getattr(error, "backend", "") or "").strip()
+        configured_model = str(getattr(self.config, "litellm_model", "") or "").strip()
+        normalized_fallback_model = str(fallback_model or "").strip()
+        if backend == "litellm":
+            return normalized_fallback_model or configured_model or backend
+        return normalized_fallback_model or backend
 
     def _get_output_language(self) -> str:
         """Return the truthful report language (zh/en/ko) for payload and directives."""
@@ -171,6 +433,8 @@ class MarketAnalyzer:
 
     def _get_market_scope_name(self, review_language: str | None = None) -> str:
         review_language = review_language or self._get_review_language()
+        if self.region == "au":
+            return "Australian ASX market" if review_language == "en" else "澳大利亚 ASX 市场"
         if self.region == "us":
             return "US market" if review_language == "en" else "美股市场"
         if self.region == "hk":
@@ -179,12 +443,16 @@ class MarketAnalyzer:
             return "Japan market" if review_language == "en" else "日本市场"
         if self.region == "kr":
             return "Korea market" if review_language == "en" else "韩国市场"
+        if self.region == "tw":
+            return "Taiwan market" if review_language == "en" else "台股市场"
         if review_language == "en":
             return "A-share market"
         return "A股市场"
 
     def _get_turnover_unit_label(self) -> str:
         """Return the turnover unit label for the current market/language."""
+        if self.region == "au":
+            return "AUD bn" if self._get_review_language() == "en" else "十亿澳元"
         if self.region == "us":
             return "USD bn" if self._get_review_language() == "en" else "十亿美元"
         if self.region == "hk":
@@ -193,13 +461,15 @@ class MarketAnalyzer:
             return "JPY bn" if self._get_review_language() == "en" else "十亿日元"
         if self.region == "kr":
             return "KRW bn" if self._get_review_language() == "en" else "十亿韩元"
+        if self.region == "tw":
+            return "TWD bn" if self._get_review_language() == "en" else "十亿新台币"
         return "CNY 100m" if self._get_review_language() == "en" else "亿"
 
     def _format_turnover_value(self, amount_raw: float) -> str:
         """Format raw turnover according to market-specific units."""
         if amount_raw == 0.0:
             return "N/A"
-        if self.region in ("us", "hk", "jp", "kr"):
+        if self.region in ("us", "hk", "jp", "kr", "tw", "au"):
             return f"{amount_raw / 1e9:.2f}"
         if amount_raw > 1e6:
             return f"{amount_raw / 1e8:.0f}"
@@ -220,13 +490,21 @@ class MarketAnalyzer:
                 "hk": "HK Market Recap",
                 "jp": "Japan Market Recap",
                 "kr": "Korea Market Recap",
+                "tw": "Taiwan Market Recap",
+                "au": "Australian ASX Market Recap",
             }
             market_name = market_names.get(self.region, "A-share Market Recap")
             return f"## {date} {market_name}"
+        if self.region == "au":
+            return f"## {date} 澳股 ASX 大盘复盘"
+        if self.region == "tw":
+            return f"## {date} 台股大盘复盘"
         return f"## {date} 大盘复盘"
 
     def _get_index_hint(self) -> str:
         if self._get_review_language() == "en":
+            if self.region == "au":
+                return "Analyze S&P/ASX 200 and All Ordinaries with dated Sydney-session evidence; disclose missing data."
             if self.region == "us":
                 return "Analyze the key moves in the S&P 500, Nasdaq, Dow, and other major indices."
             if self.region == "hk":
@@ -235,10 +513,29 @@ class MarketAnalyzer:
                 return "Analyze the key moves in the Nikkei 225, TOPIX, and other major Japanese indices."
             if self.region == "kr":
                 return "Analyze the key moves in the KOSPI, KOSDAQ, and other major Korean indices."
+            if self.region == "tw":
+                return "Analyze TAIEX and the TPEx index; disclose missing indices without inferring their moves."
             return "Analyze the price action in the SSE, SZSE, ChiNext, and other major indices."
         return self.profile.prompt_index_hint
 
     def _get_strategy_prompt_block(self) -> str:
+        if self.region == "tw" and self._get_review_language() == "en":
+            return """## Strategy Blueprint: Taiwan Index and News Recap
+Assess Taiwan market risk from available TAIEX/TPEx index data and verified news.
+
+### Strategy Principles
+- Check index coverage before comparing TAIEX and TPEx direction.
+- Distinguish semiconductor heavyweight signals from smaller-company themes.
+- Do not invent institutional flows, breadth, aggregate turnover, or sector rankings.
+
+### Analysis Dimensions
+- Index Structure: assess trend and divergence only for indices with available data.
+- News Catalysts: examine sourced semiconductor, export-chain, and global technology news.
+
+### Action Framework
+- Risk-on: available indices and news align; state data limitations.
+- Neutral: indices diverge or coverage is incomplete; wait for confirmation.
+- Risk-off: indices weaken or external risk rises; prioritize drawdown control."""
         if self.region == "hk" and self._get_review_language() == "en":
             return """## Strategy Blueprint: Hong Kong Market Regime Strategy
 Focus on HSI trend, southbound flow dynamics, and sector rotation to define next-session risk posture.
@@ -369,6 +666,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
     def _get_strategy_markdown_block(self, review_language: str | None = None) -> str:
         review_language = review_language or self._get_review_language()
+        if self.region == "tw" and review_language == "en":
+            return """### 6. Strategy Framework
+- **Index Structure**: Assess TAIEX/TPEx direction using available data; disclose missing coverage.
+- **News Catalysts**: Follow verified semiconductor, export-chain, and global technology news.
+- **Data Limits**: No market breadth, institutional flows, aggregate turnover, or sector rankings.
+"""
         if self.region == "hk" and review_language == "en":
             return """### 6. Strategy Framework
 - **Trend Regime**: Classify the market as momentum, range, or risk-off based on HSI/HSTECH/HSCEI alignment.
@@ -421,25 +724,72 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
         return mapping[mood_key]
 
-    def get_market_overview(self) -> MarketOverview:
+    def _emit_progress(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]],
+        progress: int,
+        message: str,
+    ) -> None:
+        """Emit stage progress fail-open so callback errors never break market review."""
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(int(progress), str(message))
+        except Exception as exc:
+            logger.debug(
+                "[Market] %s action=progress_callback status=failed error=%s",
+                self._log_context(),
+                exc,
+            )
+
+    def _stage_progress_message(self, stage: str) -> str:
+        """Return a localized stage progress message matching the review language."""
+        if self._get_review_language() == "en":
+            messages = {
+                "indices": "Fetching major market indices...",
+                "market_stats": "Fetching market breadth and turnover stats...",
+                "sector_rankings": "Fetching sector and theme rankings...",
+                "news": "Searching market news and catalysts...",
+                "llm_generate": "Generating market review via LLM (waiting for model response)...",
+                "finalize": "Finalizing structured market review report...",
+            }
+        else:
+            messages = {
+                "indices": "正在获取主要指数行情...",
+                "market_stats": "正在获取市场涨跌与成交额统计...",
+                "sector_rankings": "正在获取行业板块与概念题材榜...",
+                "news": "正在检索市场资讯与热点新闻...",
+                "llm_generate": "正在调用大模型生成复盘报告（等待模型响应）...",
+                "finalize": "正在整理结构化复盘报告...",
+            }
+        return messages.get(stage, "")
+
+    def get_market_overview(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketOverview:
         """
         获取市场概览数据
         
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        today = datetime.now().strftime('%Y-%m-%d')
+        now = get_market_now(self.region) if self.region in {"tw", "au"} else datetime.now()
+        today = now.strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
+        self._emit_progress(progress_callback, 20, self._stage_progress_message("indices"))
         overview.indices = self._get_main_indices()
 
         # 2. 获取涨跌统计（A 股有，美股无等效数据）
         if self.profile.has_market_stats:
+            self._emit_progress(progress_callback, 30, self._stage_progress_message("market_stats"))
             self._get_market_statistics(overview)
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
+            self._emit_progress(progress_callback, 45, self._stage_progress_message("sector_rankings"))
             self._get_sector_rankings(overview)
             self._get_concept_rankings(overview)
         
@@ -454,7 +804,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         indices = []
 
         try:
-            logger.info("[大盘] %s action=get_main_indices status=start", self._log_context())
+            logger.info("[Market] %s action=get_main_indices status=start", self._log_context())
 
             # 使用 DataFetcherManager 获取指数行情（按 region 切换）
             data_list = self.data_manager.get_main_indices(region=self.region)
@@ -478,23 +828,23 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     indices.append(index)
 
             if not indices:
-                logger.warning("[大盘] %s action=get_main_indices status=empty", self._log_context())
+                logger.warning("[Market] %s action=get_main_indices status=empty", self._log_context())
             else:
                 logger.info(
-                    "[大盘] %s action=get_main_indices status=success count=%d",
+                    "[Market] %s action=get_main_indices status=success count=%d",
                     self._log_context(),
                     len(indices),
                 )
 
         except Exception as e:
-            logger.error("[大盘] %s action=get_main_indices status=failed error=%s", self._log_context(), e)
+            logger.error("[Market] %s action=get_main_indices status=failed error=%s", self._log_context(), e)
 
         return indices
 
     def _get_market_statistics(self, overview: MarketOverview):
         """获取市场涨跌统计"""
         try:
-            logger.info("[大盘] %s action=get_market_stats status=start", self._log_context())
+            logger.info("[Market] %s action=get_market_stats status=start", self._log_context())
 
             stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}")
 
@@ -505,10 +855,14 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.limit_up_count = stats.get('limit_up_count', 0)
                 overview.limit_down_count = stats.get('limit_down_count', 0)
                 overview.total_amount = stats.get('total_amount', 0.0)
+                overview.market_stats_received = True
 
+                coverage = stats.get("coverage")
+                if coverage:
+                    overview.tencent_stats_coverage = (coverage["received"], coverage["expected"])
                 logger.info(
-                    "[大盘] %s action=get_market_stats status=success up=%s down=%s flat=%s "
-                    "limit_up=%s limit_down=%s amount=%.0f亿",
+                    "[Market] %s action=get_market_stats status=success up=%s down=%s flat=%s "
+                    "limit_up=%s limit_down=%s amount=%.0f(100M)",
                     self._log_context(),
                     overview.up_count,
                     overview.down_count,
@@ -518,56 +872,59 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     overview.total_amount,
                 )
             else:
-                logger.warning("[大盘] %s action=get_market_stats status=empty", self._log_context())
+                logger.warning("[Market] %s action=get_market_stats status=empty", self._log_context())
 
         except Exception as e:
-            logger.error("[大盘] %s action=get_market_stats status=failed error=%s", self._log_context(), e)
+            logger.error("[Market] %s action=get_market_stats status=failed error=%s", self._log_context(), e)
 
     def _get_sector_rankings(self, overview: MarketOverview):
         """获取板块涨跌榜"""
         try:
-            logger.info("[大盘] %s action=get_sector_rankings status=start", self._log_context())
+            logger.info("[Market] %s action=get_sector_rankings status=start", self._log_context())
 
             top_sectors, bottom_sectors = self.data_manager.get_sector_rankings(5)
 
             if top_sectors or bottom_sectors:
-                overview.top_sectors = top_sectors
-                overview.bottom_sectors = bottom_sectors
+                overview.top_sectors = [row for row in top_sectors if row["change_pct"] > 0]
+                overview.bottom_sectors = [row for row in bottom_sectors if row["change_pct"] < 0]
 
                 logger.info(
-                    "[大盘] %s action=get_sector_rankings status=success top=%s bottom=%s",
+                    "[Market] %s action=get_sector_rankings status=success top=%s bottom=%s",
                     self._log_context(),
                     [s['name'] for s in overview.top_sectors],
                     [s['name'] for s in overview.bottom_sectors],
                 )
             else:
-                logger.warning("[大盘] %s action=get_sector_rankings status=empty", self._log_context())
+                logger.warning("[Market] %s action=get_sector_rankings status=empty", self._log_context())
 
         except Exception as e:
-            logger.error("[大盘] %s action=get_sector_rankings status=failed error=%s", self._log_context(), e)
+            logger.error("[Market] %s action=get_sector_rankings status=failed error=%s", self._log_context(), e)
 
     def _get_concept_rankings(self, overview: MarketOverview):
         """获取概念/题材涨跌榜（fail-open）。"""
         try:
-            logger.info("[大盘] %s action=get_concept_rankings status=start", self._log_context())
+            logger.info("[Market] %s action=get_concept_rankings status=start", self._log_context())
 
-            top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(5)
+            limit = 5
+            top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(limit, specific_themes=True)
+            if not top_concepts and not bottom_concepts:
+                top_concepts, bottom_concepts = self.data_manager.get_board_movers_sample_rankings(limit)
 
             if top_concepts or bottom_concepts:
                 overview.top_concepts = top_concepts
                 overview.bottom_concepts = bottom_concepts
 
                 logger.info(
-                    "[大盘] %s action=get_concept_rankings status=success top=%s bottom=%s",
+                    "[Market] %s action=get_concept_rankings status=success top=%s bottom=%s",
                     self._log_context(),
                     [s.get('name') for s in overview.top_concepts],
                     [s.get('name') for s in overview.bottom_concepts],
                 )
             else:
-                logger.warning("[大盘] %s action=get_concept_rankings status=empty", self._log_context())
+                logger.warning("[Market] %s action=get_concept_rankings status=empty", self._log_context())
 
         except Exception as e:
-            logger.warning("[大盘] %s action=get_concept_rankings status=failed error=%s", self._log_context(), e)
+            logger.warning("[Market] %s action=get_concept_rankings status=failed error=%s", self._log_context(), e)
     
     # def _get_north_flow(self, overview: MarketOverview):
     #     """获取北向资金流入"""
@@ -599,7 +956,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         """
         if not self.search_service:
             logger.warning(
-                "[大盘] %s action=search_market_news status=skipped reason=no_search_service",
+                "[Market] %s action=search_market_news status=skipped reason=no_search_service",
                 self._log_context(),
             )
             return []
@@ -615,10 +972,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "hk": "港股市场" if review_language == "zh" else "HK market",
             "jp": "日本股市" if review_language == "zh" else "Japan stock market",
             "kr": "韩国股市" if review_language == "zh" else "Korea stock market",
+            "tw": "台股市场" if review_language == "zh" else "Taiwan stock market",
+            "au": "澳大利亚 ASX 市场" if review_language == "zh" else "Australian ASX stock market",
         }
         
         try:
-            logger.info("[大盘] %s action=search_market_news status=start", self._log_context())
+            logger.info("[Market] %s action=search_market_news status=start", self._log_context())
             
             # 根据 region 设置搜索上下文名称，避免美股搜索被解读为 A 股语境
             market_name = market_names.get(self.region, "大盘")
@@ -632,23 +991,28 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 if response and response.results:
                     all_news.extend(response.results)
                     logger.info(
-                        "[大盘] %s action=search_market_news status=query_success count=%d",
+                        "[Market] %s action=search_market_news status=query_success count=%d",
                         self._log_context(),
                         len(response.results),
                     )
             
             logger.info(
-                "[大盘] %s action=search_market_news status=success count=%d",
+                "[Market] %s action=search_market_news status=success count=%d",
                 self._log_context(),
                 len(all_news),
             )
             
         except Exception as e:
-            logger.error("[大盘] %s action=search_market_news status=failed error=%s", self._log_context(), e)
+            logger.error("[Market] %s action=search_market_news status=failed error=%s", self._log_context(), e)
         
         return all_news
     
-    def generate_market_review(self, overview: MarketOverview, news: List) -> str:
+    def generate_market_review(
+        self,
+        overview: MarketOverview,
+        news: List,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> str:
         """
         使用大模型生成大盘复盘报告
         
@@ -662,46 +1026,99 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         backend_error = self._get_analyzer_generation_backend_config_error()
         if backend_error is not None:
             logger.error(
-                "[大盘] %s action=generate_review status=failed error_type=%s error=%s",
+                "[Market] %s action=generate_review status=failed error_type=%s error=%s",
                 self._log_context(),
                 type(backend_error).__name__,
                 backend_error,
             )
             record_llm_run(
                 success=False,
-                provider="litellm",
-                model=getattr(self.config, "litellm_model", None),
+                provider=backend_error.provider or backend_error.backend,
+                model=self._resolve_recorded_error_model(error=backend_error),
                 call_type="market_review",
                 error_type=type(backend_error).__name__,
                 error_message=backend_error,
             )
             raise backend_error
 
+        transport_cfg_err = (
+            getattr(self.analyzer, "_transport_config_error", None)
+            if self.analyzer is not None
+            else None
+        )
+        if transport_cfg_err is not None and not self.analyzer.is_available():
+            provider, model = self._get_analyzer_generation_backend_identity()
+            err_code = getattr(transport_cfg_err, "error_code", None) or "native_config_error"
+            record_llm_run(
+                success=False,
+                provider=provider,
+                model=model,
+                call_type="market_review",
+                error_type="NativeConfigError",
+                error_message=f"{err_code}: {transport_cfg_err}",
+            )
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
+                self._log_context(),
+                err_code,
+                transport_cfg_err,
+            )
+            return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+
         if not self.analyzer or not self.analyzer.is_available():
             logger.warning(
-                "[大盘] %s action=generate_review status=fallback_template reason=no_analyzer",
+                "[Market] %s action=generate_review status=fallback_template reason=no_analyzer",
                 self._log_context(),
             )
-            return self._generate_template_review(overview, news)
+            return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
 
         # 构建 Prompt
         prompt = self._build_review_prompt(overview, news)
 
-        logger.info("[大盘] %s action=generate_review status=start", self._log_context())
-        # Use the public generate_text() entry point - never access private analyzer attributes.
+        self._emit_progress(progress_callback, 70, self._stage_progress_message("llm_generate"))
+        logger.info("[Market] %s action=generate_review status=start", self._log_context())
+        # Use public analyzer APIs so diagnostics reflect the actual execution backend.
         llm_started_at = time.perf_counter()
+        provider, model = self._get_analyzer_generation_backend_identity()
         try:
             record_llm_run_started(
-                provider="litellm",
-                model=getattr(self.config, "litellm_model", None),
+                provider=provider,
+                model=model,
                 call_type="market_review",
             )
-            review = self.analyzer.generate_text(prompt, max_tokens=8192, temperature=0.7)
+            generation_result = self._generate_market_review_with_metadata(
+                prompt,
+                provider=provider,
+                model=model,
+            )
+            review = generation_result.text if generation_result else None
+            generation_diagnostics = (
+                getattr(generation_result, "diagnostics", None) if generation_result is not None else None
+            )
+            if generation_result is not None:
+                model = generation_result.model or model
+                usage_payload = getattr(generation_result, "usage", None)
+                provider = self._resolve_recorded_provider(
+                    provider=generation_result.provider or generation_result.backend or provider,
+                    model=model,
+                    backend=generation_result.backend or "",
+                    usage_provider=(
+                        usage_payload.get("provider") if isinstance(usage_payload, dict) else ""
+                    ),
+                    response_model=(
+                        usage_payload.get("response_model") if isinstance(usage_payload, dict) else ""
+                    ),
+                )
         except Exception as exc:
+            error_provider = getattr(exc, "provider", None) or getattr(exc, "backend", None) or provider
+            error_model = self._resolve_recorded_error_model(
+                error=exc,
+                fallback_model=model,
+            )
             record_llm_run(
                 success=False,
-                provider="litellm",
-                model=getattr(self.config, "litellm_model", None),
+                provider=error_provider,
+                model=error_model,
                 call_type="market_review",
                 duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
                 error_type=type(exc).__name__,
@@ -709,30 +1126,99 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             raise
 
+        diag_reason = (
+            generation_diagnostics.get("reason")
+            if isinstance(generation_diagnostics, dict)
+            else None
+        )
+        failed_all_models = diag_reason == "all_models_failed"
+        is_native_config_err = diag_reason in {
+            "unsupported_provider_requires_gateway",
+            "vertex_auth_dependency_missing",
+            "missing_vertex_project",
+            "unsupported_vertex_model",
+            "unsupported_text_completions",
+            "conflicting_api_version",
+            "missing_api_base",
+            "invalid_deployment_param",
+        }
+        if review:
+            recorded_error_type = None
+            recorded_error_message: Any = None
+        elif is_native_config_err:
+            recorded_error_type = "NativeConfigError"
+            diag_msg = (
+                str(generation_diagnostics.get("message") or "").strip()
+                if isinstance(generation_diagnostics, dict)
+                else ""
+            )
+            recorded_error_message = f"{diag_reason}: {diag_msg}" if diag_msg else str(diag_reason)
+        elif failed_all_models:
+            recorded_error_type = "AllModelsFailed"
+            recorded_error_message = generation_diagnostics
+        else:
+            recorded_error_type = "EmptyResponse"
+            recorded_error_message = "empty market review response"
         record_llm_run(
             success=bool(review),
-            provider="litellm",
-            model=getattr(self.config, "litellm_model", None),
+            provider=provider,
+            model=model,
             call_type="market_review",
             duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
-            error_type=None if review else "EmptyResponse",
-            error_message=None if review else "empty market review response",
+            error_type=recorded_error_type,
+            error_message=recorded_error_message,
         )
 
         if review:
             logger.info(
-                "[大盘] %s action=generate_review status=success length=%d",
+                "[Market] %s action=generate_review status=success length=%d",
                 self._log_context(),
                 len(review),
             )
             # Inject structured data tables into LLM prose sections
-            return self._inject_data_into_review(review, overview, news)
+            return self._with_tw_index_coverage(self._inject_data_into_review(review, overview, news), overview)
 
-        logger.warning(
-            "[大盘] %s action=generate_review status=fallback_template reason=empty_llm_response",
-            self._log_context(),
-        )
-        return self._generate_template_review(overview, news)
+        if is_native_config_err:
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=%s detail=%s",
+                self._log_context(),
+                diag_reason,
+                generation_diagnostics.get("message") if isinstance(generation_diagnostics, dict) else "",
+            )
+        else:
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=empty_llm_response",
+                self._log_context(),
+            )
+        return self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+
+    def _tencent_stats_coverage_note(self, overview: MarketOverview, language: str) -> str:
+        coverage = overview.tencent_stats_coverage
+        if not coverage:
+            return ""
+        received, expected = coverage
+        count = f"{received:,}/{expected:,}"
+        return {
+            "zh": f"市场统计来自腾讯行情，覆盖本地沪深北股票名单中的 {count} 只；统计值仅反映已覆盖标的。",
+            "en": f"Tencent quotes covered {count} stocks on the local mainland roster. Market statistics reflect covered symbols only.",
+            "ko": f"텐센트 시세는 중국 본토 종목 명단 중 {count}개를 포함합니다. 시장 통계는 해당 종목만 반영합니다.",
+        }[language]
+
+    def _tw_index_coverage_lines(self, overview: MarketOverview) -> List[str]:
+        """Keep missing Taiwan index coverage explicit even when an LLM omits it."""
+        if self.region != "tw":
+            return []
+        available = {index.code for index in overview.indices}
+        missing = [code for code in ("TWII", "TWOII") if code not in available]
+        suffix = {"zh": "行情缺失", "en": "data unavailable", "ko": "데이터 없음"}[self._get_output_language()]
+        return [f"- {code}: {suffix}" for code in missing]
+
+    def _with_tw_index_coverage(self, report: str, overview: MarketOverview) -> str:
+        lines = self._tw_index_coverage_lines(overview)
+        if not lines:
+            return report
+        title = _DATA_LIMITS_TITLES[self._get_output_language()]
+        return f"{report.rstrip()}\n\n### {title}\n" + "\n".join(lines) + "\n"
 
     def _get_analyzer_generation_backend_config_error(self) -> Optional[GenerationError]:
         """Return analyzer backend config errors without relying on dynamic mock attributes."""
@@ -752,14 +1238,88 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         error = method()
         return error if isinstance(error, GenerationError) else None
 
+    def _get_configured_generation_backend_identity(self) -> tuple[str, str]:
+        """Best-effort backend identity for legacy analyzers without metadata APIs."""
+        backend_id = str(getattr(self.config, "generation_backend", "") or "").strip().lower()
+        if not backend_id:
+            backend_id = LITELLM_BACKEND_ID
+        if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
+            return backend_id, backend_id
+        return backend_id, str(getattr(self.config, "litellm_model", "") or "")
+
+    def _get_legacy_analyzer_generation_backend_identity(self) -> tuple[str, str]:
+        """Return a neutral identity for injected analyzers that expose no metadata APIs."""
+        return _LEGACY_ANALYZER_BACKEND_ID, _LEGACY_ANALYZER_BACKEND_ID
+
+    def _get_analyzer_generation_backend_identity(self) -> tuple[str, str]:
+        """Use analyzer metadata API when available, otherwise fall back to configured identity."""
+        if self.analyzer is None:
+            return self._get_configured_generation_backend_identity()
+        missing = object()
+        if getattr_static(self.analyzer, "get_generation_backend_identity", missing) is not missing:
+            method = getattr(self.analyzer, "get_generation_backend_identity", None)
+            if callable(method):
+                return method()
+        return self._get_legacy_analyzer_generation_backend_identity()
+
+    def _generate_market_review_with_metadata(
+        self,
+        prompt: str,
+        *,
+        provider: str,
+        model: str,
+    ) -> Optional[GenerationResult]:
+        """Support legacy analyzers that only implement the public generate_text() contract."""
+        if self.analyzer is None:
+            return None
+        missing = object()
+        if getattr_static(self.analyzer, "generate_text_with_metadata", missing) is not missing:
+            method = getattr(self.analyzer, "generate_text_with_metadata", None)
+            if callable(method):
+                return method(
+                    prompt,
+                    max_tokens=8192,
+                    temperature=0.7,
+                )
+
+        if getattr_static(self.analyzer, "generate_text", missing) is missing:
+            raise AttributeError(
+                "analyzer must implement generate_text_with_metadata() or generate_text()"
+            )
+        legacy_method = getattr(self.analyzer, "generate_text", None)
+        if not callable(legacy_method):
+            raise AttributeError(
+                "analyzer must implement generate_text_with_metadata() or generate_text()"
+            )
+        review = legacy_method(
+            prompt,
+            max_tokens=8192,
+            temperature=0.7,
+        )
+        if review is None:
+            return None
+        return GenerationResult(
+            text=review,
+            provider=provider,
+            model=model,
+            backend=provider,
+            usage={},
+        )
+
     def build_market_review_payload(
         self,
         overview: MarketOverview,
         news: List,
         report: str,
         market_light_snapshot: Optional[Dict[str, Any]] = None,
+        llm_structured: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build the structured market-review contract consumed by API, Web, and notifications."""
+        """Build the structured market-review contract consumed by API, Web, and notifications.
+
+        Issue #1584: ``llm_structured`` is the (already extracted) LLM appendix; every
+        enhanced field below is optional and degrades per-field to null/omission so a
+        malformed appendix can never break report generation or old consumers.
+        """
         language = self._get_output_language()
         sections = self._split_report_sections(report)
         title = self._extract_report_title(report) or self._get_review_title(overview.date).lstrip("# ").strip()
@@ -792,6 +1352,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "kind": "market_review",
             "region": self.region,
             "language": language,
+            "color_scheme": getattr(
+                getattr(self, "config", None),
+                "market_review_color_scheme",
+                "green_up",
+            ),
             "title": title,
             "generated_at": datetime.now().isoformat(),
             "date": overview.date,
@@ -824,7 +1389,447 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "turnover_unit": self._get_turnover_unit_label(),
             }
 
+        self._apply_structured_market_review_fields(payload, overview, light, llm_structured)
+
         return payload
+
+    # ------------------------------------------------------------------
+    # Issue #1584: 大盘复盘结构化字段（可选增强）
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _extract_structured_market_review_appendix(
+        cls,
+        text: str,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Split the machine-readable fenced-JSON appendix from the review markdown.
+
+        Fail-open: the original text and ``None`` are returned whenever no valid
+        appendix exists, so old-style reports stay byte-identical.
+        """
+        if not text or "```" not in text:
+            return text, None
+        try:
+            matches = list(_MARKET_REVIEW_FENCE_PATTERN.finditer(text))
+        except Exception:
+            return text, None
+        for match in reversed(matches):
+            data = cls._parse_market_review_json_candidate(match.group("body"))
+            if data is None:
+                continue
+            if not (_MARKET_REVIEW_STRUCTURED_KEYS & set(data.keys())):
+                continue
+            head = text[: match.start()].rstrip()
+            # 剥离紧邻附录、因附录而遗留的分隔线（如 “---”），保持正文自然收尾。
+            head = re.sub(r"\n\s*-{3,}\s*$", "", head).rstrip()
+            # Issue #1584: 仅移除附录 fence 本身，保留其后文本（如数据注入追加的
+            # 兜底板块/概念表），避免剥离附录时把 fence 之后的内容一并截断。
+            tail = text[match.end():].strip()
+            cleaned = f"{head}\n\n{tail}" if tail else head
+            return cleaned, data
+        return text, None
+
+    @staticmethod
+    def _parse_market_review_json_candidate(raw: Any) -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            # RecursionError：超深嵌套附录 JSON 解码超限，按畸形附录 fail-open，
+            # 保留已生成的 Markdown 正文，绝不让附录解析打断复盘主流程。
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _clean_structured_text(value: Any, *, limit: int) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if _MARKET_REVIEW_LONE_SURROGATE_PATTERN.search(text):
+            # 仅剔除未配对的代理码点：成对代理已被 json 解码为正常的非 BMP 字符（如 emoji）。
+            text = _MARKET_REVIEW_LONE_SURROGATE_PATTERN.sub("", text).strip()
+            if not text:
+                return None
+        return text[:limit]
+
+    @classmethod
+    def _index_code_key(cls, value: Any) -> str:
+        """Normalize an index code (internal or a common quote symbol) into a matching key.
+
+        ^N225 / 000001.SH / SZ399001 / ^GSPC all reduce to the key of their internal
+        code (N225 / sh000001 / sz399001 / SPX). Unknown text is returned lowercased.
+        """
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
+        text = text.lstrip("^")  # Yahoo Finance 行情符号前缀
+        head, sep, tail = text.partition(".")
+        if sep and tail.isdigit() and head in _MARKET_REVIEW_INDEX_EXCHANGE_PREFIXES:
+            text = tail  # SH.000001 → 000001
+        elif sep and tail in _MARKET_REVIEW_INDEX_EXCHANGE_SUFFIXES:
+            text = head  # 000001.SH / HSTECH.HK → 000001 / hstech
+        if len(text) == 8 and text[:2] in _MARKET_REVIEW_INDEX_EXCHANGE_PREFIXES and text[2:].isdigit():
+            text = text[2:]  # SH000001 / sz399001 → 000001 / 399001
+        yf_symbol, _ = get_us_index_yf_symbol(text)
+        if yf_symbol:
+            return yf_symbol.lstrip("^").lower()  # SPX / GSPC / DJIA → gspc / gspc / dji
+        return _MARKET_REVIEW_INDEX_SYMBOL_ALIASES.get(text, text)
+
+    @classmethod
+    def _resolve_structured_index_target(
+        cls,
+        annotation: Dict[str, Any],
+        indices: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Find the payload index an LLM index annotation belongs to.
+
+        OR-COR-f4725a90：先按归一化代码匹配（兼容行情符号别名），再按名称回退
+        （精确 → 交叉字段 → 唯一包含）。无法唯一确定时返回 None，绝不猜测挂载。
+        """
+        rows = [idx for idx in indices if isinstance(idx, dict)]
+        by_code = {cls._index_code_key(idx.get("code")): idx for idx in rows}
+        by_name = {str(idx.get("name") or "").strip().lower(): idx for idx in rows}
+
+        code_key = cls._index_code_key(annotation.get("code"))
+        code_match = by_code.get(code_key) if code_key else None
+        raw_code = str(annotation.get("code") or "").strip().lower()
+        name_key = str(annotation.get("name") or "").strip().lower()
+        name_match = by_name.get(name_key) if name_key else None
+        if code_match is not None and name_match is not None and code_match is not name_match:
+            # OR-COR-835dbd99：code 与 name 两个标识各自命中不同行情，标识冲突。
+            # 点评归属不明，遵循“匹配不唯一/冲突时不挂载”，绝不猜测挂到 code 命中的行。
+            return None
+        if code_match is not None:
+            return code_match
+        name_key = str(annotation.get("name") or "").strip().lower()
+        if name_key and name_key in by_name:
+            return by_name[name_key]
+        # 模型偶尔把名称填进 code、或把代码填进 name：交叉再试一次。
+        if raw_code and raw_code in by_name:
+            return by_name[raw_code]
+        if name_key and cls._index_code_key(name_key) in by_code:
+            return by_code[cls._index_code_key(name_key)]
+        # 名称唯一包含才挂载（如“标普500”⊂“标普500指数”）；“上证”同时命中多个指数则放弃。
+        for name_candidate in (name_key, raw_code):
+            if not name_candidate:
+                continue
+            candidates = [
+                idx
+                for idx in rows
+                if (index_name := str(idx.get("name") or "").strip().lower())
+                and (name_candidate in index_name or index_name in name_candidate)
+            ]
+            if len(candidates) == 1:
+                return candidates[0]
+        return None
+
+    def _apply_structured_market_review_fields(
+        self,
+        payload: Dict[str, Any],
+        overview: MarketOverview,
+        light: Optional[Dict[str, Any]],
+        llm_structured: Optional[Dict[str, Any]],
+    ) -> None:
+        """Merge validated structured fragments into the payload (all optional)."""
+        structured = self._normalize_structured_market_review_fields(llm_structured)
+
+        summary = structured.get("summary")
+        if summary is None and isinstance(llm_structured, dict) and isinstance(llm_structured.get("summary"), dict):
+            # Issue #1584: LLM 给出了 summary 但全部字段为 null/非法被归一化丢弃时，
+            # 仍按文档承诺逐字段兜底（temperature 回落到市场亮灯分），而非整体跳过。
+            summary = {
+                "temperature": None,
+                "market_status": None,
+                "position_advice": None,
+                "core_conclusion": None,
+            }
+        if summary is not None:
+            if summary.get("temperature") is None and isinstance(light, dict):
+                light_score = light.get("score")
+                if isinstance(light_score, int) and not isinstance(light_score, bool):
+                    summary["temperature"] = light_score
+            if any(summary.get(key) is not None for key in summary):
+                payload["summary"] = summary
+
+        annotations = structured.get("_index_annotations") or []
+        if annotations and isinstance(payload.get("indices"), list):
+            for annotation in annotations:
+                target = self._resolve_structured_index_target(annotation, payload["indices"])
+                if target is None:
+                    continue
+                if annotation.get("comment"):
+                    target["comment"] = annotation["comment"]
+
+        breadth = payload.get("breadth")
+        if isinstance(breadth, dict):
+            diagnosis = structured.get("divergence_diagnosis") or self._build_divergence_diagnosis(overview)
+            if diagnosis:
+                breadth["divergence_diagnosis"] = diagnosis
+
+        if structured.get("style_rotation"):
+            payload["style_rotation"] = structured["style_rotation"]
+        if structured.get("catalysts"):
+            payload["catalysts"] = structured["catalysts"]
+        if structured.get("next_day_plan"):
+            payload["next_day_plan"] = structured["next_day_plan"]
+        if structured.get("cross_market_note"):
+            payload["cross_market_note"] = structured["cross_market_note"]
+
+    def _normalize_structured_market_review_fields(
+        self,
+        data: Any,
+    ) -> Dict[str, Any]:
+        """Validate LLM appendix fields one by one; drop anything malformed."""
+        if not isinstance(data, dict):
+            return {}
+        normalized: Dict[str, Any] = {}
+        try:
+            summary = self._normalize_structured_summary(data.get("summary"))
+            if summary is not None:
+                normalized["summary"] = summary
+            annotations = self._normalize_structured_index_annotations(data.get("indices"))
+            if annotations:
+                normalized["_index_annotations"] = annotations
+            breadth = data.get("breadth")
+            diagnosis = (
+                self._clean_structured_text(
+                    breadth.get("divergence_diagnosis") if isinstance(breadth, dict) else None,
+                    limit=300,
+                )
+            )
+            if diagnosis:
+                normalized["divergence_diagnosis"] = diagnosis
+            style_rotation = self._normalize_style_rotation(data.get("style_rotation"))
+            if style_rotation is not None:
+                normalized["style_rotation"] = style_rotation
+            catalysts = self._normalize_catalysts(data.get("catalysts"))
+            if catalysts:
+                normalized["catalysts"] = catalysts
+            next_day_plan = self._normalize_next_day_plan(data.get("next_day_plan"))
+            if next_day_plan is not None:
+                normalized["next_day_plan"] = next_day_plan
+            cross_market_note = self._clean_structured_text(data.get("cross_market_note"), limit=400)
+            if cross_market_note:
+                normalized["cross_market_note"] = cross_market_note
+        except Exception as exc:
+            # 单字段解析异常时保留已解析部分，绝不影响复盘主流程。
+            logger.debug("[Market] %s action=normalize_structured_fields status=degraded error=%s", self._log_context(), exc)
+        return normalized
+
+    @classmethod
+    def _normalize_structured_summary(cls, value: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(value, dict):
+            return None
+        temperature = value.get("temperature")
+        if isinstance(temperature, bool):
+            temperature = None
+        elif isinstance(temperature, (int, float, str)):
+            try:
+                temperature = int(round(float(str(temperature).strip())))
+            except (TypeError, ValueError, OverflowError):
+                # "1e309" 等超范围值会让 float/round 抛 OverflowError，
+                # 必须与 TypeError/ValueError 一样按该字段非法降级，
+                # 否则异常冒泡到 _normalize_structured_market_review_fields
+                # 的整包 try，吞掉 market_status/indices 等全部兄弟字段。
+                temperature = None
+        else:
+            temperature = None
+        if temperature is not None and not 0 <= temperature <= 100:
+            temperature = None
+        summary = {
+            "temperature": temperature,
+            "market_status": cls._clean_structured_text(value.get("market_status"), limit=60),
+            "position_advice": cls._clean_structured_text(value.get("position_advice"), limit=60),
+            "core_conclusion": cls._clean_structured_text(value.get("core_conclusion"), limit=200),
+        }
+        if all(item is None for item in summary.values()):
+            return None
+        return summary
+
+    @classmethod
+    def _normalize_structured_index_annotations(cls, value: Any) -> List[Dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        annotations: List[Dict[str, Any]] = []
+        for item in value[:16]:
+            if not isinstance(item, dict):
+                continue
+            code = cls._clean_structured_text(item.get("code"), limit=32)
+            name = cls._clean_structured_text(item.get("name"), limit=60)
+            if not code and not name:
+                continue
+            comment = cls._clean_structured_text(item.get("comment"), limit=160)
+            if comment is None:
+                # OR-COR-91e5bc73：指数行情不含历史收盘价/均线数值，模型回传的 ma_status
+                # 属未验证推断，已从附录契约移除、不再接受；无点评的条目直接丢弃。
+                continue
+            annotations.append({"code": code, "name": name, "comment": comment})
+        return annotations
+
+    @classmethod
+    def _normalize_style_rotation(cls, value: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(value, dict):
+            signal = cls._clean_structured_text(value.get("signal"), limit=60)
+            comment = cls._clean_structured_text(value.get("comment"), limit=300)
+            if signal or comment:
+                return {"signal": signal, "comment": comment}
+            return None
+        comment = cls._clean_structured_text(value, limit=300)
+        if comment:
+            return {"signal": None, "comment": comment}
+        return None
+
+    @classmethod
+    def _normalize_catalysts(cls, value: Any) -> List[Dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        catalysts: List[Dict[str, Any]] = []
+        for item in value[:8]:
+            if not isinstance(item, dict):
+                continue
+            title = cls._clean_structured_text(item.get("title"), limit=120)
+            if not title:
+                continue
+            direction_raw = cls._clean_structured_text(item.get("direction"), limit=20)
+            direction = (
+                _MARKET_REVIEW_CATALYST_DIRECTIONS.get(direction_raw.lower())
+                if direction_raw
+                else None
+            )
+            digested_raw = item.get("digested")
+            digested: Optional[bool] = None
+            if isinstance(digested_raw, bool):
+                digested = digested_raw
+            elif isinstance(digested_raw, (str, int)) and not isinstance(digested_raw, float):
+                digested_text = str(digested_raw).strip().lower()
+                if digested_text in _MARKET_REVIEW_DIGESTED_TRUE:
+                    digested = True
+                elif digested_text in _MARKET_REVIEW_DIGESTED_FALSE:
+                    digested = False
+            catalysts.append({
+                "title": title,
+                "direction": direction,
+                "scope": cls._clean_structured_text(item.get("scope"), limit=80),
+                "persistence": cls._clean_structured_text(item.get("persistence"), limit=40),
+                "digested": digested,
+            })
+        return catalysts
+
+    @classmethod
+    def _normalize_next_day_plan(cls, value: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(value, dict):
+            return None
+        watchlist: List[str] = []
+        raw_watchlist = value.get("watchlist")
+        if isinstance(raw_watchlist, list):
+            for item in raw_watchlist[:8]:
+                text = cls._clean_structured_text(item, limit=80)
+                if text:
+                    watchlist.append(text)
+        plan = {
+            "watchlist": watchlist or None,
+            "position_advice": cls._clean_structured_text(value.get("position_advice"), limit=80),
+            "invalidation": cls._clean_structured_text(value.get("invalidation"), limit=160),
+            "notes": cls._clean_structured_text(value.get("notes"), limit=300),
+        }
+        if all(item is None for item in plan.values()):
+            return None
+        return plan
+
+    def _build_divergence_diagnosis(self, overview: MarketOverview) -> Optional[str]:
+        """Deterministic breadth-vs-index divergence diagnosis (Issue #1584 fallback)."""
+        participation = (overview.up_count or 0) + (overview.down_count or 0)
+        limit_total = (overview.limit_up_count or 0) + (overview.limit_down_count or 0)
+        if participation <= 0 and limit_total <= 0 and not overview.total_amount:
+            return None
+
+        is_en = self._get_output_language() == "en"
+        index_changes = [idx.change_pct for idx in overview.indices if idx.change_pct is not None]
+        avg_change = sum(index_changes) / len(index_changes) if index_changes else None
+        up_ratio = (overview.up_count / participation) if participation else None
+
+        parts: List[str] = []
+        if up_ratio is not None and avg_change is not None:
+            if avg_change >= 0.3 and up_ratio <= 0.45:
+                parts.append(
+                    (
+                        f"major indices averaged {avg_change:+.2f}% but only {up_ratio:.0%} of stocks "
+                        "advanced; index and stock breadth diverge, heavyweight support is evident"
+                    )
+                    if is_en
+                    else (
+                        f"主要指数平均上涨 {avg_change:+.2f}%，但上涨家数占比仅 {up_ratio:.0%}，"
+                        "指数与个股宽度背离，权重护盘特征明显"
+                    )
+                )
+            elif avg_change <= -0.3 and up_ratio >= 0.55:
+                parts.append(
+                    (
+                        f"major indices averaged {avg_change:+.2f}% yet {up_ratio:.0%} of stocks still "
+                        "advanced; stock breadth has not weakened in line with the indices"
+                    )
+                    if is_en
+                    else (
+                        f"主要指数平均下跌 {avg_change:+.2f}%，但上涨家数占比仍有 {up_ratio:.0%}，"
+                        "个股宽度未随指数同步走弱"
+                    )
+                )
+        if not parts and up_ratio is not None:
+            if up_ratio >= 0.6:
+                parts.append(
+                    f"{up_ratio:.0%} of stocks advanced, breadth is expanding"
+                    if is_en
+                    else f"上涨家数占比 {up_ratio:.0%}，市场宽度扩散"
+                )
+            elif up_ratio <= 0.4:
+                parts.append(
+                    f"only {up_ratio:.0%} of stocks advanced, breadth is shrinking"
+                    if is_en
+                    else f"上涨家数占比仅 {up_ratio:.0%}，市场宽度收缩"
+                )
+            elif avg_change is not None and (avg_change >= 0) == (up_ratio >= 0.5):
+                # 只有真正做过指数对比、且指数与个股涨跌方向一致，才允许给出“宽度与指数匹配”的结论。
+                parts.append(
+                    f"{up_ratio:.0%} of stocks advanced, breadth matches the index move"
+                    if is_en
+                    else f"上涨家数占比 {up_ratio:.0%}，宽度与指数表现基本匹配"
+                )
+            elif avg_change is not None:
+                # OR-COR-97335eff：指数与个股涨跌方向相反（如指数下跌但上涨家数过半），
+                # “匹配”定性缺乏依据，仅陈述观测值。
+                parts.append(
+                    f"{up_ratio:.0%} of stocks advanced"
+                    if is_en
+                    else f"上涨家数占比 {up_ratio:.0%}"
+                )
+            else:
+                parts.append(
+                    f"{up_ratio:.0%} of stocks advanced, advancers and decliners are roughly balanced"
+                    if is_en
+                    else f"上涨家数占比 {up_ratio:.0%}，涨跌家数大致均衡"
+                )
+            if avg_change is None:
+                # OR-COR-c81484a4：指数行情全部缺失时没有做过指数对比，任何“宽度与指数匹配”
+                # 的结论都无依据；明确说明仅基于涨跌家数统计、缺少指数对比。
+                parts.append(
+                    "index quotes unavailable, based on advancers/decliners only with no index comparison"
+                    if is_en
+                    else "指数行情缺失，仅基于涨跌家数统计、未与指数表现对比"
+                )
+        if limit_total:
+            parts.append(
+                f"limit-up {overview.limit_up_count} / limit-down {overview.limit_down_count}"
+                if is_en
+                else f"涨停 {overview.limit_up_count} 家、跌停 {overview.limit_down_count} 家"
+            )
+        if overview.total_amount:
+            parts.append(
+                f"turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
+                if is_en
+                else f"成交额 {overview.total_amount:.0f} {self._get_turnover_unit_label()}"
+            )
+        return "；".join(parts) if parts else None
 
     def _supports_market_light(self) -> bool:
         return self.region in MARKET_LIGHT_REGIONS
@@ -954,41 +1959,69 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
     def _build_stats_block(self, overview: MarketOverview) -> str:
         """Build market statistics block."""
-        has_stats = overview.up_count or overview.down_count or overview.total_amount
-        if not has_stats:
+        has_stats = overview.has_market_stats
+        has_market_signal = bool(self._supports_market_light() and (overview.indices or has_stats))
+        if not has_stats and not has_market_signal:
             return ""
+        light = self.build_market_light_snapshot(overview) if has_market_signal else None
         if self._get_review_language() == "en":
-            light = self.build_market_light_snapshot(overview)
-            return "\n".join(
-                [
-                    f"- **Market Signal**: {light['score']}/100 "
-                    f"({light['temperature_label']}, {light['label']})",
-                    f"- **Drivers**: {'; '.join(light['reasons'])}",
-                    f"- **Guidance**: {light['guidance']}",
-                    "",
+            lines = []
+            if isinstance(light, dict):
+                lines.extend(
+                    [
+                        f"- **Market Signal**: {light['score']}/100 "
+                        f"({light['temperature_label']}, {light['label']})",
+                        f"- **Drivers**: {'; '.join(light['reasons'])}",
+                        f"- **Guidance**: {light['guidance']}",
+                    ]
+                )
+            if has_stats:
+                if lines:
+                    lines.append("")
+                lines.append(
                     f"- **Breadth**: Advancers {overview.up_count} / Decliners {overview.down_count} / "
                     f"Flat {overview.flat_count}; "
                     f"Limit-up {overview.limit_up_count} / Limit-down {overview.limit_down_count}; "
-                    f"Turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})",
-                ]
-            )
-        light = self.build_market_light_snapshot(overview)
-        score, label = light["score"], light["temperature_label"]
+                    f"Turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
+                )
+            return "\n".join(lines)
+        lines = []
+        score = light["score"] if isinstance(light, dict) else None
+        label = light["temperature_label"] if isinstance(light, dict) else ""
         participation = overview.up_count + overview.down_count
         up_ratio = overview.up_count / participation if participation else 0.0
         limit_spread = overview.limit_up_count - overview.limit_down_count
-        lines = [
-            f"- **盘面信号**：{score}/100（{label}，{light['label']}）",
-            f"- **信号依据**：{'；'.join(light['reasons'])}",
-            f"- **操作建议**：{light['guidance']}",
-            "",
-            "| 指标 | 数值 | 观察 |",
-            "|------|------|------|",
-            f"| 上涨/下跌/平盘 | {overview.up_count} / {overview.down_count} / {overview.flat_count} | 上涨占比(不含平盘) {up_ratio:.1%} |",
-            f"| 涨停/跌停 | {overview.limit_up_count} / {overview.limit_down_count} | 涨跌停差 {limit_spread:+d} |",
-            f"| 两市成交额 | {overview.total_amount:.0f} 亿 | {self._describe_turnover(overview.total_amount)} |",
-        ]
+        if isinstance(light, dict) and score is not None:
+            lines.extend(
+                [
+                    f"- **盘面信号**：{score}/100（{label}，{light['label']}）",
+                    f"- **信号依据**：{'；'.join(light['reasons'])}",
+                    f"- **操作建议**：{light['guidance']}",
+                ]
+            )
+        if has_stats:
+            if lines:
+                lines.append("")
+            lines.extend(
+                [
+                    "| 指标 | 数值 | 观察 |",
+                    "|------|------|------|",
+                    f"| 上涨/下跌/平盘 | {overview.up_count} / {overview.down_count} / {overview.flat_count} | 上涨占比(不含平盘) {up_ratio:.1%} |",
+                    f"| 涨停/跌停 | {overview.limit_up_count} / {overview.limit_down_count} | 涨跌停差 {limit_spread:+d} |",
+                    f"| 两市成交额 | {overview.total_amount:.0f} 亿 | {self._describe_turnover(overview.total_amount)} |",
+                ]
+            )
         return "\n".join(lines)
+
+    @staticmethod
+    def _get_directional_index_changes(overview: MarketOverview) -> List[float]:
+        """Exclude VIX volatility returns from the directional index average."""
+        return [
+            idx.change_pct
+            for idx in overview.indices
+            if idx.change_pct is not None
+            and str(idx.code or "").strip().upper() not in {"VIX", "^VIX"}
+        ]
 
     def build_market_light_snapshot(self, overview: MarketOverview) -> Dict[str, Any]:
         """Build a deterministic market-light snapshot from structured breadth data."""
@@ -1027,6 +2060,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             }
             reasons = self._build_market_light_reasons_zh(overview, score)
 
+        coverage = overview.tencent_stats_coverage
+        quote_coverage = MarketLightQuoteCoverage(received=coverage[0], expected=coverage[1]) if coverage else None
         snapshot = MarketLightSnapshot(
             region=self.region,
             trade_date=overview.date,
@@ -1038,8 +2073,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             guidance=guidance_map[status],
             dimensions=scores["dimensions"],
             data_quality=str(scores["data_quality"]),
+            quote_coverage=quote_coverage,
         )
-        return snapshot.model_dump()
+        return snapshot.model_dump(exclude_none=True)
 
     def _build_market_light_reasons_zh(self, overview: MarketOverview, score: int) -> List[str]:
         participation = overview.up_count + overview.down_count
@@ -1052,7 +2088,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 reasons.append(f"上涨家数占比 {up_ratio:.0%}，亏钱效应较强")
             else:
                 reasons.append(f"上涨家数占比 {up_ratio:.0%}，市场分化")
-        index_changes = [idx.change_pct for idx in overview.indices if idx.change_pct is not None]
+        index_changes = self._get_directional_index_changes(overview)
         if index_changes:
             avg_change = sum(index_changes) / len(index_changes)
             reasons.append(f"主要指数平均涨跌幅 {avg_change:+.2f}%")
@@ -1075,7 +2111,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 reasons.append(f"advancers ratio {up_ratio:.0%}, downside pressure dominates")
             else:
                 reasons.append(f"advancers ratio {up_ratio:.0%}, breadth is mixed")
-        index_changes = [idx.change_pct for idx in overview.indices if idx.change_pct is not None]
+        index_changes = self._get_directional_index_changes(overview)
         if index_changes:
             avg_change = sum(index_changes) / len(index_changes)
             reasons.append(f"average major-index change {avg_change:+.2f}%")
@@ -1098,7 +2134,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             ]
         else:
             lines = [
-                "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |",
+                f"| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额({self._get_turnover_unit_label() if self.region == 'tw' else '亿'}) |",
                 "|------|------|--------|------|------|------|------|-----------|",
             ]
         for idx in overview.indices:
@@ -1123,6 +2159,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return ""
         lines = []
         language = self._get_review_language()
+        concepts = overview.top_concepts + overview.bottom_concepts
 
         def append_ranking(title: str, name_label: str, rows: List[Dict]) -> None:
             if not rows:
@@ -1139,16 +2176,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     f"| {rank} | {item.get('name', '-')} | {self._format_signed_pct(item.get('change_pct'))} |"
                 )
 
-        if language == "en":
+        if concepts and any(row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE for row in concepts):
+            lines.append(
+                "Source: Eastmoney board-movers sample, ranked by price change."
+                if language == "en" else "口径：东方财富板块异动样本，按涨跌幅排序。"
+            )
+
+        if language == "en" and concepts:
+            append_ranking("#### Leading Themes", "Theme", overview.top_concepts)
+            append_ranking("#### Lagging Themes", "Theme", overview.bottom_concepts)
+        elif concepts:
+            append_ranking("#### 领涨题材 Top 5", "题材", overview.top_concepts)
+            append_ranking("#### 领跌题材 Top 5", "题材", overview.bottom_concepts)
+        elif language == "en":
+            lines.append("Theme rankings unavailable. Industry rankings are shown for reference.")
             append_ranking("#### Leading Industry Sectors", "Sector", overview.top_sectors)
             append_ranking("#### Lagging Industry Sectors", "Sector", overview.bottom_sectors)
-            append_ranking("#### Leading Concept Themes", "Concept", overview.top_concepts)
-            append_ranking("#### Lagging Concept Themes", "Concept", overview.bottom_concepts)
         else:
+            lines.append("暂无题材涨跌数据，以下为行业参考。")
             append_ranking("#### 行业板块领涨 Top 5", "行业板块", overview.top_sectors)
             append_ranking("#### 行业板块领跌 Top 5", "行业板块", overview.bottom_sectors)
-            append_ranking("#### 概念板块领涨 Top 5", "概念板块", overview.top_concepts)
-            append_ranking("#### 概念板块领跌 Top 5", "概念板块", overview.bottom_concepts)
         return "\n".join(lines)
 
     def _build_news_block(self, news: List) -> str:
@@ -1254,8 +2301,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if breadth_available:
             breadth_score = int(overview.up_count / participants * 100)
 
-        index_changes = [idx.change_pct for idx in overview.indices if idx.change_pct is not None]
-        index_available = bool(overview.indices and index_changes)
+        index_changes = self._get_directional_index_changes(overview)
+        index_available = bool(index_changes)
         index_score = 50
         if index_available:
             avg_change = sum(index_changes) / len(index_changes)
@@ -1273,9 +2320,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "limit": {"score": limit_score, "available": limit_available},
         }
 
+        coverage = overview.tencent_stats_coverage
+        incomplete_coverage = coverage is not None and coverage[0] < coverage[1]
         if not index_available:
             data_quality = "unavailable"
-        elif all(dimension["available"] for dimension in dimensions.values()):
+        elif not incomplete_coverage and all(dimension["available"] for dimension in dimensions.values()):
             data_quality = "ok"
         else:
             data_quality = "partial"
@@ -1317,7 +2366,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if review_language == "en":
             if self.profile.has_market_stats and self.profile.has_sector_rankings:
                 return """### 3. Fund Flows
-(Interpret what turnover, participation, and flow signals imply.)
+(Interpret only the provided turnover, participation, and flow signals.)
 
 ### 4. Sector Highlights
 (Distinguish industry-sector moves from concept/theme moves, then analyze drivers and persistence.)
@@ -1358,7 +2407,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 （区分行业板块与概念题材，分析领涨/领跌背后的逻辑、持续性和是否形成主线）
 
 ### 四、资金与情绪
-（解读成交额、涨跌停结构、市场宽度和风险偏好）
+（仅解读已提供的成交额、涨跌停结构、市场宽度和风险偏好数据）
 
 ### 五、消息催化
 （结合近三日新闻，提炼真正影响明日交易的催化或扰动）
@@ -1398,16 +2447,21 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         shell_language_label = "Korean (한국어)" if self._get_output_language() == "ko" else "English"
 
         # 指数行情信息（简洁格式，不用emoji）
+        # OR-COR-f4725a90：括号内附内部代码，供模型在附录 indices[].code 中原样回传。
         indices_text = ""
         for idx in overview.indices:
             direction = "↑" if idx.change_pct > 0 else "↓" if idx.change_pct < 0 else "-"
-            indices_text += f"- {idx.name}: {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)\n"
+            indices_text += f"- {idx.name} ({idx.code}): {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)\n"
         
         # 板块信息
         top_sectors_text = self._format_ranking_summary(overview.top_sectors)
         bottom_sectors_text = self._format_ranking_summary(overview.bottom_sectors)
         top_concepts_text = self._format_ranking_summary(overview.top_concepts)
         bottom_concepts_text = self._format_ranking_summary(overview.bottom_concepts)
+        sampled_themes = any(
+            row.get("source") == BOARD_MOVERS_SAMPLE_SOURCE
+            for row in overview.top_concepts + overview.bottom_concepts
+        )
         
         # 新闻信息 - 支持 SearchResult 对象或字典
         news_text = ""
@@ -1423,12 +2477,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             url_line = f"\n   URL: {url}" if url else ""
             news_text += f"{i}. {title}{meta}\n   {snippet or '-'}{url_line}\n"
         
-        # 按 region 组装市场概况与板块区块（美股/港股/日韩无涨跌家数、板块数据）
+        has_stats = self.profile.has_market_stats and overview.has_market_stats
         stats_block = ""
         sector_block = ""
         data_limits_block = ""
+        source_note = self._tencent_stats_coverage_note(overview, review_language)
         if review_language == "en":
-            if self.profile.has_market_stats:
+            if has_stats:
                 stats_block = f"""## Market Breadth
 - Advancers: {overview.up_count} | Decliners: {overview.down_count} | Flat: {overview.flat_count}
 - Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}
@@ -1436,22 +2491,29 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
             if self.profile.has_sector_rankings:
                 sector_block = f"""## Sector / Theme Performance
+Concept leading: {top_concepts_text if top_concepts_text else "N/A"}
+Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}
 Industry leading: {top_sectors_text if top_sectors_text else "N/A"}
 Industry lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}
-Concept leading: {top_concepts_text if top_concepts_text else "N/A"}
-Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
+Focus on specific themes when available. Use broad industries as context."""
+                if sampled_themes:
+                    sector_block += "\nConcept rows are a board-movers sample, ranked by price change."
 
-            data_limit_lines = []
+            data_limit_lines = self._tw_index_coverage_lines(overview)
             if not self.profile.has_market_stats:
                 data_limit_lines.append(
                     "- Market breadth, aggregate turnover, participation, and fund-flow signals are not available for this market."
                 )
+            elif not has_stats:
+                data_limit_lines.append(f"- {_MARKET_STATS_UNAVAILABLE['en']}")
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- Sector/theme ranking data is not available for this market.")
+            if source_note:
+                data_limit_lines.append(f"- {source_note}")
             if data_limit_lines:
                 data_limits_block = "## Data Limits\n" + "\n".join(data_limit_lines)
         else:
-            if self.profile.has_market_stats:
+            if has_stats:
                 stats_block = f"""## 市场概况
 - 上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | 平盘: {overview.flat_count} 家
 - 涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家
@@ -1459,16 +2521,23 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 
             if self.profile.has_sector_rankings:
                 sector_block = f"""## 板块表现
+概念领涨: {top_concepts_text if top_concepts_text else "暂无数据"}
+概念领跌: {bottom_concepts_text if bottom_concepts_text else "暂无数据"}
 行业领涨: {top_sectors_text if top_sectors_text else "暂无数据"}
 行业领跌: {bottom_sectors_text if bottom_sectors_text else "暂无数据"}
-概念领涨: {top_concepts_text if top_concepts_text else "暂无数据"}
-概念领跌: {bottom_concepts_text if bottom_concepts_text else "暂无数据"}"""
+优先分析有行情支持的具体题材，宽泛行业仅作背景参考。"""
+                if sampled_themes:
+                    sector_block += "\n题材涨跌来自板块异动样本，按涨跌幅排序。"
 
-            data_limit_lines = []
+            data_limit_lines = self._tw_index_coverage_lines(overview)
             if not self.profile.has_market_stats:
                 data_limit_lines.append("- 该市场暂无涨跌家数、涨跌停、成交额汇总、参与度或资金流信号。")
+            elif not has_stats:
+                data_limit_lines.append(f"- {_MARKET_STATS_UNAVAILABLE['zh']}")
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- 该市场暂无行业板块/概念题材涨跌榜。")
+            if source_note:
+                data_limit_lines.append(f"- {source_note}")
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
 
@@ -1492,7 +2561,7 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             )
             market_summary_hint = (
                 "2-3 sentences summarizing overall market tone, index moves, and liquidity."
-                if self.profile.has_market_stats
+                if has_stats
                 else "2-3 sentences summarizing overall market tone, index moves, and available news context."
             )
         else:
@@ -1505,14 +2574,14 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             )
             market_summary_hint = (
                 "2-3句话概括指数、涨跌家数、成交额和情绪温度，明确“强势/偏暖/震荡/偏弱”判断"
-                if self.profile.has_market_stats
+                if has_stats
                 else "2-3句话概括指数表现、新闻线索和整体风险状态，不要补写未提供的市场宽度或资金流数据"
             )
 
         output_template_sections = self._build_output_template_sections(review_language)
         zh_market_scope_name = self._get_market_scope_name("zh")
         zh_report_title = f"{overview.date} 大盘复盘"
-        if self.region in ("jp", "kr"):
+        if self.region in ("jp", "kr", "tw", "au"):
             zh_report_title = f"{overview.date} {zh_market_scope_name}大盘复盘"
         workflow_hint = (
             "报告要像交易员盘后工作台：先给结论，再按数据表、主线、催化、计划展开"
@@ -1520,14 +2589,17 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             else "报告要像交易员盘后工作台：先给结论，再按指数、新闻催化和计划展开"
         )
 
+        # A 股场景使用中文提示语
+        appendix_spec = (
+            _MARKET_REVIEW_APPENDIX_SPEC_EN if review_language == "en" else _MARKET_REVIEW_APPENDIX_SPEC_ZH
+        )
         if review_language == "en":
             report_title = self._get_review_title(overview.date).removeprefix("## ").strip()
             return f"""You are a professional {self._get_market_scope_name('en')} analyst. Please produce a concise market recap report based on the data below.
 
 [Requirements]
-- Output pure Markdown only
-- No JSON
-- No code blocks
+- The report body must be pure Markdown only
+- No JSON and no code blocks in the body; the single exception is the structured data appendix (fenced ```json block) required at the very end
 - Use emoji sparingly in headings (at most one per heading)
 - The entire fixed shell, headings, guidance, and conclusion must be in {shell_language_label}
 {data_boundary_requirement}
@@ -1569,6 +2641,8 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 
 {output_template_sections}
 
+{appendix_spec}
+
 ---
 
 Output the report content directly, no extra commentary.
@@ -1578,9 +2652,8 @@ Output the report content directly, no extra commentary.
         return f"""你是一位专业的{self._get_market_scope_name('zh')}分析师，请根据以下数据生成一份结构化的{self._get_market_scope_name('zh')}大盘复盘报告。
 
 【重要】输出要求：
-- 必须输出纯 Markdown 文本格式
-- 禁止输出 JSON 格式
-- 禁止输出代码块
+- 正文必须输出纯 Markdown 文本格式
+- 正文禁止输出 JSON、禁止输出代码块；唯一例外是报告末尾按要求输出的【结构化数据附录】JSON 代码块
 - emoji 仅在标题处少量使用（每个标题最多1个）
 - {workflow_hint}
 - 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
@@ -1625,6 +2698,8 @@ Output the report content directly, no extra commentary.
 
 {output_template_sections}
 
+{appendix_spec}
+
 ---
 
 请直接输出复盘报告内容，不要输出其他说明文字。
@@ -1654,49 +2729,41 @@ Output the report content directly, no extra commentary.
                 market_mood = self._get_market_mood_text("mild_down", template_language)
             else:
                 market_mood = self._get_market_mood_text("strong_down", template_language)
+        elif self.region in {"tw", "au"}:
+            market_mood = "insufficient index data" if template_language == "en" else "指数数据不足"
         else:
             market_mood = self._get_market_mood_text("range", template_language)
         
         # 指数行情（简洁格式）
         indices_text = ""
         for idx in overview.indices[:4]:
-            direction = "↑" if idx.change_pct > 0 else "↓" if idx.change_pct < 0 else "-"
-            indices_text += f"- **{idx.name}**: {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)\n"
+            marker = self._get_index_change_arrow(idx.change_pct)
+            indices_text += f"- **{idx.name}**: {idx.current:.2f} ({marker} {idx.change_pct:+.2f}%)\n"
         
-        # 板块信息
-        separator = ", " if template_language == "en" else "、"
-        top_text = separator.join([s['name'] for s in overview.top_sectors[:3]])
-        bottom_text = separator.join([s['name'] for s in overview.bottom_sectors[:3]])
-        top_concept_text = separator.join([s['name'] for s in overview.top_concepts[:3]])
-        bottom_concept_text = separator.join([s['name'] for s in overview.bottom_concepts[:3]])
+        sector_block = self._build_sector_block(overview) if self.profile.has_sector_rankings else ""
 
         if template_language == "en":
             stats_section = ""
-            if self.profile.has_market_stats:
-                stats_section = f"""
+            if self._supports_market_light() or self.profile.has_market_stats:
+                stats_block = self._build_stats_block(overview)
+                if stats_block:
+                    stats_section = f"""
 ### 3. Breadth & Liquidity
-| Metric | Value |
-|--------|-------|
-| Advancers | {overview.up_count} |
-| Decliners | {overview.down_count} |
-| Limit-up | {overview.limit_up_count} |
-| Limit-down | {overview.limit_down_count} |
-| Turnover ({self._get_turnover_unit_label()}) | {overview.total_amount:.0f} |
+{stats_block}
 """
             sector_section = ""
-            if self.profile.has_sector_rankings and (top_text or bottom_text or top_concept_text or bottom_concept_text):
+            if sector_block:
                 sector_section = f"""
 ### 4. Sector / Theme Highlights
-- **Industry Leaders**: {top_text or "N/A"}
-- **Industry Laggards**: {bottom_text or "N/A"}
-- **Concept Leaders**: {top_concept_text or "N/A"}
-- **Concept Laggards**: {bottom_concept_text or "N/A"}
+{sector_block}
 """
             market_names = {
                 "us": "US Market Recap",
                 "hk": "HK Market Recap",
                 "jp": "Japan Market Recap",
                 "kr": "Korea Market Recap",
+                "tw": "Taiwan Market Recap",
+                "au": "Australian ASX Market Recap",
             }
             market_name = market_names.get(self.region, "A-share Market Recap")
             report = f"""## {overview.date} {market_name}
@@ -1718,14 +2785,18 @@ Market conditions can change quickly. The data above is for reference only and d
 """
             return report
 
-        market_labels = {"cn": "A股", "us": "美股", "hk": "港股", "jp": "日股", "kr": "韩股"}
+        market_labels = {"cn": "A股", "us": "美股", "hk": "港股", "jp": "日股", "kr": "韩股", "tw": "台股", "au": "澳股"}
         market_label = market_labels.get(self.region, "A股")
-        dashboard_block = self._build_stats_block(overview) if self.profile.has_market_stats else ""
+        dashboard_block = (
+            self._build_stats_block(overview)
+            if self._supports_market_light() or self.profile.has_market_stats
+            else ""
+        )
         indices_block = self._build_indices_block(overview)
-        sector_block = self._build_sector_block(overview) if self.profile.has_sector_rankings else ""
+        has_stats = self.profile.has_market_stats and overview.has_market_stats
         summary_focus = (
             "指数承接、成交额变化和板块持续性"
-            if self.profile.has_market_stats and self.profile.has_sector_rankings
+            if has_stats and self.profile.has_sector_rankings
             else "指数承接、消息催化和整体风险状态"
         )
         market_summary_block = (
@@ -1750,10 +2821,10 @@ Market conditions can change quickly. The data above is for reference only and d
 ### 四、资金与情绪
 - 结合成交额和涨跌家数看，当前更适合等待确认，避免仅凭单一热点追高。
 """
-            if self.profile.has_market_stats
+            if has_stats
             else ""
         )
-        return f"""## {overview.date} 大盘复盘
+        return f"""{self._get_review_title(overview.date)}
 
 > 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。
 
@@ -1777,28 +2848,66 @@ Market conditions can change quickly. The data above is for reference only and d
 *复盘时间: {datetime.now().strftime('%H:%M')}*
 """
     
-    def _run_daily_review_parts(self) -> MarketLightReviewResult:
+    def _run_daily_review_parts(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketLightReviewResult:
         """Run market review once and keep report/snapshot on the same overview."""
-        logger.info("========== 开始大盘复盘分析 ==========")
+        logger.info("========== Starting Market Review Analysis ==========")
 
         # 1. 获取市场概览
-        overview = self.get_market_overview()
+        if progress_callback is not None:
+            overview = self.get_market_overview(progress_callback=progress_callback)
+        else:
+            overview = self.get_market_overview()
 
         # 2. 搜索市场新闻
+        self._emit_progress(progress_callback, 58, self._stage_progress_message("news"))
         news = self.search_market_news()
         news = self._merge_persisted_market_intelligence(news)
 
         # 3. 生成复盘报告
-        report = self.generate_market_review(overview, news)
+        if progress_callback is not None:
+            report = self.generate_market_review(
+                overview,
+                news,
+                progress_callback=progress_callback,
+            )
+        else:
+            report = self.generate_market_review(overview, news)
+        self._emit_progress(progress_callback, 85, self._stage_progress_message("finalize"))
+        # Issue #1584: 提取并剥离 LLM 结构化附录；失败时保持原报告不变（fail-open）。
+        report, llm_structured = self._extract_structured_market_review_appendix(report)
+        # OR-COR-6c30b83b：模型只返回有效附录时正文为空，外层编排（正文为空即不保存/
+        # 不推送/直接报错）会连已解析的附录字段一起丢弃。回填模板报告兜底，
+        # llm_structured 继续往下传，保证已解析的结构化字段进入最终结果。
+        if not (report or "").strip():
+            logger.warning(
+                "[Market] %s action=generate_review status=fallback_template reason=appendix_only_response",
+                self._log_context(),
+            )
+            report = self._with_tw_index_coverage(self._generate_template_review(overview, news), overview)
+        if self.profile.has_market_stats and not overview.has_market_stats:
+            language = self._get_output_language()
+            note = _MARKET_STATS_UNAVAILABLE[language]
+            if note not in report:
+                title = _DATA_LIMITS_TITLES[language]
+                report = f"{report.rstrip()}\n\n### {title}\n- {note}\n"
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
+        language = self._get_output_language()
+        source_note = self._tencent_stats_coverage_note(overview, language)
+        if source_note and source_note not in report:
+            heading = {"zh": "数据边界", "en": "Data Limits", "ko": "데이터 한계"}[language]
+            report = f"{report.rstrip()}\n\n### {heading}\n- {source_note}\n"
         structured_payload = self.build_market_review_payload(
             overview,
             news,
             report,
             snapshot,
+            llm_structured=llm_structured,
         )
 
-        logger.info("========== 大盘复盘分析完成 ==========")
+        logger.info("========== Market Review Analysis Complete ==========")
 
         return MarketLightReviewResult(
             overview=overview,
@@ -1841,7 +2950,7 @@ Market conditions can change quickly. The data above is for reference only and d
                     "url": "" if url.startswith("no-url:intel:") else url,
                 })
         except Exception as exc:
-            logger.debug("[大盘] %s action=load_local_intelligence status=failed error=%s", self._log_context(), exc)
+            logger.debug("[Market] %s action=load_local_intelligence status=failed error=%s", self._log_context(), exc)
         merged_news = []
         merged_local_index = 0
         merged_search_index = 0
@@ -1854,17 +2963,27 @@ Market conditions can change quickly. The data above is for reference only and d
                 merged_search_index += 1
         return merged_news
 
-    def run_daily_review(self) -> str:
+    def run_daily_review(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> str:
         """
         执行每日大盘复盘流程
 
         Returns:
             复盘报告文本
         """
+        if progress_callback is not None:
+            return self.run_daily_review_with_snapshot(progress_callback=progress_callback).report
         return self.run_daily_review_with_snapshot().report
 
-    def run_daily_review_with_snapshot(self) -> MarketLightReviewResult:
+    def run_daily_review_with_snapshot(
+        self,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> MarketLightReviewResult:
         """Run daily review and return the report plus its structured Market Light snapshot."""
+        if progress_callback is not None:
+            return self._run_daily_review_parts(progress_callback=progress_callback)
         return self._run_daily_review_parts()
 
 

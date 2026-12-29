@@ -6,17 +6,19 @@ Agent API endpoints.
 import asyncio
 import json
 import logging
-import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from api.deps import get_agent_chat_session_service
 from api.v1.schemas.system_config import AgentBackendStatusResponse
 from src.config import get_config
+from src.services.agent_chat_session_service import AgentChatSessionService
 from src.services.agent_model_service import list_agent_model_deployments
+from src.storage import ChatSessionStateConflict
 
 # Tool name -> Chinese display name mapping
 TOOL_DISPLAY_NAMES: Dict[str, str] = {
@@ -31,6 +33,7 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "calculate_ma":               "计算均线系统",
     "get_volume_analysis":        "分析量能变化",
     "analyze_pattern":            "识别K线形态",
+    "calculate_quant_factors":    "计算量化多因子",
     "get_market_indices":         "获取市场指数",
     "get_sector_rankings":        "分析行业板块",
     "get_skill_backtest_summary": "获取技能回测概览",
@@ -42,14 +45,14 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-_ACTIVE_CODEX_STREAMS: Dict[str, threading.Event] = {}
-_ACTIVE_CODEX_STREAMS_LOCK = threading.Lock()
+
 
 class ChatRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     message: str
     session_id: Optional[str] = None
+    session_generation: Optional[str] = Field(default=None, min_length=1, max_length=36)
     request_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
     skills: Optional[List[str]] = Field(
         default=None,
@@ -62,17 +65,105 @@ class ChatRequest(BaseModel):
         """Return skill ids from the unified request shape."""
         return self.skills
 
+
+def _build_agent_chat_context(request: ChatRequest, config, skills: Optional[List[str]]) -> Dict[str, Any]:
+    """Build the shared context contract for regular and streaming Agent Chat."""
+    context = dict(request.context or {})
+    context.pop("skills", None)
+    context.pop("strategies", None)
+    context.pop("analysis_memory_section", None)
+    if skills is not None:
+        context["skills"] = skills
+    report_language = context.get("report_language")
+    if not isinstance(report_language, str) or not report_language.strip():
+        context["report_language"] = config.report_language
+    return context
+
+
+class ActiveStockContextResponse(BaseModel):
+    stock_code: str
+    stock_name: Optional[str]
+    canonical_id: str
+    asset_type: str
+
+
+class SessionStateResponse(BaseModel):
+    selected_skill_ids: Optional[List[str]]
+
+
 class ChatResponse(BaseModel):
     success: bool
     content: str
     session_id: str
     error: Optional[str] = None
+    active_stock_context: Optional[ActiveStockContextResponse]
+    session_state_version: int
+    session_generation: str
+    session_state: SessionStateResponse
+
+
+def _public_chat_state(*, active_stock_context, session_state_version, session_generation, selected_skill_ids):
+    """One whitelist for detail, accepted and non-stream committed state."""
+    stock = None if active_stock_context is None else {
+        key: active_stock_context[key] for key in ("stock_code", "stock_name", "canonical_id", "asset_type")
+    }
+    return {
+        "active_stock_context": stock,
+        "session_state_version": session_state_version,
+        "session_generation": session_generation,
+        "session_state": {"selected_skill_ids": selected_skill_ids},
+    }
+
+
+def _prepare_chat_request(request, config, session_id, session_service):
+    """Prepare once against the session snapshot, then commit exactly one turn."""
+    resolved = session_service.prepare_session_turn(
+        config, session_id, request.message, request.effective_skills,
+        context=_build_agent_chat_context(request, config, None),
+        expected_generation=request.session_generation,
+    )
+    if resolved.clarification is not None:
+        accepted = session_service.commit_user_turn(resolved)
+        return None, None, accepted, resolved.clarification
+    executor = _build_executor(config, resolved.skill_selection.effective_skill_ids)
+    turn = executor.prepare_turn(
+        message=request.message, session_id=session_id, context=resolved.effective_context,
+        selected_skill_ids=resolved.skill_selection.selected_skill_ids_update,
+        resolved_turn=resolved, session_service=session_service,
+    )
+    return executor, turn, turn.accepted_snapshot, None
+
+
+def _clarification_result(session_service, accepted, content, backend_id):
+    from src.agent.executor import AgentResult
+
+    session_service.db.save_conversation_message(
+        accepted["session_id"], "assistant", content, accepted_turn=accepted,
+    )
+    return AgentResult(success=True, content=content, backend=backend_id)
+
+
+def _accepted_state_payload(accepted):
+    return _public_chat_state(
+        active_stock_context=accepted["active_stock_context"],
+        session_state_version=accepted["session_state_version"],
+        session_generation=accepted["session_generation"],
+        selected_skill_ids=accepted["selected_skill_ids"],
+    )
 
 
 class SkillInfo(BaseModel):
     id: str
     name: str
     description: str
+    category: Optional[str] = None
+
+
+class LegacyStrategyInfo(BaseModel):
+    id: str
+    name: str
+    description: str
+
 
 class SkillsResponse(BaseModel):
     skills: List[SkillInfo]
@@ -80,7 +171,7 @@ class SkillsResponse(BaseModel):
 
 
 class StrategiesResponse(BaseModel):
-    strategies: List[SkillInfo]
+    strategies: List[LegacyStrategyInfo]
     default_strategy_id: str = ""
 
 
@@ -106,10 +197,8 @@ async def get_agent_models():
     from src.agent.agent_backend import AgentBackendConfigError, resolve_agent_backend_id
 
     try:
-        selected_backend = resolve_agent_backend_id(config)
+        resolve_agent_backend_id(config)
     except AgentBackendConfigError:
-        return AgentModelsResponse(models=[])
-    if selected_backend == "codex_app_server":
         return AgentModelsResponse(models=[])
     return AgentModelsResponse(
         models=[AgentModelDeployment(**item) for item in list_agent_model_deployments(config)]
@@ -152,7 +241,12 @@ def _build_skills_response(config) -> SkillsResponse:
         ),
     )
     skills = [
-        SkillInfo(id=skill.name, name=skill.display_name, description=skill.description)
+        SkillInfo(
+            id=skill.name,
+            name=skill.display_name,
+            description=skill.description,
+            category=getattr(skill, "category", None) or None,
+        )
         for skill in available_skills
     ]
     return SkillsResponse(
@@ -174,58 +268,44 @@ async def get_strategies():
     """Compatibility alias for legacy clients."""
     payload = _build_skills_response(get_config())
     return StrategiesResponse(
-        strategies=payload.skills,
+        strategies=[
+            LegacyStrategyInfo(id=skill.id, name=skill.name, description=skill.description)
+            for skill in payload.skills
+        ],
         default_strategy_id=payload.default_skill_id,
     )
 
 @router.post("/chat", response_model=ChatResponse)
-async def agent_chat(request: ChatRequest):
-    """
-    Chat with the AI Agent without progress events.
-
-    Codex Agent callers must use ``/chat/stream``, which provides progress
-    events and request cancellation. The default LiteLLM Agent keeps this
-    endpoint's existing behavior.
-    """
+async def agent_chat(
+    request: ChatRequest,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
+    """Chat with the AI Agent without progress events."""
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
-    if backend_id == "codex_app_server":
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "capability_unsupported",
-                "message": "Codex Agent requires the Chat interface with progress and stop support",
-            },
-        )
-    
+
     session_id = request.session_id or str(uuid.uuid4())
     
     try:
-        skills = request.effective_skills
-        executor = _build_executor(config, skills or None)
-
-        # Pass explicit skills into context for the orchestrator.
-        # Direct assignment so caller-provided skills always take precedence
-        # over any stale value carried in the context dict.
-        ctx = dict(request.context or {})
-        if skills is not None:
-            ctx["skills"] = skills
-
-        # Offload the blocking call to a thread to avoid blocking the event loop.
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            None,
-            lambda: executor.chat(message=request.message, session_id=session_id,
-                                  context=ctx),
+        executor, turn, accepted, clarification = await asyncio.to_thread(
+            _prepare_chat_request, request, config, session_id, session_service,
         )
+        if clarification is not None:
+            result = await asyncio.to_thread(_clarification_result, session_service, accepted, clarification, backend_id)
+        else:
+            result = await asyncio.to_thread(executor.execute_turn, turn)
 
         return ChatResponse(
             success=result.success,
             content=result.content,
             session_id=session_id,
             error=result.error,
+            **_accepted_state_payload(accepted),
         )
-            
+    except ChatSessionStateConflict as exc:
+        raise HTTPException(status_code=409, detail={"error": exc.code, "message": str(exc)}) from exc
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Agent chat API failed: {e}")
         logger.exception("Agent chat error details:")
@@ -245,10 +325,18 @@ class SessionsResponse(BaseModel):
 class SessionMessagesResponse(BaseModel):
     session_id: str
     messages: List[Dict[str, Any]]
+    session_state: SessionStateResponse
+    active_stock_context: Optional[ActiveStockContextResponse]
+    session_state_version: int
+    session_generation: Optional[str]
 
 
 @router.get("/chat/sessions", response_model=SessionsResponse)
-async def list_chat_sessions(limit: int = 50, user_id: Optional[str] = None):
+async def list_chat_sessions(
+    limit: int = 50,
+    user_id: Optional[str] = None,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
     """获取聊天会话列表
 
     Args:
@@ -259,28 +347,40 @@ async def list_chat_sessions(limit: int = 50, user_id: Optional[str] = None):
             include the platform prefix, e.g. ``telegram_12345``,
             ``feishu_ou_abc``.
     """
-    from src.storage import get_db
-    sessions = get_db().get_chat_sessions(
-        limit=limit,
-        session_prefix=user_id,
-        extra_session_ids=[user_id] if user_id else None,
-    )
+    sessions = session_service.list_sessions(limit, user_id)
     return SessionsResponse(sessions=sessions)
 
 
 @router.get("/chat/sessions/{session_id}", response_model=SessionMessagesResponse)
-async def get_chat_session_messages(session_id: str, limit: int = 100):
+async def get_chat_session_messages(
+    session_id: str,
+    limit: int = 100,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
     """获取单个会话的完整消息"""
-    from src.storage import get_db
-    messages = get_db().get_conversation_messages(session_id, limit=limit)
-    return SessionMessagesResponse(session_id=session_id, messages=messages)
+    detail = session_service.get_session_detail(
+        session_id,
+        limit,
+    )
+    return SessionMessagesResponse(
+        session_id=session_id,
+        messages=detail.messages,
+        **_public_chat_state(
+            active_stock_context=detail.active_stock_context,
+            session_state_version=detail.session_state_version,
+            session_generation=detail.session_generation,
+            selected_skill_ids=detail.selected_skill_ids,
+        ),
+    )
 
 
 @router.delete("/chat/sessions/{session_id}")
-async def delete_chat_session(session_id: str):
+async def delete_chat_session(
+    session_id: str,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
     """删除指定会话"""
-    from src.storage import get_db
-    count = get_db().delete_conversation_session(session_id)
+    count = session_service.delete_session(session_id)
     return {"deleted": count}
 
 
@@ -300,17 +400,29 @@ async def send_chat_to_notification(request: SendChatRequest):
     from src.notification import NotificationService
 
     loop = asyncio.get_running_loop()
-    success = await loop.run_in_executor(
+    result = await loop.run_in_executor(
         None,
-        lambda: NotificationService().send(request.content),
+        lambda: NotificationService().send_with_results(request.content),
     )
-    if not success:
+    if result.success:
+        return {"success": True}
+    if result.status == "no_channel":
         return {
             "success": False,
             "error": "no_channels",
             "message": "未配置通知渠道，请先在设置中配置",
         }
-    return {"success": True}
+    if result.status == "noise_suppressed":
+        return {
+            "success": False,
+            "error": "noise_suppressed",
+            "message": result.message or "通知降噪规则已跳过本次发送。",
+        }
+    return {
+        "success": False,
+        "error": "all_failed",
+        "message": "通知渠道发送失败，请查看服务日志后重试。",
+    }
 
 
 def _build_executor(config, skills: Optional[List[str]] = None):
@@ -414,13 +526,13 @@ async def agent_research(request: ResearchRequest):
             timeout=research_timeout,
         )
         if getattr(result, "timed_out", False):
-            logger.warning("Agent research API timed out after %ss", research_timeout)
+            logger.warning("Agent research API timed out: %s", result.error)
             return ResearchResponse(
                 success=False,
                 content="",
                 sources=[],
-                token_usage=0,
-                error=f"Deep research timed out after {research_timeout}s",
+                token_usage=result.total_tokens,
+                error=result.error or "Deep research timed out",
             )
 
         return ResearchResponse(
@@ -437,7 +549,10 @@ async def agent_research(request: ResearchRequest):
 
 
 @router.post("/chat/stream")
-async def agent_chat_stream(request: ChatRequest):
+async def agent_chat_stream(
+    request: ChatRequest,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
     """
     Chat with the AI Agent, streaming progress via SSE.
     Each SSE event is a JSON object with a 'type' field:
@@ -459,30 +574,9 @@ async def agent_chat_stream(request: ChatRequest):
     session_id = request.session_id or str(uuid.uuid4())
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
-    cancel_event = threading.Event()
     request_id = request.request_id or str(uuid.uuid4())
-    if backend_id == "codex_app_server":
-        with _ACTIVE_CODEX_STREAMS_LOCK:
-            if request_id in _ACTIVE_CODEX_STREAMS:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "request_conflict",
-                        "message": "This Agent request is already running",
-                    },
-                )
-            _ACTIVE_CODEX_STREAMS[request_id] = cancel_event
-
-    # Pass explicit skills into context for the orchestrator.
-    # Direct assignment so caller-provided skills always take precedence.
-    skills = request.effective_skills
-    stream_ctx = dict(request.context or {})
-    if skills is not None:
-        stream_ctx["skills"] = skills
 
     def progress_callback(event: dict):
-        if backend_id == "codex_app_server" and cancel_event.is_set():
-            return
         # Enrich tool events with display names
         if event.get("type") in ("tool_start", "tool_done"):
             tool = event.get("tool", "")
@@ -491,15 +585,7 @@ async def agent_chat_stream(request: ChatRequest):
 
     def run_sync(executor, turn):
         try:
-            execute_kwargs = {
-                "progress_callback": progress_callback,
-            }
-            if backend_id == "codex_app_server":
-                execute_kwargs["cancel_event"] = cancel_event
-            result = executor.execute_turn(
-                turn,
-                **execute_kwargs,
-            )
+            result = executor.execute_turn(turn, progress_callback=progress_callback)
             event = {
                 "type": "done",
                 "success": result.success,
@@ -518,10 +604,11 @@ async def agent_chat_stream(request: ChatRequest):
             logger.error("Agent stream error: %s", exc)
             event = {
                 "type": "error",
-                "message": "Agent Chat failed" if backend_id == "codex_app_server" else str(exc),
+                "message": str(exc),
                 "error_code": getattr(exc, "code", "unknown_backend_error"),
                 "backend": backend_id,
                 "request_id": request_id,
+                "session_id": session_id,
             }
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)
 
@@ -529,12 +616,8 @@ async def agent_chat_stream(request: ChatRequest):
         fut = None
         try:
             try:
-                executor = await asyncio.to_thread(_build_executor, config, skills or None)
-                turn = await asyncio.to_thread(
-                    executor.prepare_turn,
-                    message=request.message,
-                    session_id=session_id,
-                    context=stream_ctx,
+                executor, turn, accepted, clarification = await asyncio.to_thread(
+                    _prepare_chat_request, request, config, session_id, session_service,
                 )
             except asyncio.CancelledError:
                 raise
@@ -542,10 +625,11 @@ async def agent_chat_stream(request: ChatRequest):
                 logger.error("Agent request preparation failed: %s", exc, exc_info=True)
                 event = {
                     "type": "error",
-                    "message": "Agent request was not accepted",
-                    "error_code": "request_not_accepted",
+                    "message": str(exc) if isinstance(exc, ChatSessionStateConflict) else "Agent request was not accepted",
+                    "error_code": exc.code if isinstance(exc, ChatSessionStateConflict) else "request_not_accepted",
                     "backend": backend_id,
                     "request_id": request_id,
+                    "session_id": session_id,
                 }
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
                 return
@@ -555,21 +639,23 @@ async def agent_chat_stream(request: ChatRequest):
                 "backend": backend_id,
                 "request_id": request_id,
                 "session_id": session_id,
+                **_accepted_state_payload(accepted),
             }
             yield "data: " + json.dumps(accepted_event, ensure_ascii=False) + "\n\n"
 
             # Backend execution starts only after the accepted event has been
             # yielded, so Web state and server persistence share one commit point.
+            if clarification is not None:
+                result = await asyncio.to_thread(_clarification_result, session_service, accepted, clarification, backend_id)
+                event = {"type": "done", "success": result.success, "content": result.content,
+                         "error": None, "total_steps": 0, "session_id": session_id,
+                         "backend": backend_id, "request_id": request_id, "error_code": None}
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                return
             fut = loop.run_in_executor(None, run_sync, executor, turn)
             while True:
                 try:
-                    if backend_id == "codex_app_server":
-                        # Codex owns one authoritative backend deadline.  A
-                        # second API timeout would race it and could emit a
-                        # terminal event before process cleanup finishes.
-                        event = await queue.get()
-                    else:
-                        event = await asyncio.wait_for(queue.get(), timeout=300.0)
+                    event = await asyncio.wait_for(queue.get(), timeout=300.0)
                 except asyncio.TimeoutError:
                     event = {"type": "error", "message": "分析超时"}
                     yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
@@ -578,20 +664,8 @@ async def agent_chat_stream(request: ChatRequest):
                 if event.get("type") in ("done", "error"):
                     break
         finally:
-            if backend_id == "codex_app_server" and (fut is None or not fut.done()):
-                cancel_event.set()
             try:
-                if backend_id == "codex_app_server" and fut is not None:
-                    while not fut.done():
-                        try:
-                            await asyncio.shield(fut)
-                        except asyncio.CancelledError:
-                            # Client disconnect cancellation must not abandon the
-                            # owned Codex/tool worker before it actually exits.
-                            cancel_event.set()
-                    if not fut.cancelled():
-                        fut.result()
-                elif fut is not None:
+                if fut is not None:
                     await asyncio.wait_for(fut, timeout=5.0)
             except asyncio.CancelledError:
                 pass
@@ -600,11 +674,6 @@ async def agent_chat_stream(request: ChatRequest):
                 logger.debug("agent executor cleanup timed out after 5s for session %s", session_id)
             except Exception as exc:
                 logger.warning("agent executor cleanup error (ignored): %s", exc, exc_info=True)
-            finally:
-                if backend_id == "codex_app_server":
-                    with _ACTIVE_CODEX_STREAMS_LOCK:
-                        if _ACTIVE_CODEX_STREAMS.get(request_id) is cancel_event:
-                            _ACTIVE_CODEX_STREAMS.pop(request_id, None)
 
     return StreamingResponse(
         event_generator(),
@@ -615,20 +684,3 @@ async def agent_chat_stream(request: ChatRequest):
             "Connection": "keep-alive",
         },
     )
-
-
-@router.post("/chat/stream/{request_id}/cancel")
-async def cancel_agent_chat_stream(request_id: str):
-    """Signal cancellation while the original Codex SSE remains open."""
-    with _ACTIVE_CODEX_STREAMS_LOCK:
-        cancel_event = _ACTIVE_CODEX_STREAMS.get(request_id)
-    if cancel_event is None:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": "request_not_active",
-                "message": "This Agent request is no longer running",
-            },
-        )
-    cancel_event.set()
-    return {"accepted": True, "request_id": request_id}

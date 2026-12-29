@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, timedelta
-from typing import List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy import and_, case, delete, desc, func, or_, select
 
-from data_provider.base import is_bse_code
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
-from src.services.stock_code_utils import normalize_code as normalize_backtest_code
+from src.repositories._write_tx import run_repo_write
+from src.services.stock_code_utils import resolve_daily_stock_identity
 
 from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory
 
@@ -31,6 +31,7 @@ BacktestResultContextRow = Tuple[
     Optional[str],
     Optional[str],
     Optional[int],
+    Optional[str],
 ]
 
 
@@ -89,6 +90,7 @@ class BacktestRepository:
         engine_version: str,
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
+        aligned_codes_out: Optional[set[str]] = None,
     ) -> int:
         """Align legacy result dates to their linked analysis snapshot date.
 
@@ -99,79 +101,214 @@ class BacktestRepository:
         rerun and query semantics aligned without inserting duplicate rows.
         """
         cutoff_dt = datetime.now() - timedelta(days=min_age_days)
+        base_conditions = [
+            AnalysisHistory.created_at <= cutoff_dt,
+            BacktestResult.eval_window_days == eval_window_days,
+            BacktestResult.engine_version == engine_version,
+            or_(
+                AnalysisHistory.report_type.is_(None),
+                AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+            ),
+        ]
+        if code:
+            base_conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
 
+        def _resolve_target_analysis_date(
+            context_snapshot: Optional[str],
+            created_at: Optional[datetime],
+        ) -> Optional[date]:
+            analysis_date = self.parse_analysis_date_from_snapshot(context_snapshot)
+            if analysis_date is None and created_at is not None:
+                analysis_date = created_at.date()
+            if analysis_date is None:
+                return None
+            if analysis_date_from is not None and analysis_date < analysis_date_from:
+                return None
+            if analysis_date_to is not None and analysis_date > analysis_date_to:
+                return None
+            return analysis_date
+
+        # Read-only pre-scan so steady-state runs with zero misaligned rows never acquire a write lock.
+        candidate_ids: List[int] = []
         with self.db.get_session() as session:
-            conditions = [
-                AnalysisHistory.created_at <= cutoff_dt,
-                BacktestResult.eval_window_days == eval_window_days,
-                BacktestResult.engine_version == engine_version,
-                or_(
-                    AnalysisHistory.report_type.is_(None),
-                    AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
-                ),
-            ]
-            if code:
-                conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
-
-            rows = session.execute(
-                select(BacktestResult, AnalysisHistory)
+            preview_rows = session.execute(
+                select(
+                    BacktestResult.id,
+                    BacktestResult.analysis_date,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
-                .where(and_(*conditions))
+                .where(and_(*base_conditions))
             ).all()
+            for result_id, current_analysis_date, context_snapshot, created_at in preview_rows:
+                target_date = _resolve_target_analysis_date(context_snapshot, created_at)
+                if target_date is not None and current_analysis_date != target_date and result_id is not None:
+                    candidate_ids.append(int(result_id))
 
+        if not candidate_ids:
+            return 0
+
+        def _write(session: Any) -> Tuple[int, set[str]]:
             updated = 0
-            for result, analysis in rows:
-                analysis_date = self.parse_analysis_date_from_snapshot(analysis.context_snapshot)
-                if analysis_date is None and analysis.created_at is not None:
-                    analysis_date = analysis.created_at.date()
-                if analysis_date is None:
-                    continue
-                if analysis_date_from is not None and analysis_date < analysis_date_from:
-                    continue
-                if analysis_date_to is not None and analysis_date > analysis_date_to:
-                    continue
-                if result.analysis_date != analysis_date:
-                    result.analysis_date = analysis_date
-                    updated += 1
+            attempt_aligned_codes: set[str] = set()
+            for chunk_start in range(0, len(candidate_ids), 500):
+                chunk_ids = candidate_ids[chunk_start:chunk_start + 500]
+                rows = session.execute(
+                    select(BacktestResult, AnalysisHistory)
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(and_(BacktestResult.id.in_(chunk_ids), *base_conditions))
+                ).all()
+                for result, analysis in rows:
+                    target_date = _resolve_target_analysis_date(
+                        analysis.context_snapshot,
+                        analysis.created_at,
+                    )
+                    if target_date is not None and result.analysis_date != target_date:
+                        result.analysis_date = target_date
+                        updated += 1
+                        if result.code:
+                            attempt_aligned_codes.add(result.code)
 
-            if updated:
-                session.commit()
-            return updated
+            return updated, attempt_aligned_codes
+
+        updated, committed_codes = run_repo_write(self.db, "align_backtest_result_dates", _write)
+        if aligned_codes_out is not None and committed_codes:
+            aligned_codes_out.update(committed_codes)
+        return int(updated)
 
     def save_result(self, result: BacktestResult) -> None:
         with self.db.get_session() as session:
             session.add(result)
             session.commit()
 
-    def save_results_batch(self, results: List[BacktestResult], *, replace_existing: bool = False) -> int:
+    @staticmethod
+    def _normalize_snapshot_timestamp(value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc)
+        return value
+
+    @classmethod
+    def _matches_expected_snapshot(
+        cls,
+        expected: Tuple[Optional[str], Optional[str], Optional[datetime]],
+        live: Tuple[Optional[str], Optional[str], Optional[datetime]],
+    ) -> bool:
+        exp_code, exp_query_id, exp_created_at = expected
+        live_code, live_query_id, live_created_at = live
+        if str(exp_code or "") != str(live_code or ""):
+            return False
+        norm_exp_qid = str(exp_query_id).strip() or None if exp_query_id is not None else None
+        norm_live_qid = str(live_query_id).strip() or None if live_query_id is not None else None
+        if norm_exp_qid != norm_live_qid:
+            return False
+        if (exp_created_at is None) != (live_created_at is None):
+            return False
+        if exp_created_at is not None and live_created_at is not None:
+            if (exp_created_at.tzinfo is not None) != (live_created_at.tzinfo is not None):
+                exp_utc = exp_created_at.astimezone(timezone.utc)
+                live_utc = live_created_at.astimezone(timezone.utc)
+                return exp_utc == live_utc
+            return cls._normalize_snapshot_timestamp(exp_created_at) == cls._normalize_snapshot_timestamp(live_created_at)
+        return True
+
+    def save_results_batch(
+        self,
+        results: List[BacktestResult],
+        *,
+        replace_existing: bool = False,
+        expected_snapshots: Optional[
+            Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]]
+        ] = None,
+    ) -> int:
         if not results:
             return 0
 
-        with self.db.get_session() as session:
-            try:
-                if replace_existing:
-                    analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
-                    key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
+        def _write(session) -> int:
+            candidate_ids = sorted(
+                {int(r.analysis_history_id) for r in results if r.analysis_history_id is not None}
+            )
+            live_rows = (
+                session.execute(
+                    select(
+                        AnalysisHistory.id,
+                        AnalysisHistory.code,
+                        AnalysisHistory.query_id,
+                        AnalysisHistory.created_at,
+                    ).where(AnalysisHistory.id.in_(candidate_ids))
+                ).all()
+                if candidate_ids
+                else []
+            )
+            live_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {
+                int(row_id): (row_code, row_query_id, row_created_at)
+                for row_id, row_code, row_query_id, row_created_at in live_rows
+            }
 
-                    if analysis_ids and key_pairs:
-                        for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
+            valid_results: List[BacktestResult] = []
+            for result in results:
+                history_id = result.analysis_history_id
+                if history_id is None:
+                    continue
+                live_snapshot = live_snapshots.get(int(history_id))
+                if live_snapshot is None:
+                    logger.warning(
+                        "Skipping backtest result for deleted analysis_history_id=%s",
+                        history_id,
+                    )
+                    continue
+                expected_snapshot = (
+                    expected_snapshots.get(int(history_id))
+                    if expected_snapshots is not None
+                    else None
+                )
+                if expected_snapshot is not None and not self._matches_expected_snapshot(
+                    expected_snapshot,
+                    live_snapshot,
+                ):
+                    logger.warning(
+                        "Skipping backtest result for replaced analysis_history_id=%s",
+                        history_id,
+                    )
+                    continue
+                valid_results.append(result)
+
+            if not valid_results:
+                return 0
+
+            if replace_existing:
+                analysis_ids = sorted(
+                    {int(r.analysis_history_id) for r in valid_results if r.analysis_history_id is not None}
+                )
+                key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in valid_results})
+
+                if analysis_ids and key_pairs:
+                    for window_days, engine_version in key_pairs:
+                        session.execute(
+                            delete(BacktestResult).where(
+                                and_(
+                                    BacktestResult.analysis_history_id.in_(analysis_ids),
+                                    BacktestResult.eval_window_days == window_days,
+                                    BacktestResult.engine_version == engine_version,
                                 )
                             )
+                        )
 
-                session.add_all(results)
+            session.add_all(valid_results)
+            return len(valid_results)
+
+        try:
+            if hasattr(self.db, "_run_write_transaction"):
+                return int(self.db._run_write_transaction("save_backtest_results_batch", _write))
+            with self.db.get_session() as session:
+                saved_count = _write(session)
                 session.commit()
-                return len(results)
-            except Exception as exc:
-                session.rollback()
-                logger.error(f"批量保存回测结果失败: {exc}")
-                raise
+                return saved_count
+        except Exception as exc:
+            logger.error(f"Failed to batch save backtest results: {exc}")
+            raise
 
     def get_results_paginated(
         self,
@@ -184,6 +321,7 @@ class BacktestRepository:
         days: Optional[int],
         offset: int,
         limit: int,
+        code_candidates: Optional[Tuple[str, ...]] = None,
     ) -> Tuple[List[BacktestResultContextRow], int]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -193,6 +331,7 @@ class BacktestRepository:
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
+                code_candidates=code_candidates,
             )
 
             where_clause = and_(*conditions) if conditions else True
@@ -213,6 +352,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)
@@ -255,6 +395,7 @@ class BacktestRepository:
                     AnalysisHistory.raw_result,
                     AnalysisHistory.report_type,
                     AnalysisHistory.sentiment_score,
+                    AnalysisHistory.query_id,
                 )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(where_clause)
@@ -407,14 +548,30 @@ class BacktestRepository:
         code: Optional[str],
         eval_window_days: Optional[int] = None,
         engine_version: str,
+        code_candidates: Optional[Tuple[str, ...]] = None,
     ) -> Optional[BacktestSummary]:
         with self.db.get_session() as session:
             conditions = [
                 BacktestSummary.scope == scope,
                 BacktestSummary.engine_version == engine_version,
             ]
-            if code:
-                conditions.extend(self._build_code_conditions(BacktestSummary.code, code))
+            if code or code_candidates is not None:
+                conditions.extend(self._build_code_conditions(BacktestSummary.code, code, code_candidates))
+            numeric = tuple(value for value in code_candidates or () if value.isdigit())
+            if numeric:
+                # A numeric rollup has no identity column of its own. Its
+                # contributing results must witness this identity, without a
+                # conflicting numeric source in the same rollup bucket.
+                same_bucket = (
+                    BacktestResult.eval_window_days == BacktestSummary.eval_window_days,
+                    BacktestResult.engine_version == BacktestSummary.engine_version,
+                )
+                owned = self._strict_result_code_condition(code_candidates)
+                witness = select(BacktestResult.id).where(*same_bucket, owned).correlate(BacktestSummary).exists()
+                conflict = select(BacktestResult.id).where(
+                    *same_bucket, BacktestResult.code.in_(numeric), ~owned,
+                ).correlate(BacktestSummary).exists()
+                conditions.append(or_(BacktestSummary.code.not_in(numeric), and_(witness, ~conflict)))
             if eval_window_days is not None:
                 conditions.append(BacktestSummary.eval_window_days == eval_window_days)
 
@@ -488,9 +645,12 @@ class BacktestRepository:
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
         days: Optional[int],
+        code_candidates: Optional[Tuple[str, ...]] = None,
     ) -> List[object]:
         conditions = []
-        if code:
+        if code_candidates is not None:
+            conditions.append(BacktestRepository._strict_result_code_condition(code_candidates))
+        elif code:
             conditions.extend(BacktestRepository._build_code_conditions(BacktestResult.code, code))
         if eval_window_days is not None:
             conditions.append(BacktestResult.eval_window_days == eval_window_days)
@@ -506,7 +666,31 @@ class BacktestRepository:
         return conditions
 
     @staticmethod
-    def _build_code_conditions(column, code: str) -> List[object]:
+    def _strict_result_code_condition(code_candidates: Tuple[str, ...]):
+        """Use the fixed storage namespace and existing source FK, not an index.
+
+        Qualified keys retain their existing identity. Numeric CN writer keys
+        additionally require a same-object source code and no contrary persisted
+        market. Missing market uses the writer's bare-CN storage convention.
+        """
+        numeric = tuple(value for value in code_candidates if value.isdigit())
+        if not numeric:
+            return BacktestResult.code.in_(code_candidates)
+        qualified = tuple(value for value in code_candidates if not value.isdigit())
+        snapshot = case((func.json_valid(AnalysisHistory.context_snapshot), AnalysisHistory.context_snapshot), else_="{}")
+        market = func.json_extract(snapshot, "$.market_phase_summary.market")
+        source = select(AnalysisHistory.id).where(
+            AnalysisHistory.id == BacktestResult.analysis_history_id,
+            AnalysisHistory.code.in_(code_candidates),
+            or_(market.is_(None), func.lower(market) == "cn"),
+        ).correlate(BacktestResult).exists()
+        return or_(BacktestResult.code.in_(qualified), and_(BacktestResult.code.in_(numeric), source))
+
+    @staticmethod
+    def _build_code_conditions(column, code: Optional[str], code_candidates: Optional[Tuple[str, ...]] = None) -> List[object]:
+        if code_candidates is not None:
+            # An empty explicit constraint means no matches, not legacy/all rows.
+            return [column.in_(code_candidates)]
         if not code:
             return []
 
@@ -516,136 +700,16 @@ class BacktestRepository:
         else:
             raw_code = raw_code.upper()
 
-        normalized_code = normalize_backtest_code(raw_code)
-
-        candidates = [raw_code]
-        if normalized_code and normalized_code != raw_code:
-            candidates.append(normalized_code)
-        candidates.extend(BacktestRepository._build_market_code_variants(raw_code, normalized_code))
+        if raw_code == OVERALL_SENTINEL_CODE:
+            candidates = [OVERALL_SENTINEL_CODE]
+        else:
+            identity = resolve_daily_stock_identity(raw_code)
+            candidates = list(identity.code_candidates) if identity is not None else []
+        if not candidates:
+            return [column.in_([])]
 
         if len(candidates) == 1:
             return [column == candidates[0]]
 
         unique = list(dict.fromkeys(candidates))
         return [or_(*[column == candidate for candidate in unique])]
-
-    @staticmethod
-    def _build_hk_market_variants(hk_digits: str) -> List[str]:
-        """Build normalized HK variants for padded/unpadded code shapes."""
-        if not hk_digits.isdigit() or not hk_digits:
-            return []
-
-        padded = hk_digits.zfill(5)
-        unpadded = padded.lstrip("0") or "0"
-
-        variants: List[str] = [
-            f"HK{padded}",
-            f"{padded}.HK",
-            padded,
-            f"HK{unpadded}",
-            f"{unpadded}.HK",
-            f"HK.{padded}",
-        ]
-        if unpadded == padded:
-            variants.pop(3)
-            variants.pop(3)
-
-        # Keep legacy no-leading-zero bare form for 1-3 digit inputs.
-        if len(unpadded) <= 3 and unpadded != padded:
-            variants.append(unpadded)
-            variants.append(f"HK.{unpadded}")
-
-        return variants
-
-    @staticmethod
-    def _build_market_code_variants(raw_code: str, normalized_code: str) -> List[str]:
-        """Return additional market-formatted variants for safe stock-code matching."""
-        variants: List[str] = []
-        if not raw_code:
-            return variants
-
-        raw_code_upper = raw_code.upper()
-        normalized_upper = normalized_code.upper() if normalized_code else ""
-
-        def _add_us_variants(code: str) -> None:
-            if not code:
-                return
-            if code.endswith(".US"):
-                bare = code[:-3]
-                if bare.isalpha() and 1 <= len(bare) <= 5:
-                    variants.append(bare)
-                return
-            if "." not in code and code.isalpha() and 1 <= len(code) <= 5:
-                variants.append(f"{code}.US")
-
-        _add_us_variants(raw_code_upper)
-        if normalized_upper != raw_code_upper:
-            _add_us_variants(normalized_upper)
-
-        def _explicit_exchange() -> Optional[str]:
-            if raw_code_upper.startswith(("SH", "SS")) or raw_code_upper.endswith((".SH", ".SS")):
-                return "SH"
-            if raw_code_upper.startswith("SZ") or raw_code_upper.endswith(".SZ"):
-                return "SZ"
-            if raw_code_upper.startswith("BJ") or raw_code_upper.endswith(".BJ"):
-                return "BJ"
-            return None
-
-        def _exchange_by_code(base: str) -> str:
-            if is_bse_code(base):
-                return "BJ"
-            if base.startswith(("5", "6")):
-                return "SH"
-            return "SZ"
-
-        if normalized_upper.isdigit() and len(normalized_upper) == 6:
-            explicit_exchange = _explicit_exchange()
-            if explicit_exchange is not None and explicit_exchange != _exchange_by_code(normalized_upper):
-                return []
-
-            if raw_code_upper.startswith(("SH", "SS")) or raw_code_upper.endswith(".SH") or raw_code_upper.endswith(".SS"):
-                exchange = "SH"
-            elif raw_code_upper.startswith("SZ") or raw_code_upper.endswith(".SZ"):
-                exchange = "SZ"
-            elif raw_code_upper.startswith("BJ") or raw_code_upper.endswith(".BJ") or is_bse_code(normalized_upper):
-                exchange = "BJ"
-            elif normalized_upper.startswith(("5", "6", "9")):
-                exchange = "SH"
-            else:
-                exchange = "SZ"
-
-            variants.append(f"{exchange}{normalized_upper}")
-            variants.append(f"{normalized_upper}.{exchange}")
-            variants.append(f"{exchange}.{normalized_upper}")
-            if exchange == "SH":
-                variants.append(f"SS{normalized_upper}")
-                variants.append(f"{normalized_upper}.SS")
-                variants.append(f"SS.{normalized_upper}")
-
-        if (
-            normalized_upper.startswith("HK")
-            and len(normalized_upper) > 2
-            and normalized_upper[2:].isdigit()
-            and len(normalized_upper[2:]) <= 5
-        ):
-            variants.extend(BacktestRepository._build_hk_market_variants(normalized_upper[2:]))
-
-        if (
-            raw_code_upper.startswith("HK.")
-            and raw_code_upper[3:].isdigit()
-            and len(raw_code_upper[3:]) <= 5
-        ):
-            variants.extend(BacktestRepository._build_hk_market_variants(raw_code_upper[3:]))
-
-        if (
-            raw_code_upper.endswith(".HK")
-            and raw_code_upper[:-3].isdigit()
-            and 1 <= len(raw_code_upper[:-3]) <= 5
-        ):
-            hk_digits = raw_code_upper.rsplit(".", 1)[0]
-            variants.extend(BacktestRepository._build_hk_market_variants(hk_digits))
-
-        if raw_code_upper.isdigit() and len(raw_code_upper) in (4, 5):
-            variants.extend(BacktestRepository._build_hk_market_variants(raw_code_upper))
-
-        return variants

@@ -17,11 +17,13 @@ DecisionSignalSourceType = Literal["analysis", "agent", "alert", "market_review"
 DecisionSignalStatus = Literal["active", "expired", "invalidated", "closed", "archived"]
 DecisionSignalPlanQuality = Literal["complete", "partial", "minimal", "unknown"]
 DecisionSignalHorizon = Literal["intraday", "1d", "3d", "5d", "10d", "swing", "long"]
-DecisionSignalMarket = Literal["cn", "hk", "us", "jp", "kr", "tw"]
+DecisionSignalMarket = Literal["cn", "hk", "us", "jp", "kr", "tw", "au"]
 DecisionSignalOutcomeStatus = Literal["completed", "unable"]
 DecisionSignalOutcomeValue = Literal["hit", "miss", "neutral"]
 DecisionSignalFeedbackValue = Literal["useful", "not_useful"]
 DecisionSignalFeedbackSource = Literal["web", "api"]
+DecisionSignalReviewScope = Literal["stock"]
+DecisionSignalConfidenceAdjustment = Literal["upgrade", "downgrade", "neutral", "observe"]
 
 
 class DecisionSignalCreateRequest(BaseModel):
@@ -186,6 +188,36 @@ class DecisionSignalOutcomeStatsBucket(BaseModel):
     unable_reasons: Dict[str, int] = Field(default_factory=dict)
 
 
+class DecisionSignalProfileCalibrationBucket(BaseModel):
+    dimensions: Dict[str, str] = Field(default_factory=dict)
+    total: int
+    completed: int
+    unable: int
+    hit: int
+    miss: int
+    neutral: int
+    sample_sufficient: bool
+    hit_rate_pct: Optional[float] = None
+    avg_stock_return_pct: Optional[float] = None
+    miss_rate_pct: Optional[float] = None
+    unable_rate_pct: Optional[float] = None
+    max_adverse_excursion_pct: Optional[float] = None
+
+
+class DecisionSignalProfileCalibrationBreakdowns(BaseModel):
+    decision_profile: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+    decision_profile_action: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+    decision_profile_horizon: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+    decision_profile_market_phase: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+    decision_profile_data_quality_level: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+    profile_source: List[DecisionSignalProfileCalibrationBucket] = Field(default_factory=list)
+
+
+class DecisionSignalProfileCalibration(BaseModel):
+    minimum_completed_sample_size: int = Field(..., ge=1)
+    breakdowns: DecisionSignalProfileCalibrationBreakdowns
+
+
 class DecisionSignalOutcomeStatsResponse(BaseModel):
     engine_version: str
     horizons: Optional[List[str]] = None
@@ -200,6 +232,27 @@ class DecisionSignalOutcomeStatsResponse(BaseModel):
     avg_stock_return_pct: Optional[float] = None
     unable_reasons: Dict[str, int] = Field(default_factory=dict)
     breakdowns: Dict[str, List[DecisionSignalOutcomeStatsBucket]] = Field(default_factory=dict)
+    profile_calibration: DecisionSignalProfileCalibration
+
+
+class DecisionSignalReviewMemory(BaseModel):
+    """Read-only, low-sensitivity review summary of DecisionSignal outcomes for one stock.
+
+    Aggregated server-side from signal-level outcomes/feedback.  Raw evidence,
+    prompt text, diagnostics, and holdings are intentionally excluded; the
+    payload is observational context only and must not be used as a trading
+    signal.
+    """
+
+    stock_code: str
+    scope: DecisionSignalReviewScope = "stock"
+    sample_size: int = Field(0, ge=0)
+    completed: int = Field(0, ge=0)
+    hit_rate_pct: Optional[float] = None
+    avg_return_pct: Optional[float] = None
+    common_miss_reasons: List[str] = Field(default_factory=list)
+    confidence_adjustment: DecisionSignalConfidenceAdjustment = "observe"
+    notes: str = ""
 
 
 class DecisionSignalFeedbackRequest(BaseModel):

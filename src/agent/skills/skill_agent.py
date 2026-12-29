@@ -11,34 +11,59 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Optional
 
-from src.agent.agents.base_agent import BaseAgent
+from src.agent.agents.base_agent import BaseAgent, coerce_text
 from src.agent.protocols import AgentContext, AgentOpinion
 from src.agent.runner import try_parse_json
 from src.agent.skills.defaults import build_skill_agent_name
+from src.report_language import localize_strategy_skill, normalize_report_language
 
 logger = logging.getLogger(__name__)
+
+
+DEFAULT_SKILL_TOOL_NAMES: tuple[str, ...] = (
+    "get_daily_history",
+    "analyze_trend",
+    "get_realtime_quote",
+    "calculate_quant_factors",
+    "get_chip_distribution",
+    "get_stock_info",
+    "get_sector_rankings",
+    "search_stock_news",
+)
 
 
 class SkillAgent(BaseAgent):
     """Agent that evaluates a single trading skill for a stock."""
 
     max_steps = 4
+    tool_names = list(DEFAULT_SKILL_TOOL_NAMES)
 
-    def __init__(self, skill_id: Optional[str] = None, strategy_id: Optional[str] = None, **kwargs):
+    def __init__(
+        self,
+        skill_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        skill_manager=None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         resolved_skill_id = skill_id or strategy_id
         if not resolved_skill_id:
             raise ValueError("skill_id is required")
         self.skill_id = resolved_skill_id
         self.agent_name = build_skill_agent_name(resolved_skill_id)
-        self._skill = self._load_skill(resolved_skill_id)
+        self._skill = (
+            skill_manager.get(resolved_skill_id)
+            if skill_manager is not None
+            else self._load_skill(resolved_skill_id)
+        )
 
-        if self._skill:
-            tool_names = self._skill.required_tools
-            if tool_names:
-                self.tool_names = list(tool_names)
+        if self._skill and self._skill.required_tools:
+            self.tool_names = list(self._skill.required_tools)
+        else:
+            self.tool_names = list(DEFAULT_SKILL_TOOL_NAMES)
 
     @staticmethod
     def _load_skill(skill_id: str):
@@ -53,12 +78,17 @@ class SkillAgent(BaseAgent):
         return None
 
     def system_prompt(self, ctx: AgentContext) -> str:
+        lang = normalize_report_language(ctx.meta.get("report_language", "zh"))
         if self._skill:
             instructions = self._skill.instructions or self._skill.description
-            display = self._skill.display_name
+            display = (
+                self._skill.display_name
+                if lang == "zh"
+                else localize_strategy_skill(self.skill_id, lang)
+            )
         else:
             instructions = f"Evaluate the '{self.skill_id}' skill."
-            display = self.skill_id
+            display = self.skill_id if lang == "zh" else localize_strategy_skill(self.skill_id, lang)
 
         return f"""\
 You are a **Skill Evaluation Agent** applying the **{display}** skill.
@@ -81,7 +111,7 @@ Return **only** a JSON object:
   "score_adjustment": -20 to +20,
   "reasoning": "2-3 sentence skill evaluation"
 }}
-"""
+{self._format_json_output_language_instruction(ctx, enum_fields="skill_id, signal")}"""
 
     def build_user_message(self, ctx: AgentContext) -> str:
         parts = [
@@ -106,11 +136,24 @@ Return **only** a JSON object:
             logger.warning("[SkillAgent:%s] failed to parse opinion JSON", self.skill_id)
             return None
 
+        confidence = parsed.get("confidence")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            logger.warning("[SkillAgent:%s] rejected invalid confidence", self.skill_id)
+            return None
+        try:
+            confidence_value = float(confidence)
+        except (OverflowError, TypeError, ValueError):
+            logger.warning("[SkillAgent:%s] rejected invalid confidence", self.skill_id)
+            return None
+        if not math.isfinite(confidence_value) or not 0.0 <= confidence_value <= 1.0:
+            logger.warning("[SkillAgent:%s] rejected invalid confidence", self.skill_id)
+            return None
+
         return AgentOpinion(
             agent_name=self.agent_name,
             signal=parsed.get("signal"),  # None if missing — no silent default
-            confidence=float(parsed.get("confidence", 0.5)),
-            reasoning=parsed.get("reasoning", ""),
+            confidence=confidence_value,
+            reasoning=coerce_text(parsed.get("reasoning"), default=""),
             raw_data=parsed,
         )
 

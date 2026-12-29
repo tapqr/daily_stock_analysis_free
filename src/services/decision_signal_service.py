@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple, get_args
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from src.core.trading_calendar import MarketPhase
 from src.repositories.decision_signal_repo import (
     DecisionSignalCreateResult,
@@ -31,7 +32,11 @@ from src.schemas.decision_profile import (
     normalize_decision_profile,
     normalize_decision_profile_filter,
 )
-from src.schemas.decision_scale import action_for_score, score_action_conflicts_without_guardrail
+from src.schemas.decision_scale import (
+    action_for_score,
+    extract_decision_guardrail_reason,
+    score_action_conflicts_without_guardrail,
+)
 from src.services.portfolio_service import VALID_MARKETS
 from src.storage import (
     AnalysisHistory,
@@ -577,25 +582,9 @@ class DecisionSignalService:
         score: Optional[int],
         raw_action: Optional[str],
     ) -> Optional[str]:
-        dashboard = raw.get("dashboard") if isinstance(raw.get("dashboard"), dict) else {}
-        calibration = (
-            dashboard.get("decision_score_calibration")
-            if isinstance(dashboard.get("decision_score_calibration"), dict)
-            else {}
-        )
-        stability = (
-            dashboard.get("decision_stability")
-            if isinstance(dashboard.get("decision_stability"), dict)
-            else {}
-        )
-        for candidate in (
-            calibration.get("guardrail_reason"),
-            stability.get("reason"),
-            raw.get("guardrail_reason"),
-        ):
-            text = str(candidate or "").strip()
-            if text:
-                return text
+        reason = extract_decision_guardrail_reason(raw)
+        if reason:
+            return reason
 
         if score_action_conflicts_without_guardrail(score=score, action=raw_action):
             candidates = [operation_advice]
@@ -701,13 +690,10 @@ class DecisionSignalService:
         if value.tzinfo is not None:
             return to_utc_naive_datetime(value)
 
-        local_tz = datetime.now().astimezone().tzinfo
-        if local_tz is None or local_tz.utcoffset(value) is None:
-            return to_utc_naive_datetime(value)
-
         try:
-            return value.replace(tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
-        except (OverflowError, OSError):
+            # Naive history timestamps are server-local. Use the offset on the report date.
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
             return to_utc_naive_datetime(value)
 
     def _invalidate_history_bound_if_superseded(self, signal_id: int) -> None:
@@ -1108,6 +1094,9 @@ class DecisionSignalService:
     @classmethod
     def _normalize_stock_code(cls, value: Any, *, market: Optional[str] = None) -> str:
         raw = str(value or "").strip()
+        target = parse_analysis_target(raw)
+        if target.asset_type == ParseStatus.INDEX and target.canonical_id:
+            return target.canonical_id
         if market == "us":
             code = canonical_stock_code(raw)
         elif market == "hk":
@@ -1134,7 +1123,7 @@ class DecisionSignalService:
     def _normalize_market(value: Any) -> str:
         market = str(value or "").strip().lower()
         if market not in VALID_MARKETS:
-            raise ValueError("market must be one of cn, hk, us, jp, kr, tw")
+            raise ValueError("market must be one of cn, hk, us, jp, kr, tw, au")
         return market
 
     @classmethod

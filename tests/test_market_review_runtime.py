@@ -5,9 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.core.market_review_runtime import build_market_review_runtime, has_configured_llm_runtime
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
@@ -78,15 +75,33 @@ class TestMarketReviewRuntimeCompatibility(unittest.TestCase):
         self.assertIs(runtime_analyzer, analyzer)
         self.assertIsNone(runtime_search)
 
+    def test_build_market_review_runtime_defaults_legacy_public_discovery_off(self) -> None:
+        config = self._base_config()
+        del config.searxng_public_instances_enabled
+        config.has_search_capability_enabled = lambda: True
+        notifier = MagicMock()
+        search_service = MagicMock()
+
+        with patch("src.notification.NotificationService", return_value=notifier), \
+             patch("src.search_service.SearchService", return_value=search_service) as search_cls:
+            runtime_notifier, runtime_analyzer, runtime_search = build_market_review_runtime(config)
+
+        self.assertFalse(
+            search_cls.call_args.kwargs["searxng_public_instances_enabled"]
+        )
+        self.assertIs(runtime_notifier, notifier)
+        self.assertIsNone(runtime_analyzer)
+        self.assertIs(runtime_search, search_service)
+
     def test_build_market_review_runtime_supports_litellm_channel_model_list(self) -> None:
         config = self._base_config()
         config.litellm_model = ""
         config.llm_model_list = [
             {
-                "model_name": "openai/gpt-5.5",
+                "model_name": "openai/gpt-6.1-sol",
                 "litellm_params": {
                     "api_key": "openai-channel-key",
-                    "model": "openai/gpt-5.5",
+                    "model": "openai/gpt-6.1-sol",
                     "api_base": "https://api.openrouter.ai/v1",
                 },
             }
@@ -109,7 +124,7 @@ class TestMarketReviewRuntimeCompatibility(unittest.TestCase):
 
     def test_build_market_review_runtime_supports_explicit_litellm_model_only(self) -> None:
         config = self._base_config()
-        config.litellm_model = "openai/gpt-5.5"
+        config.litellm_model = "openai/gpt-6.1-sol"
 
         notifier = MagicMock()
         analyzer = MagicMock()

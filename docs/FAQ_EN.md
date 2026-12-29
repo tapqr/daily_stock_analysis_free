@@ -4,6 +4,23 @@ This document compiles common issues encountered by users and their solutions.
 
 ---
 
+## Source Installation
+
+### Windows dependency installation fails on long paths
+
+If `pip install -r requirements.txt` raises `OSError: [Errno 2]` for a file under `.venv\Lib\site-packages\litellm\` and mentions Windows long-path support, the full install path may exceed the Windows path-length limit.
+
+Clone or extract a fresh copy of the project into a short, writable directory such as `C:\dsa`. From that directory, use PowerShell to create a new virtual environment and reinstall the dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+See [Microsoft Learn](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation) for Windows long-path requirements.
+
+---
+
 ## Data Related
 
 ### Q1: US stock codes (e.g., AMD, AAPL) show incorrect prices during analysis?
@@ -101,8 +118,9 @@ This document compiles common issues encountered by users and their solutions.
    - Saving from WebUI triggers a config reload for the current process, and runtime reads continue from the latest persisted `.env`; for example, scheduled runs keep hot-reading the saved `STOCK_LIST`
    - If you pass the same keys as startup env vars (`--env-file .env`, `docker run -e ...`, or Compose `environment:`), those startup values can still win on later restarts; update or remove the same-name overrides if you want the WebUI-saved `.env` values to take over
    - To persist WebUI-saved config, point `ENV_FILE` at a writable data-volume file such as `/app/data/runtime.env`; do not bind-mount the host `.env` as a single file over `/app/.env`
-   - Saving `SCHEDULE_ENABLED`, `SCHEDULE_TIME`, or `SCHEDULE_TIMES` starts, stops, or rebuilds the runtime scheduler in long-running WebUI/API/Desktop processes
+   - Saving `SCHEDULE_ENABLED`, `SCHEDULE_TIME`, or `SCHEDULE_TIMES` starts, stops, or rebuilds the runtime scheduler in long-running WebUI/API/Desktop processes; restarting a `--serve-only` or Desktop process restores enabled daily jobs without immediately running an analysis at startup
    - `SCHEDULE_RUN_IMMEDIATELY` and `RUN_IMMEDIATELY` remain startup/one-shot settings; saving them does not immediately trigger an analysis run
+   - `SCHEDULE_STARTUP_DEDUP` controls the daily dedup of the CLI scheduler startup-immediate run (the startup catch-up run is skipped when a successful full analysis is already recorded for today; see the configuration table in `docs/full-guide_EN.md`); it is likewise a startup-time setting
 3. **Manual `.env` edits in Docker**: Restart the container after changes
    ```bash
    docker-compose down && docker-compose up -d
@@ -164,8 +182,21 @@ First confirm whether `LITELLM_CONFIG` or `LLM_CHANNELS` is active, because eith
 1. **Auto-chunking**: Latest version implements automatic long message splitting
 2. **Single stock push mode**: Set `SINGLE_STOCK_NOTIFY=true`, push immediately after each stock analysis
 3. **Brief report**: Set `REPORT_TYPE=simple` for simplified format
+4. **Local file fallback**: Even with no notification channel configured, `SINGLE_STOCK_NOTIFY=true` still saves each stock report to `reports/report_YYYYMMDD_<stock_code>.md`
 
 ---
+
+### Q8.1: Analysis finished, but no report file was created under `reports/`?
+
+**Common causes**:
+1. `STOCK_LIST` is empty and market review was not enabled for this run
+2. The stock list is non-empty, but every stock analysis failed so no successful result was produced
+3. Stock results were produced, but writing to `reports/` failed (for example due to permissions or mount issues)
+
+**Current behavior**:
+1. CLI-triggered analysis now logs the exact failure reason for these cases
+2. Standalone non-`--serve` runs now return a non-zero exit code so workflows do not treat “no report generated” as success
+3. In single-stock push mode, local Markdown report saving still happens even when notifications are not configured
 
 ### Q9: Not receiving Telegram push messages?
 
@@ -217,8 +248,8 @@ First confirm whether `LITELLM_CONFIG` or `LLM_CHANNELS` is active, because eith
 # No need to configure GEMINI_API_KEY
 OPENAI_API_KEY=sk-xxxxxxxx
 OPENAI_BASE_URL=https://api.deepseek.com
-OPENAI_MODEL=deepseek-v4-flash
-# deepseek-chat / deepseek-reasoner remain compatible, but DeepSeek marks them deprecated after 2026/07/24
+OPENAI_MODEL=deepseek-flash
+# deepseek-chat / deepseek-reasoner remain compatible, but DeepSeek marks them deprecated after 2026/07/24; deepseek-v4-flash is a temporary legacy alias
 ```
 
 Supported model services:
@@ -269,7 +300,7 @@ Work through the following 5 checkpoints in order:
    - If Ollama runs on a different host, set `OLLAMA_API_BASE` to its actual IP, e.g. `http://192.168.1.100:11434`.
    - Make sure port 11434 is open and Ollama binds the right address (`OLLAMA_HOST=0.0.0.0:11434`).
 
-> See [LLM Config Guide → Example 4 (Ollama)](LLM_CONFIG_GUIDE_EN.md#example-4-ollama) for a complete configuration example.
+> See [LLM Config Guide → Local Models (Ollama / Hermes)](LLM_CONFIG_GUIDE_EN.md#local-models-ollama--hermes) for a complete configuration example.
 
 ---
 
@@ -301,7 +332,30 @@ Work through the following 5 checkpoints in order:
 
 ---
 
-### Q14.1: Where is the software version stored when I install with Docker?
+### Q14.1: Network/DNS resolution fails inside Docker (e.g., `api.tushare.pro` or `searchapi.eastmoney.com` cannot be resolved)?
+
+**Symptom**: Logs report `Temporary failure in name resolution` or `NameResolutionError`, preventing both stock data APIs and LLM APIs from connecting.
+
+**Cause**: On a custom Docker bridge network, containers rely on Docker's embedded DNS, which can fail behind side-router or specialized corporate/LAN DNS setups.
+
+**Solutions** (try in order):
+
+1. **Configure explicit DNS servers**: Add a `dns` block under `x-common` in `docker/docker-compose.yml`:
+   ```yaml
+   dns:
+     - 223.5.5.5
+     - 119.29.29.29
+     - 8.8.8.8
+   ```
+   Then run `docker-compose down` followed by `docker-compose up -d --force-recreate` to recreate the containers.
+
+2. **Switch to host networking**: If explicit DNS still fails, add `network_mode: host` to the `server` service and remove its `ports` mapping. In host mode `ports` is ignored and **the port is controlled by `--port` in `command`**. If the default port is already in use on the host, change it (for example `API_PORT=8080` in `.env`; if `API_PORT` is unset, Compose also reads `WEBUI_PORT`, with `API_PORT` taking precedence when both are set) and access `http://localhost:8080`.
+
+> 📌 Related Issue: [#372](https://github.com/ZhuLinsen/daily_stock_analysis/issues/372)
+
+---
+
+### Q14.2: Where is the software version stored when I install with Docker?
 
 **Short answer**: For Docker users, the authoritative version is **the image tag you actually deployed**, not a hardcoded constant in a Python source file.
 
@@ -320,9 +374,40 @@ Work through the following 5 checkpoints in order:
 
 ---
 
+## Desktop App
+
+### Q15: macOS says the desktop app is damaged or cannot be opened?
+
+**Cause**: Current macOS DMG builds apply inside-out ad-hoc signatures during packaging so Apple Silicon (`arm64`) binaries can run, but are still not signed and notarized with an Apple Developer certificate. After a browser download, macOS Gatekeeper may attach the quarantine attribute and block startup.
+
+**Solution**:
+
+1. Download only from the project's [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases), and select the package matching your Mac architecture. Do not bypass Gatekeeper for third-party copies or files from an untrusted source.
+2. Drag `Daily Stock Analysis` into Applications, then first try **System Settings → Privacy & Security → Open Anyway**.
+3. If it still does not start and you have verified that it came from the official project Release, remove quarantine only from this app and launch it:
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Daily Stock Analysis.app"
+   open "/Applications/Daily Stock Analysis.app"
+   ```
+
+4. For earlier `v3.35.0` Apple Silicon builds that lacked ad-hoc signatures and still fail to launch after clearing quarantine, **prefer upgrading to a newer Release DMG**; to re-sign in place, sign the frozen backend Mach-O binaries under `Contents/Resources/backend` before re-signing the outer `.app` bundle (`codesign --deep` skips `Contents/Resources/backend`):
+
+   ```bash
+   find "/Applications/Daily Stock Analysis.app/Contents/Resources/backend" -type f -exec sh -c 'file -b "$1" | grep -q "Mach-O" && codesign --force --sign - --timestamp=none "$1"' _ {} \;
+   codesign --force --deep --sign - --timestamp=none "/Applications/Daily Stock Analysis.app"
+   open "/Applications/Daily Stock Analysis.app"
+   ```
+
+Replace the path if the app is not in `/Applications`. Never run `xattr` against the entire `/Applications` directory. This is a temporary way to allow a trusted unnotarized app; it is not a substitute for Developer ID signing or notarization. See the [desktop packaging guide](desktop-package.md#macos-提示应用已损坏无法打开) for the complete troubleshooting notes.
+
+> Related Issue: [#2113](https://github.com/ZhuLinsen/daily_stock_analysis/issues/2113)
+
+---
+
 ## Other Issues
 
-### Q15: How to run only market review, without stock analysis?
+### Q16: How to run only market review, without stock analysis?
 
 **Method**:
 ```bash
@@ -335,11 +420,44 @@ python main.py --market-only
 
 ---
 
-### Q16: Buy/Hold/Sell counts in analysis results are incorrect?
+### Q17: Buy/Hold/Sell counts in analysis results are incorrect?
 
 **Cause**: Earlier versions used regex matching for statistics, may not match actual recommendations.
 
 **Solution**: Fixed in latest version, AI model now directly outputs `decision_type` field for accurate statistics.
+
+---
+
+### Q18: Why does a manual weekend trigger in GitHub Actions still skip as a non-trading day?
+
+**Symptom**: Even when manually triggering a run (or after configuring `TRADING_DAY_CHECK_ENABLED`), the log reports that all target markets are closed today and skips execution.
+
+**Solutions**:
+1. Open `Actions → 每日股票分析 → Run workflow`
+2. Set `force_run` to `true` when manually triggering (forces a single run)
+3. To disable trading-day checks permanently, configure in `Settings → Secrets and variables → Actions`:
+   ```bash
+   TRADING_DAY_CHECK_ENABLED=false
+   ```
+
+**Rules**:
+- `TRADING_DAY_CHECK_ENABLED=true` and `force_run=false`: skip non-trading days (default)
+- `force_run=true`: execute this run even on a non-trading day
+- `TRADING_DAY_CHECK_ENABLED=false`: bypass trading-day checks for both scheduled and manual runs
+
+---
+
+### Q19: Why didn't GitHub Actions run automatically on schedule in my fork, and how do I keep it updated?
+
+**Causes**:
+1. GitHub disables scheduled workflows on newly forked repositories until you manually enable them in the `Actions` tab.
+2. GitHub automatically pauses `schedule` triggers in any repository with **no repository activity for 60 days**.
+3. Local edits to `.github/workflows/*.yml` can block `Sync fork`.
+
+**Solution**:
+1. Click `Sync fork` -> `Update branch` on your GitHub repository page regularly (prefer configuring everything via `Secrets and variables` instead of editing workflow files).
+2. Re-enable the workflow under `Actions -> 每日股票分析 -> Enable workflow` if it was paused after 60 days of inactivity.
+3. For local runs, execute `python main.py --doctor` for an offline, redacted diagnostic summary of your config, LLM readiness, notifications, and storage permissions.
 
 ---
 
@@ -352,4 +470,4 @@ If the above content doesn't solve your issue, welcome to:
 
 ---
 
-*Last updated: 2026-04-20*
+*Last updated: 2026-11-28*

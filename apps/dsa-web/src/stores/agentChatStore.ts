@@ -1,13 +1,15 @@
 import { create } from 'zustand';
-import { agentApi, isAbortError } from '../api/agent';
-import type { ChatSessionItem, ChatStreamRequest } from '../api/agent';
+import { agentApi, decodeChatState, isAbortError } from '../api/agent';
+import type { ActiveStockContext, ChatSessionItem, ChatStateFields, ChatStreamRequest, DecodedChatState } from '../api/agent';
 import {
+  createLocalizedParsedApiError,
   createParsedApiError,
   getParsedApiError,
   isApiRequestError,
   isParsedApiError,
   type ParsedApiError,
 } from '../api/error';
+import { resolveActiveUiLanguage } from '../utils/format';
 import { generateUUID } from '../utils/uuid';
 
 const STORAGE_KEY_SESSION = 'dsa_chat_session_id';
@@ -18,6 +20,7 @@ export interface ProgressStep {
   stage?: string;
   tool?: string;
   display_name?: string;
+  summary?: string;
   status?: string;
   success?: boolean;
   duration?: number;
@@ -53,14 +56,15 @@ export interface StreamMeta {
   onAccepted?: (event: StreamAcceptedEvent) => void;
 }
 
-export interface StreamAcceptedEvent {
+export interface StreamAcceptedEvent extends ChatStateFields {
   type: 'accepted';
-  backend: 'litellm' | 'codex_app_server';
+  backend: 'litellm';
   request_id: string;
   session_id: string;
+  session_state?: { selected_skill_ids: string[] | null };
 }
 
-type StreamTerminalStatus = 'cancelled' | 'timeout' | null;
+type StreamTerminalStatus = 'timeout' | null;
 
 type StreamFailureEvent = {
   type: string;
@@ -71,12 +75,6 @@ type StreamFailureEvent = {
   backend?: string;
   error_code?: string;
 };
-
-function streamFailureFallback(event: StreamFailureEvent, defaultMessage: string): string {
-  return event.backend === 'codex_app_server'
-    ? 'Codex Agent 暂时无法完成本次问股，请查看 Agent 设置中的运行状态。'
-    : defaultMessage;
-}
 
 function getFirstMeaningfulStreamError(...candidates: Array<unknown>): unknown {
   for (const candidate of candidates) {
@@ -95,22 +93,48 @@ function getFirstMeaningfulStreamError(...candidates: Array<unknown>): unknown {
   return undefined;
 }
 
+type LocalizedFallback = {
+  zh: string;
+  en: string;
+};
+
 function getStreamFailureError(
   event: StreamFailureEvent,
-  fallbackMessage: string,
+  fallbackMessage: LocalizedFallback,
 ): ParsedApiError {
-  return getParsedApiError(
-    getFirstMeaningfulStreamError(
-      event.error,
-      event.message,
-      event.content,
-      fallbackMessage,
-    ),
+  if (event.error_code === 'session_state_conflict') {
+    return getParsedApiError({ code: event.error_code, message: event.message });
+  }
+  const meaningful = getFirstMeaningfulStreamError(
+    event.error,
+    event.message,
+    event.content,
   );
+  return createLocalizedParsedApiError((language) => {
+    const parsed = getParsedApiError(
+      meaningful !== undefined
+        ? meaningful
+        : (language === 'en' ? fallbackMessage.en : fallbackMessage.zh),
+      language,
+    );
+    return event.error_code ? { ...parsed, code: event.error_code } : parsed;
+  });
 }
 
 interface AgentChatState {
   messages: Message[];
+  selectedSkillIds: string[] | null;
+  savedSkillIds: string[] | null;
+  activeStockContext: ActiveStockContext | null;
+  stateContract: 'unbound' | DecodedChatState['contract'];
+  sessionGeneration: string | null;
+  sessionStateVersion: number | null;
+  stateSource: 'detail' | 'accepted' | null;
+  sessionEpoch: number;
+  instanceBindingEpoch: number;
+  detailReadSequence: number;
+  skillDraftRevision: number;
+  skillDraftDirty: boolean;
   loading: boolean;
   progressSteps: ProgressStep[];
   sessionId: string;
@@ -122,18 +146,17 @@ interface AgentChatState {
   hasInitialLoad: boolean;
   abortController: AbortController | null;
   activeRequestId: string | null;
-  serverCancellation: boolean;
-  stopping: boolean;
   terminalStatus: StreamTerminalStatus;
-  stopError: boolean;
 }
 
 interface AgentChatActions {
+  setSelectedSkillIds: (skillIds: string[]) => void;
   setCurrentRoute: (path: string) => void;
   clearCompletionBadge: () => void;
   loadSessions: () => Promise<void>;
   loadInitialSession: () => Promise<void>;
   switchSession: (targetSessionId: string) => Promise<void>;
+  refreshSession: () => Promise<void>;
   startNewChat: () => void;
   stopStream: () => Promise<void>;
   startStream: (payload: ChatStreamRequest, meta?: StreamMeta) => Promise<void>;
@@ -144,20 +167,84 @@ const getInitialSessionId = (): string =>
     ? localStorage.getItem(STORAGE_KEY_SESSION) || generateUUID()
     : generateUUID();
 
+const emptySessionState = {
+  activeStockContext: null, savedSkillIds: null, selectedSkillIds: null,
+  stateContract: 'unbound' as const, sessionGeneration: null, sessionStateVersion: null,
+  stateSource: null, skillDraftRevision: 0, skillDraftDirty: false,
+};
+const emptyStreamState = {
+  loading: false, progressSteps: [], abortController: null, activeRequestId: null,
+  terminalStatus: null,
+};
+
+// null rejects the response. {} keeps the newer state but can still acknowledge
+// an accepted message from this owned request. Versions only compare within an instance.
+function mergeChatState(current: AgentChatState, incoming: DecodedChatState,
+  source: 'detail' | 'accepted', bindingEpoch: number, draftRevision: number): Partial<AgentChatState> | null {
+  const sameInstance = incoming.contract === 'authoritative'
+    && incoming.sessionGeneration !== null && incoming.sessionGeneration === current.sessionGeneration;
+  if (!sameInstance) {
+    if (bindingEpoch !== current.instanceBindingEpoch) return null;
+    if (source === 'accepted' && incoming.contract === 'authoritative' && current.sessionGeneration !== null) return null;
+  }
+  if (sameInstance && current.sessionStateVersion !== null && incoming.sessionStateVersion !== null) {
+    if (incoming.sessionStateVersion < current.sessionStateVersion) return source === 'detail' ? null : {};
+    if (source === 'accepted' && incoming.sessionStateVersion === current.sessionStateVersion
+      && current.stateSource === 'detail') return {};
+  }
+  const bindingChanged = current.sessionGeneration !== incoming.sessionGeneration
+    || (current.stateContract === 'authoritative' && incoming.contract === 'legacy');
+  return {
+    stateContract: incoming.contract,
+    activeStockContext: incoming.activeStockContext,
+    sessionGeneration: incoming.sessionGeneration,
+    sessionStateVersion: incoming.sessionStateVersion,
+    savedSkillIds: incoming.selectedSkillIds,
+    ...(draftRevision === current.skillDraftRevision && (source === 'accepted' || !current.skillDraftDirty)
+      ? { selectedSkillIds: incoming.selectedSkillIds, skillDraftDirty: false } : {}),
+    stateSource: source,
+    instanceBindingEpoch: current.instanceBindingEpoch + (bindingChanged ? 1 : 0),
+  };
+}
+
 export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set, get) => {
-  const deliverServerCancellation = async (requestId: string): Promise<void> => {
+  const resetSession = (sessionId: string) => {
+    const previous = get();
+    previous.abortController?.abort();
+    set({ ...emptySessionState, ...emptyStreamState, sessionId, messages: [], chatError: null,
+      sessionEpoch: previous.sessionEpoch + 1, instanceBindingEpoch: previous.instanceBindingEpoch + 1,
+      detailReadSequence: previous.detailReadSequence + 1 });
+    localStorage.setItem(STORAGE_KEY_SESSION, sessionId);
+  };
+  const readDetail = async () => {
+    const owner = get();
+    const sequence = owner.detailReadSequence + 1;
+    set({ detailReadSequence: sequence });
+    const ownsRead = () => get().sessionId === owner.sessionId
+      && get().sessionEpoch === owner.sessionEpoch && get().detailReadSequence === sequence;
     try {
-      await agentApi.cancelChatStream(requestId);
-    } catch {
+      const detail = await agentApi.getChatSessionMessages(owner.sessionId);
+      if (!ownsRead() || detail.session_id !== owner.sessionId) return;
+      const decoded = decodeChatState(detail, 'detail');
       const current = get();
-      if (current.activeRequestId === requestId && current.loading) {
-        set({ stopping: false, stopError: true });
-      }
+      const patch = mergeChatState(current, decoded, 'detail', owner.instanceBindingEpoch, owner.skillDraftRevision);
+      if (!patch) return;
+      const replacedInstance = current.sessionGeneration !== null
+        && current.sessionGeneration !== decoded.sessionGeneration;
+      if (replacedInstance) current.abortController?.abort();
+      set({ ...patch, ...(replacedInstance ? emptyStreamState : {}),
+        messages: detail.messages.map((m) => ({ id: m.id, role: m.role, content: m.content })), chatError: null });
+    } catch (error) {
+      if (ownsRead()) set({ chatError: getParsedApiError(error) });
     }
   };
 
   return {
   messages: [],
+  ...emptySessionState,
+  sessionEpoch: 0,
+  instanceBindingEpoch: 0,
+  detailReadSequence: 0,
   loading: false,
   progressSteps: [],
   sessionId: getInitialSessionId(),
@@ -169,10 +256,10 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   hasInitialLoad: false,
   abortController: null,
   activeRequestId: null,
-  serverCancellation: false,
-  stopping: false,
   terminalStatus: null,
-  stopError: false,
+
+  setSelectedSkillIds: (skillIds) => set((s) => ({ selectedSkillIds: [...skillIds],
+    skillDraftRevision: s.skillDraftRevision + 1, skillDraftDirty: true })),
 
   setCurrentRoute: (path) => set({ currentRoute: path }),
 
@@ -191,115 +278,61 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   },
 
   loadInitialSession: async () => {
-    const { hasInitialLoad } = get();
+    const { hasInitialLoad, sessionEpoch, instanceBindingEpoch, activeRequestId, sessionId } = get();
     if (hasInitialLoad) return;
+    const savedId = localStorage.getItem(STORAGE_KEY_SESSION);
     set({ hasInitialLoad: true, sessionsLoading: true });
 
     try {
       const sessionList = await agentApi.getChatSessions();
+      if (get().sessionEpoch !== sessionEpoch) return;
       set({ sessions: sessionList });
 
-      const savedId = localStorage.getItem(STORAGE_KEY_SESSION);
+      // A list can update presentation without owning a destructive restore.
+      // First acceptance changes the instance binding, not the route epoch;
+      // a newly started creation request must also keep its live stream.
+      const current = get();
+      if (current.instanceBindingEpoch !== instanceBindingEpoch
+        || current.sessionId !== sessionId || current.activeRequestId !== activeRequestId) return;
       if (savedId) {
         const sessionExists = sessionList.some((s) => s.session_id === savedId);
         if (sessionExists) {
-          const msgs = await agentApi.getChatSessionMessages(savedId);
-          if (msgs.length > 0) {
-            set({
-              messages: msgs.map((m) => ({
-                id: m.id,
-                role: m.role,
-                content: m.content,
-              })),
-            });
-          }
+          if (get().sessionId !== savedId) resetSession(savedId);
+          await readDetail();
         } else {
-          const newId = generateUUID();
-          set({ sessionId: newId });
-          localStorage.setItem(STORAGE_KEY_SESSION, newId);
+          resetSession(generateUUID());
         }
       } else {
         localStorage.setItem(STORAGE_KEY_SESSION, get().sessionId);
       }
-    } catch {
-      // Ignore
+    } catch (error) {
+      if (get().sessionEpoch === sessionEpoch) set({ chatError: getParsedApiError(error) });
     } finally {
       set({ sessionsLoading: false });
     }
   },
 
   switchSession: async (targetSessionId) => {
-    const { sessionId, messages, abortController } = get();
+    const { sessionId, messages } = get();
     if (targetSessionId === sessionId && messages.length > 0) return;
-
-    abortController?.abort();
-    set({
-      messages: [],
-      sessionId: targetSessionId,
-      loading: false,
-      progressSteps: [],
-      chatError: null,
-      abortController: null,
-      activeRequestId: null,
-      serverCancellation: false,
-      stopping: false,
-      terminalStatus: null,
-      stopError: false,
-    });
-    localStorage.setItem(STORAGE_KEY_SESSION, targetSessionId);
-
-    try {
-      const msgs = await agentApi.getChatSessionMessages(targetSessionId);
-      if (get().sessionId !== targetSessionId) {
-        return;
-      }
-      set({
-        messages: msgs.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-        })),
-      });
-    } catch {
-      // Ignore
-    }
+    resetSession(targetSessionId);
+    await readDetail();
   },
 
+  refreshSession: readDetail,
+
   startNewChat: () => {
-    // Abort any in-flight stream so the old request does not keep running
-    get().abortController?.abort();
-    const newId = generateUUID();
-    set({
-      sessionId: newId,
-      messages: [],
-      loading: false,
-      progressSteps: [],
-      chatError: null,
-      abortController: null,
-      activeRequestId: null,
-      serverCancellation: false,
-      stopping: false,
-      terminalStatus: null,
-      stopError: false,
-    });
-    localStorage.setItem(STORAGE_KEY_SESSION, newId);
+    resetSession(generateUUID());
   },
 
   stopStream: async () => {
-    const state = get();
-    if (!state.loading || state.stopping) return;
-    if (!state.serverCancellation || !state.activeRequestId) {
-      state.abortController?.abort();
-      return;
-    }
-
-    set({ stopping: true, stopError: false });
-    await deliverServerCancellation(state.activeRequestId);
+    get().abortController?.abort();
   },
 
   startStream: async (payload, meta) => {
     if (get().loading) return;
-    const { abortController: prevAc, sessionId: storeSessionId } = get();
+    const { abortController: prevAc, sessionId: storeSessionId, sessionEpoch,
+      sessionGeneration, instanceBindingEpoch, skillDraftRevision } = get();
     prevAc?.abort();
 
     const ac = new AbortController();
@@ -307,23 +340,22 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     set({
       abortController: ac,
       activeRequestId: requestId,
-      serverCancellation: false,
-      stopping: false,
       terminalStatus: null,
-      stopError: false,
     });
 
+    const isCurrentlyEnglish = () => resolveActiveUiLanguage() === 'en';
+    const startIsEnglish = isCurrentlyEnglish();
     const streamSessionId = payload.session_id || storeSessionId;
     const ownsStream = () => {
       const state = get();
       return state.abortController === ac
         && state.activeRequestId === requestId
-        && state.sessionId === streamSessionId;
+        && state.sessionId === streamSessionId && state.sessionEpoch === sessionEpoch;
     };
     const skillNames = meta?.skillNames?.length
       ? meta.skillNames
-      : [meta?.skillName ?? '通用'];
-    const skillName = skillNames.join('、');
+      : [meta?.skillName ?? (startIsEnglish ? 'General' : '通用')];
+    const skillName = skillNames.join(startIsEnglish ? ', ' : '、');
 
     const userMessage: Message = {
       id: Date.now().toString(),
@@ -343,7 +375,8 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
 
     try {
       const response = await agentApi.chatStream(
-        { ...payload, session_id: streamSessionId, request_id: requestId },
+        { ...payload, session_id: streamSessionId, request_id: requestId,
+          ...(sessionGeneration ? { session_generation: sessionGeneration } : {}) },
         { signal: ac.signal },
       );
       const reader = response.body!.getReader();
@@ -354,32 +387,48 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       let receivedDoneEvent = false;
       let acceptedEvent: StreamAcceptedEvent | null = null;
       const currentProgressSteps: ProgressStep[] = [];
-      const protocolError = (message: string) => createParsedApiError({
-        title: '请求未被接受',
-        message: 'Agent 没有确认接收本次问题，请保留当前内容后重试。',
-        rawMessage: message,
-        category: 'upstream_network',
+      const protocolError = (message: string) => createLocalizedParsedApiError((language) => {
+        const currentIsEnglish = language === 'en';
+        return createParsedApiError({
+          title: currentIsEnglish ? 'Request not accepted' : '请求未被接受',
+          message: currentIsEnglish
+            ? 'The Agent did not acknowledge this message. Keep your input and try again.'
+            : 'Agent 没有确认接收本次问题，请保留当前内容后重试。',
+          rawMessage: message,
+          category: 'upstream_network',
+        });
       });
       const processLine = (line: string) => {
         if (!line.startsWith('data: ') || !ownsStream() || ac.signal.aborted) return;
 
         const event = JSON.parse(line.slice(6)) as ProgressStep;
+        if (event.type !== 'accepted' && (
+          (event.request_id !== undefined && event.request_id !== requestId)
+          || (event.session_id !== undefined && event.session_id !== streamSessionId)
+        )) return;
         if (event.type === 'accepted') {
           if (acceptedEvent) {
             throw protocolError('Agent stream emitted accepted more than once.');
           }
           if (
-            (event.backend !== 'litellm' && event.backend !== 'codex_app_server')
+            event.backend !== 'litellm'
             || event.request_id !== requestId
             || event.session_id !== streamSessionId
           ) {
             throw protocolError('Agent stream emitted an invalid accepted event.');
           }
+          const decoded = decodeChatState(event, 'accepted');
+          const statePatch = mergeChatState(get(), decoded, 'accepted', instanceBindingEpoch, skillDraftRevision);
+          if (!statePatch) {
+            // This request belonged to an instance superseded by a valid detail.
+            ac.abort();
+            return;
+          }
           acceptedEvent = event as StreamAcceptedEvent;
           finalBackend = acceptedEvent.backend;
           set((s) => ({
+            ...statePatch,
             messages: [...s.messages, { ...userMessage, backend: acceptedEvent!.backend }],
-            serverCancellation: acceptedEvent!.backend === 'codex_app_server',
             sessions: s.sessions.some((x) => x.session_id === streamSessionId)
               ? s.sessions
               : [
@@ -396,17 +445,19 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           meta?.onAccepted?.(acceptedEvent);
           return;
         }
+        if (event.type === 'error') {
+          const failureEvent = event as unknown as StreamFailureEvent;
+          throw getStreamFailureError(
+            failureEvent,
+            { zh: '分析出错', en: 'Analysis error' },
+          );
+        }
         if (!acceptedEvent) {
           throw protocolError(`Agent stream emitted ${event.type || 'an unknown event'} before accepted.`);
         }
         if (event.type === 'done') {
-          set({ stopError: false });
           receivedDoneEvent = true;
           const doneEvent = event as unknown as StreamFailureEvent;
-          if (doneEvent.error_code === 'cancelled') {
-            set({ terminalStatus: 'cancelled' });
-            return;
-          }
           if (doneEvent.error_code === 'timeout') {
             set({ terminalStatus: 'timeout' });
             return;
@@ -414,20 +465,14 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           if (doneEvent.success === false) {
             throw getStreamFailureError(
               doneEvent,
-              streamFailureFallback(doneEvent, '大模型调用出错，请检查 API Key 配置'),
+              {
+                zh: '大模型调用出错，请检查 API Key 配置',
+                en: 'LLM call failed; please check your API Key configuration',
+              },
             );
           }
           finalContent = doneEvent.content ?? '';
           return;
-        }
-
-        if (event.type === 'error') {
-          set({ stopError: false });
-          const failureEvent = event as unknown as StreamFailureEvent;
-          throw getStreamFailureError(
-            failureEvent,
-            streamFailureFallback(failureEvent, '分析出错'),
-          );
         }
 
         currentProgressSteps.push(event);
@@ -467,11 +512,16 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       }
 
       if (!receivedDoneEvent && !ac.signal.aborted) {
-        throw createParsedApiError({
-          title: '回复未完整返回',
-          message: 'Agent 流式响应在完成前中断，请重试。',
-          rawMessage: 'Agent stream ended before a done event was received.',
-          category: 'upstream_network',
+        throw createLocalizedParsedApiError((language) => {
+          const currentIsEnglish = language === 'en';
+          return createParsedApiError({
+            title: currentIsEnglish ? 'Incomplete response' : '回复未完整返回',
+            message: currentIsEnglish
+              ? 'The Agent stream was interrupted before completion. Please try again.'
+              : 'Agent 流式响应在完成前中断，请重试。',
+            rawMessage: 'Agent stream ended before a done event was received.',
+            category: 'upstream_network',
+          });
         });
       }
 
@@ -485,7 +535,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             {
               id: (Date.now() + 1).toString(),
               role: 'assistant',
-              content: finalContent || '（无内容）',
+              content: finalContent || (isCurrentlyEnglish() ? '(No content)' : '（无内容）'),
               skills: payload.skills,
               skill: payload.skills?.[0],
               skillNames,
@@ -517,8 +567,6 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           progressSteps: [],
           abortController: null,
           activeRequestId: null,
-          serverCancellation: false,
-          stopping: false,
         });
         await get().loadSessions();
       }

@@ -79,6 +79,34 @@ Web 展示必须把这些 wire value 映射为当前 UI 语言的用户可读标
 
 这些接口继承现有 `/api/v1/*` 管理员鉴权；`ADMIN_AUTH_ENABLED=true` 时需要有效管理员会话 Cookie。
 
+## 决策风格历史表现
+
+#1758 在现有 `GET /api/v1/decision-signals/outcomes/stats` 响应中追加 `profile_calibration`，没有新增 endpoint、数据库表、配置项或行情请求。旧的全局统计字段和八类单维 breakdown 保持原口径；一条样本仍是一条 `(signal_id, horizon, engine_version)` outcome 记录，同一信号的不同复盘周期会分别计数，不能理解成独立信号数量。
+
+`profile_calibration.minimum_completed_sample_size` 固定为 `30`，breakdowns 包含：
+
+- `decision_profile`
+- `decision_profile_action`
+- `decision_profile_horizon`
+- `decision_profile_market_phase`
+- `decision_profile_data_quality_level`
+- `profile_source`
+
+每个 bucket 的 `dimensions` 都是结构化字段，不使用拼接字符串。Profile 校准按以下来源解释：
+
+- `decision_profile` 读取关联信号的当前正式字段；`NULL` 或非法值归入 `unknown`，不会回退为 `balanced`。
+- `profile_source` 读取关联信号的当前 metadata，只接受 `auto_default`、`backfill_defaulted`、`legacy_unknown`、`user_selected`，其他情况归入 `unknown`。这是当前归因而非 outcome 时点快照，metadata 被合法替换后统计归属可能变化。
+- `action`、`horizon`、`market_phase`、`data_quality_level` 读取 outcome 已冻结字段。新建 outcome 时 data quality 优先使用 `data_quality_summary` 的显式 level；summary 缺失或有效 JSON 中没有显式 level 时，才使用规范化后的 `metadata.data_quality_level`。已存在的 outcome 不会被这项读取规则静默重写。
+
+每个 bucket 独立使用 `completed >= 30` 的门槛，父 bucket、全局样本或其他 sibling bucket 都不能解锁它。样本不足时 counts 仍返回，但 `hit_rate_pct`、`avg_stock_return_pct`、`miss_rate_pct`、`unable_rate_pct`、`max_adverse_excursion_pct` 全部为 `null`；Web 只展示样本量和“样本不足，仅供观察。”。样本充足时：
+
+- 命中率为 `hit / (hit + miss)`，未命中率为 `miss / (hit + miss)`，neutral 不进入这两个分母。
+- 无法评估率为 `unable / total`。
+- 标的平均区间涨跌沿用已有 completed outcome 的 `stock_return_pct` 平均值，不代表策略或组合收益。
+- 最大不利波动只使用 outcome 已保存的价格。`buy/add/hold/watch/alert` 按 `(start_price - min_low) / start_price`，`sell/reduce/avoid` 按 `(max_high - start_price) / start_price`，结果不小于 0；价格缺失、非有限或起始价非正时该行不可计算。Bucket 返回可计算行中的最大值；没有可计算行时为 `null`，不会为补齐指标读取行情。
+
+Web 在原有“信号表现统计”卡片内提供“保守 / 均衡 / 进取”三个用户入口，固定默认选择均衡，并只提供“按建议动作”和“按复盘周期”两个细分视图。它不排名、不推荐风格，也不增加请求、路由、导航或设置项；旧后端没有 `profile_calibration` 时仍显示原统计卡片。
+
 ## Reassess preview 与 persist
 
 `reassess` 只使用 `source_report_id` 对应的持久化历史报告快照。`persist=false` 用于用户确认前预览；`persist=true` 会以相同 `source_report_id + decision_profile` 在服务端重新计算，不信任之前 preview 或客户端缓存的任何决策字段。
@@ -103,6 +131,7 @@ Web 展示必须把这些 wire value 映射为当前 UI 语言的用户可读标
 - Preview 成功返回 `preview`、`item=null`、`created=false`；它不写库，也不进入列表、latest 或时间线。
 - Persist 成功返回 `preview=null`、后端权威 `item` 和 `persist_status`。`persist_status=created` 表示新建；`existing` 表示同一字段化 identity 的记录已存在且未被改写；`refreshed` 表示按既有 expired refresh / dimension-fill 语义复用并刷新记录。兼容字段 `created` 只在 `created` 时为 `true`。`persist_status` 只描述本次写入 disposition，不代表 `item.status` 必然为 active；新建的历史信号也可能因到期或被较新相反信号取代而以 `expired/invalidated` 返回。
 - Reassess persist 与 lazy backfill 使用同一历史生命周期：`created_at` 锚定来源报告时间，`expires_at` 从报告时间、horizon、market 及持久化的 `market_phase_summary` 计算。阶段摘要只保留 `phase/session_date/minutes_to_open/minutes_to_close`；不会用保存当天或实时行情重新赋予有效期。
+- 如果来源报告的创建时间没有时区信息，系统会将它视为服务器本地时间，按报告生成当日的夏令时规则换算为 UTC。
 - 同 profile 相反信号的失效顺序同样按历史信号不可变的 `created_at` 判断，expired refresh 的 `updated_at` 不改变历史优先级。保存旧报告不得淘汰较新的相反信号；仍在有效期内但已被较新相反信号取代的历史 item 会以 `invalidated` 返回，且 API 返回失效处理后的最终数据库状态。
 - `created` item 写入 `source_type=analysis`、原 `source_report_id`、`source_agent=decision_profile_reassess`、`trigger_source=web:decision_profile_reassess` 和正式 `decision_profile`；metadata 保存 `profile_source=user_selected`、`profile_policy_version`、`signal_generation_version`、`scoring_version`、`scoring_breakdown`、`data_quality_level` 和完整 `guardrail_result`。
 - `existing` item 原样保留最初的 source fields 和 metadata。例如普通分析已经自动生成同 identity 的 `balanced/auto_default` 信号时，用户再次确认 balanced reassess 会返回该记录，不覆盖为 `user_selected`，也不会声称新建成功。终态 existing 不会重新激活。
@@ -131,7 +160,7 @@ Web 入口位于 `/decision-signals`：
 - 时间线支持 profile filter，复用 list API 的 server-side `decision_profile` 查询；`unknown` 只用于筛选和展示 legacy `NULL` 行。普通高级列表不新增 profile filter。
 - 信号表现统计保持全局已复盘 outcome 口径，不等于当前可见信号数量，也不随当前股票或高级列表筛选变化；当已复盘样本数为 0 时，Web 显示零样本空状态而不是一组 `0/-` 指标。
 - Web 展示优先读取正式 `decision_profile` 字段，只有字段缺失时才回退 legacy metadata；历史缺失或非法 profile 的信号显示为 `unknown`，不会误标为 `balanced`。
-- market filter 在 API / 服务层与 Web 前端均已支持 `cn/hk/us/jp/kr/tw`；`jp/kr/tw` 的前端本地化标签均已补齐，`tw` 信号可经 API 正常写入、按 `market=tw` 查询，并可在 Web DecisionSignal 页面通过市场筛选项选择台股（tw）；告警（大盘红绿灯）市场支持 `cn/hk/us/jp/kr`。
+- market filter 在 API / 服务层与 Web 前端均已支持 `cn/hk/us/jp/kr/tw/au`；`jp/kr/tw` 的前端本地化标签均已补齐，`tw` 信号可经 API 正常写入、按 `market=tw` 查询，并可在 Web DecisionSignal 页面通过市场筛选项选择台股（tw）；告警（大盘红绿灯）市场支持 `cn/hk/us/jp/kr`。
 - 详情抽屉展示动作、状态、评分、置信度、周期、计划质量、市场阶段、价格计划、风险、观察条件、证据、数据质量和 metadata。
 - 详情抽屉或已有来源报告 ID 的页面上下文可以发起 reassess preview；没有可用来源报告 ID 时入口禁用。Preview 本身不加入列表、latest 或时间线；通过 guardrail 后可由用户二次确认保存。保存会重新请求 `persist=true`，成功后只使用响应中的后端 `item`；`created`、`existing`、`refreshed` 使用不同反馈，existing 不会被描述为新建，终态 existing 不会被乐观注入 active latest/时间线，created/refreshed 才按返回状态更新并刷新相关视图。Web 不会把 preview 拼成本地信号。
 - 保存时的 guardrail 调整 warning 会保留显示。如果 persist 重算被 guardrail 阻断，Web 会显示 `blocked_reason` 和结构化 warning，保留 preview 供用户理解，且不会把失败结果加入时间线。
@@ -198,6 +227,16 @@ P5 通过 sidecar 表保存用户反馈和后验结果，不扩展 `decision_sig
 - 当前 `engine_version=decision-signal-v1`。
 - 后验评估只支持日线可验证的 `1d/3d/5d/10d`；`intraday/swing/long`、非方向动作、缺价和 forward bars 不足会写入 `eval_status=unable` 与明确 `unable_reason`。
 - 评估时冻结 action、market、market_phase、source_type、source_agent、plan_quality、data_quality_level、holding_state 等统计维度，历史统计不依赖后续 live join。
+
+## 单票复盘摘要（ReviewMemory）
+
+#1903 在 P5 后验数据之上增加只读、低敏的单票复盘摘要，把"已计算但从未被消费"的 outcome/feedback 聚合回 Agent 记忆，形成结果层反馈闭环：
+
+- 只读接口 `GET /api/v1/decision-signals/stocks/{stock_code}/review`（可选 `horizon=1d/3d/5d/10d` 过滤）返回 `DecisionSignalReviewMemory` 契约：`stock_code`、`scope`、`sample_size`、`completed`、`hit_rate_pct`、`avg_return_pct`、`common_miss_reasons`、`confidence_adjustment`、`notes`；聚合在 `decision_signal_outcome_service.py` / `decision_signal_outcome_repo.py` 完成，不进入 agent 层。
+- 低敏边界：契约只含聚合值与 feedback `reason_code` 标签，不暴露 raw evidence、prompt 文本、诊断信息、持仓或 feedback 备注原文。
+- 保守判定：completed 样本 < 10、unable 率 > 50%、或主导数据质量为 `low/poor` 时，`confidence_adjustment` 固定为 `observe` 且 `notes` 给出原因提示，不产生任何置信度偏移；样本充足时按命中率给出 `upgrade`（≥60%）/`downgrade`（≤40%）/`neutral` 方向建议，仍仅供观察。
+- Agent 消费：`AGENT_MEMORY_ENABLED=true` 时，`AgentMemory.get_decision_signal_review()` 读取该预摘要，`BaseAgent` 以独立的 `[Memory: decision-signal review]` section 注入 prompt（不混入 AnalysisHistory 文本），并附带"仅供观察、不作为买卖强度依据"声明；flag 关闭时全链路行为与此前完全一致。
+- 不改变 DecisionSignal 非交易边界：历史命中率不得变相成为仓位或买卖强度信号。
 
 ## 脱敏与低敏边界
 

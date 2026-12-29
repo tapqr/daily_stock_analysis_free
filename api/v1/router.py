@@ -14,10 +14,12 @@ from fastapi import APIRouter
 from api.v1.endpoints import (
     agent,
     alerts,
-    alphasift,
+    screening,
+    market_sentiment,
     analysis,
     auth,
     backtest,
+    data,
     decision_signals,
     health,
     history,
@@ -99,9 +101,21 @@ router.include_router(
 )
 
 router.include_router(
-    alphasift.router,
-    prefix="/alphasift",
-    tags=["AlphaSift"]
+    screening.router,
+    prefix="/screening",
+    tags=["Screening"]
+)
+
+router.include_router(
+    market_sentiment.router,
+    prefix="/market-sentiment",
+    tags=["Market Sentiment"],
+)
+
+router.include_router(
+    data.router,
+    prefix="/data",
+    tags=["Data"]
 )
 
 router.include_router(

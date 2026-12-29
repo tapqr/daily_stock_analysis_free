@@ -7,18 +7,15 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from sqlalchemy import event, select
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.app import create_app
@@ -27,7 +24,7 @@ from src.services.decision_signal_service import DecisionSignalService
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
-from src.storage import DatabaseManager
+from src.storage import DatabaseManager, PortfolioDailySnapshot
 
 
 def _reset_auth_globals() -> None:
@@ -36,6 +33,45 @@ def _reset_auth_globals() -> None:
     auth._password_hash_salt = None
     auth._password_hash_stored = None
     auth._rate_limit = {}
+
+
+class PortfolioStopLossTestCase(unittest.TestCase):
+    def test_stop_loss_precision_at_both_thresholds(self) -> None:
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        for price, near, triggered in [
+            (9.29201, 0, 0),
+            (9.292, 1, 0),
+            (9.09001, 1, 0),
+            (9.0900000001, 1, 0),  # Displays as 10%, but still below the threshold.
+            (9.09, 1, 1),
+            (9.08, 1, 1),
+        ]:
+            with self.subTest(price=price):
+                position = {"avg_cost": 10.10, "last_price": price}
+                snapshot = {"accounts": [{"positions": [position]}]}
+                result = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+                self.assertEqual(result["near_alert"], bool(near))
+                self.assertEqual(result["near_count"], near)
+                self.assertEqual(result["triggered_count"], triggered)
+
+    def test_stop_loss_precision_counts_all_accounts_before_truncation(self) -> None:
+        snapshot = {"accounts": [
+            {"account_id": 1, "positions": []},
+            {"account_id": 2, "positions": [
+                {"symbol": "ZERO", "avg_cost": 0, "last_price": 0},
+                {"symbol": "FIRST", "avg_cost": 10.10, "last_price": 9.09},
+            ]},
+            {"account_id": 3, "positions": [
+                {"symbol": f"S{i}", "avg_cost": 10.10, "last_price": 9.09} for i in range(20)
+            ]},
+        ]}
+        result = PortfolioRiskService._build_stop_loss(
+            snapshot, {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        )
+        self.assertEqual(result["near_count"], 21)
+        self.assertEqual(result["triggered_count"], 21)
+        self.assertEqual(len(result["items"]), 20)
+        self.assertEqual({item["account_id"] for item in result["items"]}, {2, 3})
 
 
 class PortfolioPr2TestCase(unittest.TestCase):
@@ -180,6 +216,60 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(first_hash["inserted_count"], 0)
         self.assertEqual(first_hash["duplicate_count"], 1)
         self.assertEqual(second_hash["inserted_count"], 0)
+
+    def test_csv_rejects_non_finite_numbers_before_any_write(self) -> None:
+        aid = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")["id"]
+        header = "成交日期,证券代码,买卖标志,成交数量,成交均价,手续费,印花税"
+        fields = {"quantity": 3, "price": 4, "手续费": 5, "印花税": 6}
+        for field, index in fields.items():
+            for token in ("Infinity", "-inf", "NaN", "+NaN", "1e309"):
+                row = ["2026-01-02", "000001", "买入", "10", "100", "0", "0"]
+                row[index] = token
+                # A valid first row must not be partially committed when a
+                # later row fails numeric validation.
+                content = (header + "\n2026-01-02,600519,买入,10,100,0,0\n" + ",".join(row) + "\n").encode()
+                for endpoint, dry_run in (("parse", True), ("commit", True), ("commit", False)):
+                    with self.subTest(field=field, token=token, endpoint=endpoint, dry_run=dry_run):
+                        resp = self.client.post(
+                            f"/api/v1/portfolio/imports/csv/{endpoint}",
+                            data={"broker": "huatai", "account_id": aid, "dry_run": str(dry_run).lower()},
+                            files={"file": ("trades.csv", content, "text/csv")},
+                        )
+                        self.assertEqual(resp.status_code, 400, resp.text)
+                        self.assertIn(f"CSV row 3: {field} must be finite", resp.json()["message"])
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 0)
+
+    def test_csv_rejects_overflow_in_combined_fees_and_taxes(self) -> None:
+        for columns, field in (("手续费,佣金", "fee"), ("印花税,税费", "tax")):
+            with self.subTest(field=field):
+                content = ("成交日期,证券代码,买卖标志,成交数量,成交均价," + columns
+                           + "\n2026-01-02,600519,买入,10,100,1e308,1e308\n").encode()
+                with self.assertRaisesRegex(ValueError, f"CSV row 2: {field} must be finite"):
+                    self.import_service.parse_trade_csv(broker="huatai", content=content)
+
+    def test_import_records_reject_non_finite_numbers_in_dry_run_and_commit(self) -> None:
+        aid = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")["id"]
+        record = self.import_service.parse_trade_csv(broker="huatai", content=self._csv_bytes())["records"][0]
+        for field in ("quantity", "price", "fee", "tax"):
+            for value in (float("inf"), float("-inf"), float("nan")):
+                for dry_run in (True, False):
+                    with self.subTest(field=field, value=value, dry_run=dry_run):
+                        result = self.import_service.commit_trade_records(
+                            account_id=aid, broker="huatai", records=[{**record, field: value}], dry_run=dry_run,
+                        )
+                        self.assertEqual(result["inserted_count"], 0)
+                        self.assertEqual(result["failed_count"], 1)
+                        self.assertIn(f"{field} must be finite", result["errors"][0])
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 0)
+
+    def test_csv_accepts_finite_scientific_notation_and_blank_optional_fees(self) -> None:
+        content = ("成交日期,证券代码,买卖标志,成交数量,成交均价,手续费,印花税\n"
+                   '2026-01-02,000001,买入,"1,000",1e2,,0\n').encode()
+        parsed = self.import_service.parse_trade_csv(broker="huatai", content=content)
+        self.assertEqual(parsed["record_count"], 1)
+        record = parsed["records"][0]
+        self.assertEqual(record["symbol"], "000001")
+        self.assertEqual((record["quantity"], record["price"], record["fee"], record["tax"]), (1000, 100, 0, 0))
 
     def test_import_side_parser_avoids_false_sell_match(self) -> None:
         csv_text = (
@@ -411,6 +501,23 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertGreaterEqual(report["drawdown"]["series_points"], 2)
         self.assertGreater(report["drawdown"]["max_drawdown_pct"], 10.0)
         self.assertTrue(report["drawdown"]["alert"])
+
+    def test_concentration_preserves_positive_exposure_with_rounded_zero_weight(self) -> None:
+        risk = PortfolioRiskService()
+        snapshot = {"total_market_value": 10_000_001, "accounts": [{
+            "base_currency": "CNY", "market": "cn", "positions": [
+                {"symbol": "600519", "market_value_base": 10_000_000, "valuation_currency": "CNY"},
+                {"symbol": "000001", "market_value_base": 1, "valuation_currency": "CNY"},
+            ],
+        }]}
+        concentration = risk._build_concentration(snapshot, 30, as_of_date=date(2026, 1, 1))
+        with patch.object(risk, "_resolve_primary_sector", side_effect=["白酒", "银行"]):
+            sectors = risk._build_sector_concentration(snapshot, 30, as_of_date=date(2026, 1, 1))
+        for block, rows_key in ((concentration, "top_positions"), (sectors, "top_sectors")):
+            self.assertEqual(block["top_weight_pct"], 100)
+            self.assertEqual([row["weight_pct"] for row in block[rows_key]], [100, 0])
+            self.assertEqual(block[rows_key][1]["market_value_base"], 1)
+            self.assertTrue(block["alert"])
 
     def test_concentration_uses_cny_normalized_exposure(self) -> None:
         cn_account = self.service.create_account(name="CN", broker="Demo", market="cn", base_currency="CNY")
@@ -678,6 +785,69 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(payload["decision_signal_risk"]["total"], 1)
         self.assertEqual(payload["decision_signal_risk"]["items"][0]["signal"]["action"], "sell")
 
+    def test_overlapping_drawdown_backfills_share_one_historical_snapshot(self) -> None:
+        aid = self.service.create_account(name="Concurrent", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        overlapping = []
+
+        def before_insert(conn, cursor, statement, parameters, context, executemany):
+            # Pause the first request just before SQLite writes the missing day.
+            # The second risk calculation acquires its own connection and commits first.
+            if (not overlapping and statement.startswith("INSERT INTO portfolio_daily_snapshots")
+                    and day.isoformat() in parameters):
+                overlapping.append(None)
+                overlapping[0] = self.risk_service.get_risk_report(as_of=following, include_realtime=False)
+
+        event.listen(engine, "before_cursor_execute", before_insert)
+        try:
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": aid, "as_of": following.isoformat(), "include_realtime": False},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", before_insert)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(overlapping), 1)
+        self.assertEqual(response.json()["drawdown"]["max_drawdown_pct"], 0)
+        self.assertEqual(overlapping[0]["drawdown"]["max_drawdown_pct"], 0)
+        with self.db.get_session() as session:
+            row = session.execute(select(PortfolioDailySnapshot).where(
+                PortfolioDailySnapshot.account_id == aid, PortfolioDailySnapshot.snapshot_date == day,
+                PortfolioDailySnapshot.cost_method == "fifo",
+            )).scalar_one()
+            self.assertEqual(row.total_equity, 1000)
+
+    def test_exchange_ahead_close_does_not_replace_previous_day_drawdown_peak(self) -> None:
+        aid = self.service.create_account(name="Shanghai", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="600519", trade_date=day, side="buy", quantity=10, price=100,
+            market="cn", currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="000001", trade_date=following, side="buy", quantity=1, price=100,
+            market="cn", currency="CNY",
+        )
+        self._save_close("000001", following, 100)
+        self._save_close("600519", day, 100)
+        self._save_close("600519", following, 80)
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            live = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+            self.assertEqual(live["total_equity"], 800)
+            clock.today.return_value = following
+            instant.now.return_value = datetime(2026, 1, 14, 8, 30, tzinfo=timezone.utc)
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=following, include_realtime=False)
+            self.assertEqual(report["drawdown"]["max_drawdown_pct"], 20)
+            self.assertIn(("cn", "000001"), self.service.repo.list_cached_position_identities(account_id=aid))
+
     def test_snapshot_does_not_trigger_online_fx_refresh(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="CNY")
         aid = account["id"]
@@ -858,6 +1028,438 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertEqual(payload["stale_count"], 0)
         self.assertEqual(payload["error_count"], 1)
 
+    def test_fx_refresh_fetches_base_to_cny_for_pure_non_cny_accounts_and_prevents_1_to_1_fallback(self) -> None:
+        kr_account = self.service.create_account(
+            name="KR",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+        kr_id = kr_account["id"]
+        self.service.record_cash_ledger(
+            account_id=kr_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1_000_000.0,
+            currency="KRW",
+        )
+        self.service.record_trade(
+            account_id=kr_id,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=70_000.0,
+            market="kr",
+        )
+        self._save_close("005930.KS", date(2026, 1, 2), 70_000.0)
+        self._save_close("005930.KS", date(2026, 1, 3), 75_000.0)
+
+        cn_account = self.service.create_account(
+            name="CN",
+            broker="Demo",
+            market="cn",
+            base_currency="CNY",
+        )
+        cn_id = cn_account["id"]
+        self.service.record_cash_ledger(
+            account_id=cn_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=5000.0,
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=cn_id,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=500.0,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 2), 500.0)
+        self._save_close("600519", date(2026, 1, 3), 500.0)
+
+        # Duplicate KRW account to verify refresh_fx_rates deduplicates (KRW, CNY) in a single run
+        self.service.create_account(
+            name="KR-2",
+            broker="Demo",
+            market="kr",
+            base_currency="KRW",
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        self.assertEqual(summary["error_count"], 0)
+
+        snapshot = self.service.get_portfolio_snapshot(as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertFalse(snapshot["fx_stale"])
+        # KR market value = 750,000 KRW * 0.0052 = 3,900 CNY; CN market value = 5,000 CNY -> 8,900 CNY (not 755,000!)
+        self.assertAlmostEqual(snapshot["total_market_value"], 8900.0, places=4)
+
+        risk_report = self.risk_service.get_risk_report(as_of=date(2026, 1, 3), cost_method="fifo")
+        top_by_symbol = {row["symbol"]: row for row in risk_report["concentration"]["top_positions"]}
+        self.assertAlmostEqual(top_by_symbol["005930.KS"]["market_value_base"], 3900.0, places=4)
+        self.assertAlmostEqual(top_by_symbol["600519"]["market_value_base"], 5000.0, places=4)
+        # Historical backfill days (Jan 1-2) before first FX refresh (Jan 3) must use Jan 3 FX rate
+        # instead of 1:1 CNY fallback, avoiding a false ~99% drawdown alert on a profitable KRW account.
+        self.assertEqual(risk_report["drawdown"]["max_drawdown_pct"], 0.0)
+        self.assertFalse(risk_report["drawdown"]["alert"])
+        self.assertTrue(risk_report["drawdown"]["fx_stale"])
+
+    def test_fx_conversion_and_refresh_prefer_fresh_inverse_over_stale_direct_quote(self) -> None:
+        # USD account with CNY cash refreshes both (CNY, USD) and (USD, CNY).
+        usd_account = self.service.create_account(
+            name="USD-Mixed",
+            broker="Demo",
+            market="us",
+            base_currency="USD",
+        )
+        usd_id = usd_account["id"]
+        self.service.record_cash_ledger(
+            account_id=usd_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1000.0,
+            currency="USD",
+        )
+        self.service.record_cash_ledger(
+            account_id=usd_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=710.0,
+            currency="CNY",
+        )
+
+        # Day 1: seed USD->CNY=6.8 (fresh).
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 1),
+            rate=6.8,
+            source="yfinance",
+            is_stale=False,
+        )
+
+        # Also test AUD/CNY where alphabetical order fetches (AUD, CNY) BEFORE (CNY, AUD).
+        aud_account = self.service.create_account(
+            name="AUD-Mixed",
+            broker="Demo",
+            market="au",
+            base_currency="AUD",
+        )
+        aud_id = aud_account["id"]
+        self.service.record_cash_ledger(
+            account_id=aud_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=1000.0,
+            currency="AUD",
+        )
+        self.service.record_cash_ledger(
+            account_id=aud_id,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=480.0,
+            currency="CNY",
+        )
+        self.service.repo.save_fx_rate(
+            from_currency="AUD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 1),
+            rate=4.5,
+            source="yfinance",
+            is_stale=False,
+        )
+
+        # Day 2: direct USD->CNY and AUD->CNY fail, while inverse CNY->USD (=1/7.1) and CNY->AUD (=1/4.8) succeed.
+        def _day2_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            if (from_currency, to_currency) == ("CNY", "USD"):
+                return 1.0 / 7.1
+            if (from_currency, to_currency) == ("CNY", "AUD"):
+                return 1.0 / 4.8
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_day2_fetch):
+            summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 2))
+        self.assertEqual(summary["updated_count"], 2)
+        self.assertEqual(summary["stale_count"], 2)
+
+        # Fresh inverse quotes must win over stale direct quotes for BOTH USD and AUD.
+        usd_val, usd_stale, usd_method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="USD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 2),
+        )
+        self.assertAlmostEqual(usd_val, 7100.0, places=4)
+        self.assertFalse(usd_stale)
+        self.assertEqual(usd_method, "inverse_rate")
+
+        aud_val, aud_stale, aud_method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="AUD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 2),
+        )
+        self.assertAlmostEqual(aud_val, 4800.0, places=4)
+        self.assertFalse(aud_stale)
+        self.assertEqual(aud_method, "inverse_rate")
+
+        # Snapshot aggregation must use the fresh 7.1 rate and remain non-stale.
+        usd_snapshot = self.service.get_portfolio_snapshot(
+            account_id=usd_id,
+            as_of=date(2026, 1, 2),
+            cost_method="fifo",
+        )
+        self.assertFalse(usd_snapshot["fx_stale"])
+        # Total equity = 1000 USD + 710 CNY (100 USD) = 1100 USD -> 7810 CNY.
+        self.assertAlmostEqual(usd_snapshot["total_equity"], 7810.0, places=4)
+
+        # Day 3: if all FX fetches fail, stale fallback carries forward Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+            self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
+        usd_day3, usd_day3_stale, _ = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="USD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        aud_day3, aud_day3_stale, _ = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="AUD",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        self.assertAlmostEqual(usd_day3, 7100.0, places=4)
+        self.assertTrue(usd_day3_stale)
+        self.assertAlmostEqual(aud_day3, 4800.0, places=4)
+        self.assertTrue(aud_day3_stale)
+
+    def test_drawdown_backfill_uses_earliest_subsequent_valid_fx_and_avoids_false_alert(self) -> None:
+        from src.services.portfolio_alerts import PortfolioRiskAlert, _evaluate_drawdown
+
+        account = self.service.create_account(
+            name="USD-Drawdown",
+            broker="Demo",
+            market="us",
+            base_currency="USD",
+        )
+        aid = account["id"]
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 1),
+            direction="in",
+            amount=100.0,
+            currency="USD",
+        )
+
+        # Day 1: no FX cached yet -> snapshot stores 100 USD.
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 1), cost_method="fifo")
+
+        # Day 2: first cached USD->CNY = 7.0 -> equity is 700 CNY.
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 2),
+            rate=7.0,
+            source="yfinance",
+            is_stale=False,
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        # Day 3: refreshed USD->CNY = 7.4 -> equity rises monotonically to 740 CNY.
+        self.service.repo.save_fx_rate(
+            from_currency="USD",
+            to_currency="CNY",
+            rate_date=date(2026, 1, 3),
+            rate=7.4,
+            source="yfinance",
+            is_stale=False,
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+
+        risk_cfg = SimpleNamespace(
+            portfolio_risk_drawdown_alert_pct=5.0,
+            portfolio_risk_concentration_alert_pct=70.0,
+            portfolio_risk_sector_alert_pct=80.0,
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+            portfolio_risk_lookback_days=180,
+        )
+        risk_service = PortfolioRiskService(
+            repo=self.service.repo,
+            portfolio_service=self.service,
+            config=risk_cfg,
+        )
+        report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        # Day 1 backfills with Day 2's 7.0 (not Day 3's 7.4): series = [700, 700, 740] -> 0% drawdown.
+        self.assertEqual(report["drawdown"]["series_points"], 3)
+        self.assertEqual(report["drawdown"]["max_drawdown_pct"], 0.0)
+        self.assertEqual(report["drawdown"]["current_drawdown_pct"], 0.0)
+        self.assertFalse(report["drawdown"]["alert"])
+        self.assertTrue(report["drawdown"]["fx_stale"])
+
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account",
+            target=str(aid),
+            alert_type="portfolio_drawdown",
+            parameters={},
+        )
+        eval_result = _evaluate_drawdown(rule, report)
+        self.assertFalse(eval_result["triggered"])
+        self.assertEqual(eval_result["observed_value"], 0.0)
+
+        # Verify real equity drop on Day 2 (100 -> 80 USD) is still detected accurately (20% drawdown).
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 2),
+            direction="out",
+            amount=20.0,
+            currency="USD",
+        )
+        self.service.record_cash_ledger(
+            account_id=aid,
+            event_date=date(2026, 1, 3),
+            direction="in",
+            amount=20.0,
+            currency="USD",
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        real_drop_report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertAlmostEqual(real_drop_report["drawdown"]["max_drawdown_pct"], 20.0, places=4)
+        self.assertTrue(real_drop_report["drawdown"]["alert"])
+
+    def test_legacy_kr_cny_holding_can_sell_via_api_omitting_currency(self) -> None:
+        create_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "KR-Legacy", "broker": "Demo", "market": "kr", "base_currency": "KRW"},
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        account_id = create_resp.json()["id"]
+
+        # Seed a legacy pre-upgrade buy stored with currency="CNY".
+        self.service.record_trade(
+            account_id=account_id,
+            symbol="005930.KS",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=70000.0,
+            market="kr",
+            currency="CNY",
+        )
+
+        # Selling via API without currency (same payload as Web PortfolioPage form) must succeed with 200, not 409.
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-03",
+                "side": "sell",
+                "quantity": 1,
+                "price": 72000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(sell_resp.status_code, 200)
+
+        trades = self.service.list_trade_events(account_id=account_id)["items"]
+        self.assertEqual(len(trades), 2)
+        self.assertEqual({item["currency"] for item in trades}, {"CNY"})
+
+        # Buying 10 more without currency stays coherent with the legacy CNY position,
+        # so selling 15 combined shares in a single Web-style request succeeds with 200.
+        add_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-04",
+                "side": "buy",
+                "quantity": 10,
+                "price": 71000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(add_resp.status_code, 200)
+        bulk_sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "005930.KS",
+                "trade_date": "2026-01-05",
+                "side": "sell",
+                "quantity": 15,
+                "price": 73000.0,
+                "fee": 0,
+                "tax": 0,
+            },
+        )
+        self.assertEqual(bulk_sell_resp.status_code, 200)
+
+    def test_fx_refresh_includes_foreign_currency_cash_dividend_for_cny_base_account(self) -> None:
+        account = self.service.create_account(
+            name="CNY-KR-Dividend",
+            broker="Demo",
+            market="kr",
+            base_currency="CNY",
+        )
+        aid = account["id"]
+        self.service.record_corporate_action(
+            account_id=aid,
+            symbol="005930.KS",
+            effective_date=date(2026, 1, 2),
+            action_type="cash_dividend",
+            currency="KRW",
+            cash_dividend_per_share=100.0,
+        )
+
+        fetched_pairs: list[tuple[str, str]] = []
+
+        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
+            del as_of_date
+            fetched_pairs.append((from_currency, to_currency))
+            if (from_currency, to_currency) == ("KRW", "CNY"):
+                return 0.0052
+            return None
+
+        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+            summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 3))
+
+        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        self.assertEqual(summary["pair_count"], 1)
+        self.assertEqual(summary["updated_count"], 1)
+        converted, stale, method = self.service.convert_amount(
+            amount=1000.0,
+            from_currency="KRW",
+            to_currency="CNY",
+            as_of_date=date(2026, 1, 3),
+        )
+        self.assertAlmostEqual(converted, 5.2, places=4)
+        self.assertFalse(stale)
+        self.assertEqual(method, "direct_rate")
+
     def test_import_and_risk_endpoints(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",
@@ -887,6 +1489,131 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("sector_concentration", payload)
         self.assertIn("drawdown", payload)
         self.assertIn("stop_loss", payload)
+
+
+class PortfolioRiskBoardCacheTestCase(unittest.TestCase):
+    """Sector lookups should not hit the rate-limited provider on every risk request."""
+
+    def setUp(self) -> None:
+        PortfolioRiskService.clear_belong_boards_cache_for_tests()
+        self.addCleanup(PortfolioRiskService.clear_belong_boards_cache_for_tests)
+
+    @staticmethod
+    def _new_service(manager: MagicMock) -> PortfolioRiskService:
+        portfolio_service = MagicMock()
+        portfolio_service.convert_amount.side_effect = lambda *, amount, **_kwargs: (amount, False, "")
+        service = PortfolioRiskService(
+            repo=MagicMock(),
+            portfolio_service=portfolio_service,
+            decision_signal_service=MagicMock(),
+            config=SimpleNamespace(),
+        )
+        service._data_manager = manager
+        return service
+
+    @staticmethod
+    def _snapshot() -> dict:
+        return {
+            "total_market_value": 300.0,
+            "accounts": [
+                {
+                    "market": "cn",
+                    "base_currency": "CNY",
+                    "positions": [
+                        {"symbol": "600519", "market": "cn", "market_value_base": 200.0},
+                        {"symbol": "600036", "market": "cn", "market_value_base": 100.0},
+                    ],
+                }
+            ],
+        }
+
+    def test_sector_lookups_are_reused_by_later_requests(self) -> None:
+        boards = {
+            "600519": [{"name": "白酒", "type": "行业"}],
+            "600036": [{"name": "银行", "type": "行业"}],
+        }
+        manager = MagicMock()
+        manager.get_belong_boards.side_effect = lambda symbol: [dict(item) for item in boards[symbol]]
+
+        # The risk endpoint builds a new service for every request.
+        results = [
+            self._new_service(manager)._build_sector_concentration(
+                self._snapshot(), 50.0, as_of_date=date(2026, 1, 1)
+            )
+            for _ in range(2)
+        ]
+
+        for result in results:
+            self.assertEqual([row["sector"] for row in result["top_sectors"]], ["白酒", "银行"])
+            self.assertEqual(result["coverage"]["classified_count"], 2)
+        self.assertEqual(manager.get_belong_boards.call_count, 2)
+
+    def test_empty_belong_boards_are_not_cached(self) -> None:
+        manager = MagicMock()
+        manager.get_belong_boards.side_effect = [[], [{"name": "白酒", "type": "行业"}]]
+
+        self.assertEqual(self._new_service(manager)._fetch_belong_boards("600519"), [])
+        self.assertEqual(
+            self._new_service(manager)._fetch_belong_boards("600519"),
+            [{"name": "白酒", "type": "行业"}],
+        )
+        self.assertEqual(manager.get_belong_boards.call_count, 2)
+
+    def test_expired_belong_boards_are_fetched_again(self) -> None:
+        manager = MagicMock()
+        manager.get_belong_boards.side_effect = [
+            [{"name": "白酒", "type": "行业"}],
+            [{"name": "饮料制造", "type": "行业"}],
+        ]
+
+        with patch.object(PortfolioRiskService, "_BELONG_BOARDS_CACHE_TTL_SECONDS", -1):
+            self._new_service(manager)._fetch_belong_boards("600519")
+            boards = self._new_service(manager)._fetch_belong_boards("600519")
+
+        self.assertEqual(boards, [{"name": "饮料制造", "type": "行业"}])
+        self.assertEqual(manager.get_belong_boards.call_count, 2)
+
+    def test_failed_lookup_through_data_manager_is_retried(self) -> None:
+        from data_provider.base import DataFetcherManager
+
+        class _FlakyBoardFetcher:
+            name = "FlakyBoardFetcher"
+            priority = 1
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_belong_board(self, stock_code: str) -> pd.DataFrame:
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionError("upstream timeout")
+                return pd.DataFrame({"板块名称": ["白酒"], "板块代码": ["BK0896"], "板块类型": ["行业"]})
+
+        fetcher = _FlakyBoardFetcher()
+        manager = DataFetcherManager(fetchers=[fetcher])
+
+        # The manager turns the provider error into an empty list; that must not be cached.
+        self.assertEqual(self._new_service(manager)._fetch_belong_boards("600519"), [])
+        retried = self._new_service(manager)._fetch_belong_boards("600519")
+        cached = self._new_service(manager)._fetch_belong_boards("600519")
+
+        self.assertEqual([board["name"] for board in retried], ["白酒"])
+        self.assertEqual(cached, retried)
+        self.assertEqual(fetcher.calls, 2)
+
+    def test_changing_returned_boards_does_not_change_the_cache(self) -> None:
+        manager = MagicMock()
+        manager.get_belong_boards.return_value = [{"name": "白酒", "type": "行业"}]
+
+        first = self._new_service(manager)._fetch_belong_boards("600519")
+        first[0]["name"] = "changed by caller"
+        first.append({"name": "extra", "type": "行业"})
+        hit = self._new_service(manager)._fetch_belong_boards("600519")
+        hit[0]["name"] = "changed again"
+        again = self._new_service(manager)._fetch_belong_boards("600519")
+
+        self.assertEqual(again, [{"name": "白酒", "type": "行业"}])
+        self.assertEqual(manager.get_belong_boards.call_count, 1)
 
 
 if __name__ == "__main__":

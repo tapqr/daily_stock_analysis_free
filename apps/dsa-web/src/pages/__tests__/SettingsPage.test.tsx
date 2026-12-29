@@ -1,11 +1,47 @@
 import type React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveWebBuildInfo } from '../../utils/constants';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider, Outlet } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatWebBuildTime, resolveWebBuildInfo } from '../../utils/constants';
+import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
+import { resetSharedDesktopUpdateState } from '../../desktop/updateStore';
 import type { SetupStatusResponse } from '../../types/systemConfig';
+import { createParsedApiError, type ParsedApiError } from '../../api/error';
 import SettingsPage from '../SettingsPage';
+import { DesktopUpdateIndicator } from '../../components/layout/DesktopUpdateIndicator';
+
+function renderSettingsPage(initialEntries: string[] = ['/settings']) {
+  const router = createMemoryRouter(
+    [
+      { path: '/settings', element: <SettingsPage /> },
+      // The in-app "leaving /settings" target — kept minimal so the data
+      // router has somewhere to navigate to on `proceed()` without mounting
+      // the heavy lazy ChatPage. Marked with a testid so in-app navigation
+      // tests can assert the destination actually rendered.
+      { path: '/chat', element: <div data-testid="chat-page-stub" /> },
+      // Stub for non-existent path so unknown-destination navigations don't
+      // throw.
+      { path: '*', element: <div data-testid="not-found-stub" /> },
+    ],
+    { initialEntries },
+  );
+  const utils = render(<RouterProvider router={router} />);
+  // Trigger an in-router state refresh so memoised route element re-renders
+  // after the mocked hook return value changes between iterations (the data
+  // router keeps the <SettingsPage /> element reference stable across
+  // rerenders, so React.memo would otherwise bail and the new mock return
+  // value would not be re-read).
+  const rerenderSettingsPage = () => {
+    act(() => {
+      router.revalidate();
+    });
+  };
+  return { ...utils, router, rerender: rerenderSettingsPage, rerenderSettingsPage };
+}
 
 const {
+  editorTestMode,
   analyzeAsync,
   exportEnv,
   getSchedulerStatus,
@@ -13,9 +49,8 @@ const {
   importEnv,
   runSchedulerNow,
   updateSystemConfig,
-  alphasiftEnable,
-  alphasiftInstall,
-  notifyAlphaSiftConfigChanged,
+  screeningEnable,
+  notifyScreeningConfigChanged,
   notifySystemConfigChanged,
   desktopCheckForUpdates,
   desktopGetUpdateState,
@@ -37,6 +72,7 @@ const {
   useSystemConfigMock,
   webBuildInfoMock,
 } = vi.hoisted(() => ({
+  editorTestMode: { real: false },
   analyzeAsync: vi.fn(),
   exportEnv: vi.fn(),
   getSchedulerStatus: vi.fn(),
@@ -44,9 +80,8 @@ const {
   importEnv: vi.fn(),
   runSchedulerNow: vi.fn(),
   updateSystemConfig: vi.fn(),
-  alphasiftEnable: vi.fn(),
-  alphasiftInstall: vi.fn(),
-  notifyAlphaSiftConfigChanged: vi.fn(),
+  screeningEnable: vi.fn(),
+  notifyScreeningConfigChanged: vi.fn(),
   notifySystemConfigChanged: vi.fn(),
   desktopCheckForUpdates: vi.fn(),
   desktopGetUpdateState: vi.fn(),
@@ -69,6 +104,7 @@ const {
   webBuildInfoMock: {
     version: '3.11.0',
     rawVersion: '3.11.0',
+    revision: 'abc123def456',
     buildId: 'build-20260329-021530Z',
     buildTime: '2026-03-29T02:15:30.000Z',
     isFallbackVersion: false,
@@ -77,10 +113,14 @@ const {
 
 const mockedAnchorClick = vi.fn();
 
-vi.mock('../../hooks', () => ({
-  useAuth: () => useAuthMock(),
-  useSystemConfig: () => useSystemConfigMock(),
-}));
+vi.mock('../../hooks', async () => {
+  const actual = await vi.importActual<typeof import('../../hooks')>('../../hooks');
+  return {
+    ...actual,
+    useAuth: () => useAuthMock(),
+    useSystemConfig: () => useSystemConfigMock(),
+  };
+});
 
 vi.mock('../../api/systemConfig', () => ({
   systemConfigApi: {
@@ -99,12 +139,11 @@ vi.mock('../../api/analysis', () => ({
   },
 }));
 
-vi.mock('../../api/alphasift', () => ({
-  alphasiftApi: {
-    enable: (...args: unknown[]) => alphasiftEnable(...args),
-    install: (...args: unknown[]) => alphasiftInstall(...args),
+vi.mock('../../api/screening', () => ({
+  screeningApi: {
+    enable: (...args: unknown[]) => screeningEnable(...args),
   },
-  notifyAlphaSiftConfigChanged: (...args: unknown[]) => notifyAlphaSiftConfigChanged(...args),
+  notifyScreeningConfigChanged: (...args: unknown[]) => notifyScreeningConfigChanged(...args),
   notifySystemConfigChanged: (...args: unknown[]) => notifySystemConfigChanged(...args),
 }));
 
@@ -116,29 +155,52 @@ vi.mock('../../utils/constants', async () => {
   };
 });
 
-vi.mock('../../components/settings', () => ({
+vi.mock('../../components/settings', async () => {
+  const { LLMChannelEditor: RealLLMChannelEditor } = await vi.importActual<typeof import('../../components/settings/LLMChannelEditor')>('../../components/settings/LLMChannelEditor');
+  return ({
   AuthSettingsCard: () => <div>认证与登录保护</div>,
   ChangePasswordCard: () => <div>修改密码</div>,
-  IntelligentImport: ({ onMerged }: { onMerged: (value: string) => void }) => (
-    <button type="button" onClick={() => onMerged('SZ000001,SZ000002')}>
-      merge stock list
-    </button>
+  IntelligentImport: ({
+    onMerged,
+  }: {
+    onMerged: (value: string, options?: { committed?: boolean }) => void;
+  }) => (
+    <div>
+      <button type="button" onClick={() => onMerged('SZ000001,SZ000002')}>
+        merge stock list
+      </button>
+      <button type="button" onClick={() => onMerged('SZ000001,SZ000002', { committed: false })}>
+        merge stock list conflict
+      </button>
+    </div>
   ),
   LLMChannelEditor: ({
     items,
     onSaved,
     onDraftItemsChange,
+    onDirtyChange,
+    ...rest
   }: {
     items: Array<{ key: string; value: string }>;
     onSaved: (items: Array<{ key: string; value: string }>) => void;
     onDraftItemsChange?: (items: Array<{ key: string; value: string }>) => void;
-  }) => (
+    onDirtyChange?: (dirty: boolean) => void;
+    onSavingChange?: (saving: boolean) => void;
+    configVersion: string;
+    maskToken: string;
+    draftResetToken: number;
+  }) => editorTestMode.real ? (
+    <RealLLMChannelEditor items={items} onSaved={onSaved} onDraftItemsChange={onDraftItemsChange} onDirtyChange={onDirtyChange} {...rest} />
+  ) : (
     <div>
+      <button onClick={() => onDirtyChange?.(true)}>edit incomplete llm draft</button>
+      <button onClick={() => onDirtyChange?.(false)}>restore llm draft</button>
       <div data-testid="llm-channel-editor-items">{items.map((item) => item.key).join(',')}</div>
       <button
         type="button"
         onClick={() => onDraftItemsChange?.([
           { key: 'LLM_CHANNELS', value: 'draft,backup' },
+          { key: 'LLM_DRAFT_API_SURFACE', value: 'responses' },
           { key: 'LITELLM_MODEL', value: 'openai/draft-model' },
           { key: 'GENERATION_BACKEND', value: 'codex_cli' },
         ])}
@@ -161,20 +223,15 @@ vi.mock('../../components/settings', () => ({
   AgentBackendStatusPanel: ({
     items,
     selectedBackend,
-    agentArch,
-    onUseSingleAgent,
   }: {
     items: Array<{ key: string; value: string }>;
     selectedBackend: string;
-    agentArch: string;
-    onUseSingleAgent: () => void;
   }) => (
     <div data-testid="agent-backend-status-panel-mock">
       <span data-testid="agent-backend-status-items">
         {items.map((item) => `${item.key}=${item.value}`).join('|')}
       </span>
-      <span>{selectedBackend}:{agentArch}</span>
-      <button type="button" onClick={onUseSingleAgent}>切换为单 Agent</button>
+      <span>{selectedBackend}</span>
     </div>
   ),
   NotificationTestPanel: ({ items }: { items: Array<{ key: string; value: string }> }) => (
@@ -243,6 +300,7 @@ vi.mock('../../components/settings', () => ({
       data-issues={issues.map((issue) => issue.code).join(',')}
     >
       <div>{item.key}</div>
+      <textarea id={`setting-${item.key}`} readOnly />
       {item.schema?.description ? <p>{item.schema.description}</p> : null}
       {item.schema?.options?.map((option) => {
         const label = typeof option === 'string' ? option : option.label;
@@ -284,7 +342,8 @@ vi.mock('../../components/settings', () => ({
       {children}
     </section>
   ),
-}));
+});
+});
 
 function createDesktopRuntime(overrides: Record<string, unknown> = {}) {
   return {
@@ -318,9 +377,9 @@ type ConfigState = {
   clearToast: typeof clearToast;
   isLoading: boolean;
   isSaving: boolean;
-  loadError: null;
-  saveError: null;
-  retryAction: null;
+  loadError: ParsedApiError | null;
+  saveError: ParsedApiError | null;
+  retryAction: 'load' | 'save' | null;
   load: typeof load;
   retry: ReturnType<typeof vi.fn>;
   save: typeof save;
@@ -502,13 +561,43 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
+
+function renderDesktopUpdateEntries(lateMount = false) {
+  const router = createMemoryRouter([{
+    element: <><DesktopUpdateIndicator /><Outlet /></>,
+    children: [
+      { path: '/header', element: null },
+      { path: '/settings', element: <SettingsPage /> },
+    ],
+  }], { initialEntries: [lateMount ? '/header' : '/settings'] });
+  return { ...render(<RouterProvider router={router} />), router };
+}
+
+function hangDesktopUpdateCheck() {
+  let resolveCheck: ((value: unknown) => void) | undefined;
+  desktopCheckForUpdates.mockImplementation(
+    () => new Promise((resolve) => {
+      resolveCheck = resolve;
+    }),
+  );
+  return {
+    async finish(value: unknown) {
+      await act(async () => {
+        resolveCheck?.(value);
+      });
+    },
+  };
+}
+
 describe('SettingsPage', () => {
   beforeEach(() => {
+    editorTestMode.real = false;
     vi.restoreAllMocks();
     vi.clearAllMocks();
     Object.assign(webBuildInfoMock, {
       version: '3.11.0',
       rawVersion: '3.11.0',
+      revision: 'abc123def456',
       buildId: 'build-20260329-021530Z',
       buildTime: '2026-03-29T02:15:30.000Z',
       isFallbackVersion: false,
@@ -584,15 +673,10 @@ describe('SettingsPage', () => {
     updateSystemConfig.mockResolvedValue({
       success: true,
       configVersion: 'v2',
-      updatedKeys: ['ALPHASIFT_ENABLED'],
+      updatedKeys: ['SCREENING_ENABLED'],
       reloadTriggered: true,
     });
-    alphasiftInstall.mockResolvedValue({
-      installed: true,
-      alreadyInstalled: true,
-      installSpecIsDefault: true,
-    });
-    alphasiftEnable.mockResolvedValue(undefined);
+    screeningEnable.mockResolvedValue(undefined);
     desktopGetUpdateState.mockResolvedValue({
       status: 'idle',
       currentVersion: '3.12.0',
@@ -618,10 +702,20 @@ describe('SettingsPage', () => {
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(mockedAnchorClick);
+    // jsdom does not implement `scrollIntoView` (scrolls would throw); stub it up front
+    // for every test, and let the scroll assertions read this shared stub.
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    resetSharedDesktopUpdateState();
+  });
+
+  afterEach(() => {
+    window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+    document.documentElement.lang = '';
+    resetSharedDesktopUpdateState();
   });
 
   it('renders category navigation and auth settings modules', async () => {
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByRole('heading', { name: '系统设置' })).toBeInTheDocument();
     expect(screen.getByText('认证与登录保护')).toBeInTheDocument();
@@ -632,7 +726,7 @@ describe('SettingsPage', () => {
   it('renders first-run setup checks and routes setup actions', async () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '首次启动配置检查' })).toBeInTheDocument();
@@ -648,11 +742,42 @@ describe('SettingsPage', () => {
     expect(setActiveCategory).toHaveBeenNthCalledWith(3, 'notification');
   });
 
+  it('scrolls to and focuses the stock list field when the setup guide watchlist action is used', async () => {
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
+
+    renderSettingsPage();
+
+    expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '维护自选股' }));
+
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.getElementById('setting-STOCK_LIST'));
+  });
+
+  it('applies category from the search string and scrolls to desktop version info', async () => {
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    (window as { dsaDesktop?: unknown }).dsaDesktop = {
+      version: '3.12.0',
+      getUpdateState: desktopGetUpdateState,
+      checkForUpdates: desktopCheckForUpdates,
+      installDownloadedUpdate: desktopInstallDownloadedUpdate,
+      openReleasePage: desktopOpenReleasePage,
+      onUpdateStateChange: desktopOnUpdateStateChange,
+    };
+
+    renderSettingsPage(['/settings?category=system#desktop-version-info']);
+
+    await waitFor(() => expect(setActiveCategory).toHaveBeenCalledWith('system'));
+    expect(await screen.findByText('桌面端更新')).toBeInTheDocument();
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+  });
+
   it('keeps first-run setup summary neutral while setup status is loading', async () => {
     getSetupStatus.mockImplementation(() => new Promise(() => undefined));
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('正在检查首次启动配置')).toBeInTheDocument();
     expect(screen.getByText('正在读取配置状态，完成后会显示缺失项和试跑入口。')).toBeInTheDocument();
@@ -665,7 +790,7 @@ describe('SettingsPage', () => {
     getSetupStatus.mockRejectedValue(new Error('setup status unavailable'));
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('暂无法判断配置状态')).toBeInTheDocument();
     expect(screen.getByText('配置状态读取失败。可先检查或修改设置项，稍后刷新检查结果。')).toBeInTheDocument();
@@ -735,7 +860,7 @@ describe('SettingsPage', () => {
       .mockImplementationOnce(() => latestRefresh.promise);
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('初始状态')).toBeInTheDocument();
 
@@ -765,7 +890,7 @@ describe('SettingsPage', () => {
   it('runs a brief setup smoke analysis with the first watchlist stock', async () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     await screen.findByText('基础配置已满足最小可用分析');
     fireEvent.click(screen.getByRole('button', { name: '简短试跑' }));
@@ -819,7 +944,7 @@ describe('SettingsPage', () => {
       ],
     });
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     await screen.findByText('还缺少 1 项：Agent 渠道');
     expect(screen.getByRole('button', { name: '简短试跑' })).toBeEnabled();
@@ -856,7 +981,7 @@ describe('SettingsPage', () => {
     });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('还有基础配置需要处理')).toBeInTheDocument();
     expect(screen.getByText('还缺少 1 项：模型渠道')).toBeInTheDocument();
@@ -870,18 +995,18 @@ describe('SettingsPage', () => {
   });
 
   it('renders web build info in system settings', async () => {
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByRole('heading', { name: '版本信息' })).toBeInTheDocument();
     expect(screen.getByText('3.11.0')).toBeInTheDocument();
-    expect(screen.getByText('build-20260329-021530Z')).toBeInTheDocument();
+    expect(screen.getByText('abc123def456')).toBeInTheDocument();
     expect(screen.getByText('2026-03-29T02:15:30.000Z')).toBeInTheDocument();
   });
 
   it('renders desktop app version in system settings during desktop runtime', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '3.12.0' };
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByRole('heading', { name: '版本信息' })).toBeInTheDocument();
     expect(screen.getByText('桌面端版本')).toBeInTheDocument();
@@ -891,7 +1016,7 @@ describe('SettingsPage', () => {
   it('keeps version grid at three columns when desktop runtime has no usable version', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '   ' };
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const section = (await screen.findByRole('heading', { name: '版本信息' })).closest('section');
     const versionGrid = section?.querySelector('div.grid.grid-cols-1.gap-3');
@@ -904,7 +1029,7 @@ describe('SettingsPage', () => {
   it('ignores non-string desktop runtime version values without breaking render', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: 3120 };
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const section = (await screen.findByRole('heading', { name: '版本信息' })).closest('section');
     const versionGrid = section?.querySelector('div.grid.grid-cols-1.gap-3');
@@ -926,7 +1051,7 @@ describe('SettingsPage', () => {
     });
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     await waitFor(() => {
       expect(desktopGetUpdateState).toHaveBeenCalledTimes(1);
@@ -936,13 +1061,15 @@ describe('SettingsPage', () => {
     expect(screen.queryByText('发现新版本')).not.toBeInTheDocument();
   });
 
-  it('falls back to build identifier when package version is still placeholder', () => {
+  it('uses an explicit development label instead of presenting a build ID as the version', () => {
     expect(resolveWebBuildInfo({
       packageVersion: '0.0.0',
+      revision: 'abc123def456',
       buildTimestamp: '2026-03-29T02:15:30.000Z',
     })).toEqual({
-      version: 'build-20260329-021530Z',
+      version: 'development',
       rawVersion: '0.0.0',
+      revision: 'abc123def456',
       buildId: 'build-20260329-021530Z',
       buildTime: '2026-03-29T02:15:30.000Z',
       isFallbackVersion: true,
@@ -951,24 +1078,26 @@ describe('SettingsPage', () => {
 
   it('renders fallback version hint when package version is placeholder', async () => {
     Object.assign(webBuildInfoMock, {
-      version: 'build-20260329-021530Z',
+      version: 'development',
       rawVersion: '0.0.0',
+      revision: 'abc123def456',
       buildId: 'build-20260329-021530Z',
       buildTime: '2026-03-29T02:15:30.000Z',
       isFallbackVersion: true,
     });
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByRole('heading', { name: '版本信息' })).toBeInTheDocument();
-    expect(screen.getByText(/当前 package\.json 仍为占位版本 0\.0\.0/)).toBeInTheDocument();
-    expect(screen.getAllByText('build-20260329-021530Z')).toHaveLength(2);
+    expect(screen.getByText(/当前构建未提供发布版本/)).toBeInTheDocument();
+    expect(screen.getByText('development')).toBeInTheDocument();
+    expect(screen.getByText('abc123def456')).toBeInTheDocument();
   });
 
   it('resets local drafts from the page header button', () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     // Clear the initial load call from useEffect
     vi.clearAllMocks();
@@ -1044,7 +1173,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByText('AGENT_ORCHESTRATOR_TIMEOUT_S')).toBeInTheDocument();
     expect(screen.getByText('AGENT_DEEP_RESEARCH_BUDGET')).toBeInTheDocument();
@@ -1052,7 +1181,7 @@ describe('SettingsPage', () => {
     expect(settingsPanelErrorBoundary).toHaveBeenCalledWith('Agent 设置');
   });
 
-  it('integrates one Agent backend selector and keeps Codex limits editable as unsaved draft actions', () => {
+  it('keeps retired settings visible for correction without an architecture workaround', () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'agent',
@@ -1075,21 +1204,20 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByTestId('settings-field-AGENT_BACKEND')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-field-AGENT_GENERATION_BACKEND')).not.toBeInTheDocument();
     expect(screen.getByTestId('settings-field-AGENT_MAX_STEPS')).toHaveAttribute('data-disabled', 'false');
     expect(screen.getByTestId('settings-field-AGENT_ARCH')).toHaveAttribute(
       'data-issues',
-      'unsupported_agent_arch',
+      '',
     );
     expect(screen.getByTestId('agent-backend-status-items')).toHaveTextContent(
       'AGENT_BACKEND=codex_app_server|AGENT_ARCH=multi',
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '切换为单 Agent' }));
-    expect(setDraftValue).toHaveBeenCalledWith('AGENT_ARCH', 'single');
+    expect(screen.queryByRole('button', { name: '切换为单 Agent' })).not.toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();
   });
 
@@ -1166,7 +1294,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByText('AGENT_CONTEXT_COMPRESSION_PROFILE')).toBeInTheDocument();
     expect(screen.getByText('成本优先')).toBeInTheDocument();
@@ -1185,7 +1313,7 @@ describe('SettingsPage', () => {
 
     useSystemConfigMock.mockReturnValue(dirtyState);
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     // Clear initial useEffect load call
     vi.clearAllMocks();
@@ -1203,7 +1331,7 @@ describe('SettingsPage', () => {
   it('refreshes server state after intelligent import merges stock list', async () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: 'merge stock list' }));
 
@@ -1214,7 +1342,7 @@ describe('SettingsPage', () => {
   it('refreshes server state after llm channel editor saves', async () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: 'save llm channels' }));
 
@@ -1235,7 +1363,7 @@ describe('SettingsPage', () => {
       ],
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: 'emit llm draft' }));
 
@@ -1243,6 +1371,7 @@ describe('SettingsPage', () => {
     await waitFor(() => {
       expect(statusItems).toHaveTextContent('GENERATION_BACKEND=litellm');
       expect(statusItems).toHaveTextContent('LLM_CHANNELS=draft,backup');
+      expect(statusItems).toHaveTextContent('LLM_DRAFT_API_SURFACE=responses');
       expect(statusItems).toHaveTextContent('LITELLM_MODEL=openai/draft-model');
       expect(statusItems).toHaveTextContent('OPENAI_MODEL=gpt-draft');
       expect(statusItems).toHaveTextContent('GEMINI_MODEL=gemini-draft');
@@ -1255,7 +1384,7 @@ describe('SettingsPage', () => {
   it('clears llm channel draft items after llm channel editor saves', async () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: 'emit llm draft' }));
     expect(await screen.findByTestId('generation-backend-status-items')).toHaveTextContent('LLM_CHANNELS=draft,backup');
@@ -1301,7 +1430,10 @@ describe('SettingsPage', () => {
       },
     }));
 
-    const { container } = render(<SettingsPage />);
+    const { container } = renderSettingsPage();
+
+    expect(screen.queryByText('Provider Prompt Cache 高级设置')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
 
     const promptCacheSummary = screen.getByText('Provider Prompt Cache 高级设置').closest('summary');
     const promptCacheDetails = promptCacheSummary?.closest('details');
@@ -1334,49 +1466,47 @@ describe('SettingsPage', () => {
     ]);
   });
 
-  it('notifies alphasift status update and skips install after generic save when ALPHASIFT_ENABLED is set false', async () => {
+  it('notifies screening status after generic save when SCREENING_ENABLED is set false', async () => {
     save.mockResolvedValue({ success: true });
-    getChangedItems.mockReturnValue([{ key: 'ALPHASIFT_ENABLED', value: 'false' }]);
+    getChangedItems.mockReturnValue([{ key: 'SCREENING_ENABLED', value: 'false' }]);
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       hasDirty: true,
       dirtyCount: 1,
-      getChangedItems: () => [{ key: 'ALPHASIFT_ENABLED', value: 'false' }],
+      getChangedItems: () => [{ key: 'SCREENING_ENABLED', value: 'false' }],
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(notifyAlphaSiftConfigChanged).toHaveBeenCalledTimes(1);
+    expect(notifyScreeningConfigChanged).toHaveBeenCalledTimes(1);
     expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
-    expect(alphasiftEnable).not.toHaveBeenCalled();
-    expect(alphasiftInstall).not.toHaveBeenCalled();
+    expect(screeningEnable).not.toHaveBeenCalled();
   });
 
-  it('runs the AlphaSift enable flow after generic save when ALPHASIFT_ENABLED is set true', async () => {
+  it('runs the Screening enable flow after generic save when SCREENING_ENABLED is set true', async () => {
     save.mockResolvedValue({ success: true });
-    getChangedItems.mockReturnValue([{ key: 'ALPHASIFT_ENABLED', value: 'true' }]);
+    getChangedItems.mockReturnValue([{ key: 'SCREENING_ENABLED', value: 'true' }]);
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       hasDirty: true,
       dirtyCount: 1,
-      getChangedItems: () => [{ key: 'ALPHASIFT_ENABLED', value: 'true' }],
+      getChangedItems: () => [{ key: 'SCREENING_ENABLED', value: 'true' }],
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
-    expect(alphasiftEnable).toHaveBeenCalledTimes(1);
-    expect(alphasiftInstall).not.toHaveBeenCalled();
-    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['ALPHASIFT_ENABLED']);
+    expect(screeningEnable).toHaveBeenCalledTimes(1);
+    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['SCREENING_ENABLED']);
   });
 
-  it('does not notify alphasift status when generic save updates other fields', async () => {
+  it('does not notify screening status when generic save updates other fields', async () => {
     save.mockResolvedValue({ success: true });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       hasDirty: true,
@@ -1384,30 +1514,525 @@ describe('SettingsPage', () => {
       getChangedItems: () => [{ key: 'LLM_CHANNELS', value: 'primary,backup' }],
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
-    expect(notifyAlphaSiftConfigChanged).not.toHaveBeenCalled();
+    expect(notifyScreeningConfigChanged).not.toHaveBeenCalled();
   });
 
-  it('runs AlphaSift enable flow from the settings card', async () => {
+  it('enables top Save Configuration for LLM-only edits and saves STOCK_LIST + LLM channel edits atomically in one click', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    save.mockImplementation(async (items: Array<{ key: string; value: string }>) => {
+      const updatedMap = new Map(items.map((item) => [item.key, item.value]));
+      useSystemConfigMock.mockReturnValue({
+        ...baseState,
+        activeCategory: 'base',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        itemsByCategory: {
+          ...baseState.itemsByCategory,
+          ai_model: baseState.itemsByCategory.ai_model.map((item) => {
+            const key = String(item.key ?? '');
+            return updatedMap.has(key) ? { ...item, value: updatedMap.get(key) } : item;
+          }),
+        },
+      });
+      return { success: true };
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://unified-relay.example/v1' } });
+
+    const topSaveButton = screen.getByRole('button', { name: /保存配置/ });
+    await waitFor(() => expect(topSaveButton).toBeEnabled());
+    expect(topSaveButton).toHaveTextContent('保存配置 (1)');
+
+    // Switch to base category and also edit STOCK_LIST so both drafts are dirty simultaneously.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (2)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (2)' }));
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const submittedItems = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(submittedItems).toEqual(
+      expect.arrayContaining([
+        { key: 'STOCK_LIST', value: '600519,AAPL' },
+        { key: 'LLM_PRIMARY_BASE_URL', value: 'https://unified-relay.example/v1' },
+      ]),
+    );
+    expect(updateSystemConfig).not.toHaveBeenCalled();
+
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toBeDisabled());
+  });
+
+  it('blocks atomic top save and reveals AI model validation error when a hidden LLM channel draft is invalid', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false, dirtyCount: 0 });
+    useSystemConfigMock.mockReturnValue(baseState);
+
+    const page = renderSettingsPage();
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,BHP.AX' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: '保存配置 (2)' }));
+
+    expect(save).not.toHaveBeenCalled();
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+    useSystemConfigMock.mockReturnValue({ ...baseState, activeCategory: 'ai_model', hasDirty: true, dirtyCount: 1 });
+    page.rerenderSettingsPage();
+    expect(await screen.findByText('渠道名称不能为空，且只能包含字母、数字或下划线。')).toBeInTheDocument();
+  });
+
+  it('preserves the latest edit when both LLMChannelEditor slider and generic LLM_TEMPERATURE edit the same key', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({ success: true });
+    const buildLegacyAiState = (temperatureValue: string, extra?: Parameters<typeof buildSystemConfigState>[0]) => {
+      const base = buildSystemConfigState({
+        activeCategory: 'ai_model',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        ...extra,
+      });
+      return {
+        ...base,
+        itemsByCategory: {
+          ...base.itemsByCategory,
+          ai_model: [
+            {
+              key: 'GEMINI_API_KEY',
+              value: '******',
+              rawValueExists: true,
+              isMasked: true,
+              schema: {
+                key: 'GEMINI_API_KEY',
+                category: 'ai_model',
+                dataType: 'string',
+                uiControl: 'password',
+                isSensitive: true,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 1,
+              },
+            },
+            {
+              key: 'LLM_TEMPERATURE',
+              value: temperatureValue,
+              rawValueExists: true,
+              isMasked: false,
+              schema: {
+                key: 'LLM_TEMPERATURE',
+                category: 'ai_model',
+                dataType: 'number',
+                uiControl: 'number',
+                isSensitive: false,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 2,
+              },
+            },
+          ],
+        },
+      };
+    };
+
+    useSystemConfigMock.mockReturnValue(buildLegacyAiState('0.7'));
+    const page = renderSettingsPage();
+
+    // Switch to "all settings" so the generic LLM_TEMPERATURE field is also rendered.
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+    expect(screen.getByTestId('settings-field-LLM_TEMPERATURE')).toBeInTheDocument();
+
+    // 1. Edit slider first to 0.2.
+    const slider = screen.getByRole('slider') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '0.2' } });
+    expect(slider.value).toBe('0.2');
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    // 2. Then edit generic LLM_TEMPERATURE field to 0.9: slider must sync to 0.9 and save must persist 0.9.
+    useSystemConfigMock.mockReturnValue(buildLegacyAiState('0.9', {
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'LLM_TEMPERATURE', value: '0.9' }],
+    }));
+    page.rerenderSettingsPage();
+
+    await waitFor(() => expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0.9'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (1)' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save).toHaveBeenLastCalledWith([{ key: 'LLM_TEMPERATURE', value: '0.9' }]);
+
+    // 3. Reverse order: after generic LLM_TEMPERATURE is 0.9, move slider to 0.3 -> save must persist 0.3 with count (1).
+    save.mockClear();
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '0.3' } });
+    await waitFor(() => expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0.3'));
+    await waitFor(() => expect(screen.getByRole('button', { name: /保存配置/ })).toHaveTextContent('保存配置 (1)'));
+
+    fireEvent.click(screen.getByRole('button', { name: '保存配置 (1)' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const reverseSubmitted = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(reverseSubmitted).toEqual(
+      expect.arrayContaining([{ key: 'LLM_TEMPERATURE', value: '0.3' }]),
+    );
+  });
+
+  it('does not overwrite a cleared generic LLM_TEMPERATURE with unchanged fallback temperature when a channel is also edited', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({ success: true });
+    const buildState = (temperatureValue: string, extra?: Parameters<typeof buildSystemConfigState>[0]) => {
+      const base = buildSystemConfigState({
+        activeCategory: 'ai_model',
+        hasDirty: false,
+        dirtyCount: 0,
+        getChangedItems: () => [],
+        ...extra,
+      });
+      return {
+        ...base,
+        itemsByCategory: {
+          ...base.itemsByCategory,
+          ai_model: [
+            {
+              key: 'LLM_TEMPERATURE',
+              value: temperatureValue,
+              rawValueExists: true,
+              isMasked: false,
+              schema: {
+                key: 'LLM_TEMPERATURE',
+                category: 'ai_model',
+                dataType: 'number',
+                uiControl: 'number',
+                isSensitive: false,
+                isRequired: false,
+                isEditable: true,
+                options: [],
+                validation: {},
+                displayOrder: 2,
+              },
+            },
+          ],
+        },
+      };
+    };
+
+    useSystemConfigMock.mockReturnValue(buildState('0.5'));
+    const page = renderSettingsPage();
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+
+    // Edit slider to 0.2 and also add a new channel so LLMChannelEditor stays dirty.
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '0.2' } });
+    fireEvent.click(screen.getByRole('button', { name: /添加渠道/ }));
+
+    // Now clear generic LLM_TEMPERATURE to '' (empty string).
+    useSystemConfigMock.mockReturnValue(buildState('', {
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'LLM_TEMPERATURE', value: '' }],
+    }));
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const submitted = save.mock.calls[0][0] as Array<{ key: string; value: string }>;
+    expect(submitted).toEqual(
+      expect.arrayContaining([{ key: 'LLM_TEMPERATURE', value: '' }]),
+    );
+  });
+
+  it('preserves runtime model selections across failed top validation so re-enabling a channel restores them', async () => {
+    editorTestMode.real = true;
+    save.mockResolvedValue({
+      success: false,
+      message: '配置校验未通过',
+      issues: [{ key: 'STOCK_LIST', code: 'invalid_stock_code', message: 'Invalid ticker', severity: 'error' }],
+    });
+
+    const twoChannelAiItems = [
+      { key: 'LLM_CHANNELS', value: 'primary,backup', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary', rawValueExists: true, isMasked: false },
+      { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini,gpt-4.1-mini', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_PROTOCOL', value: 'anthropic', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_BASE_URL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup', rawValueExists: true, isMasked: false },
+      { key: 'LLM_BACKUP_MODELS', value: 'claude-sonnet-4', rawValueExists: true, isMasked: false },
+      { key: 'LITELLM_MODEL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'LITELLM_FALLBACK_MODELS', value: '', rawValueExists: true, isMasked: false },
+      { key: 'AGENT_LITELLM_MODEL', value: '', rawValueExists: true, isMasked: false },
+      { key: 'VISION_MODEL', value: '', rawValueExists: true, isMasked: false },
+    ];
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    const stateWithTwoChannels = {
+      ...baseState,
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        ai_model: twoChannelAiItems,
+      },
+    };
+    useSystemConfigMock.mockReturnValue(stateWithTwoChannels);
+    const page = renderSettingsPage();
+
+    // Select primary and fallback models from the primary channel.
+    fireEvent.change(screen.getByLabelText('主模型'), { target: { value: 'openai/gpt-4o-mini' } });
+    fireEvent.click(screen.getByLabelText('openai/gpt-4.1-mini'));
+    expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    expect((screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement).checked).toBe(true);
+
+    // Disable the primary channel (backup channel remains enabled).
+    const checkboxesBeforeDisable = screen.getAllByRole('checkbox');
+    fireEvent.click(checkboxesBeforeDisable[0]);
+
+    // Switch to base, edit STOCK_LIST, and click top Save (server validation fails).
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'INVALID' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    // Return to AI model tab and re-enable primary channel: original selections must still be intact.
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'INVALID' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getAllByRole('checkbox')[0]);
+    await waitFor(() => {
+      expect(screen.getByLabelText('主模型')).toHaveValue('openai/gpt-4o-mini');
+    });
+    expect((screen.getByLabelText('openai/gpt-4.1-mini') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('blocks duplicate channel names and reveals inline error on top save from another category', async () => {
+    editorTestMode.real = true;
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    const stateWithTwoChannels = {
+      ...baseState,
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        ai_model: [
+          { key: 'LLM_CHANNELS', value: 'primary,backup', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_BASE_URL', value: 'https://primary.example/v1', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_API_KEY', value: 'sk-primary', rawValueExists: true, isMasked: false },
+          { key: 'LLM_PRIMARY_MODELS', value: 'gpt-4o-mini', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_PROTOCOL', value: 'openai', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_BASE_URL', value: 'https://backup.example/v1', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_ENABLED', value: 'true', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_API_KEY', value: 'sk-backup', rawValueExists: true, isMasked: false },
+          { key: 'LLM_BACKUP_MODELS', value: 'gpt-4.1-mini', rawValueExists: true, isMasked: false },
+        ],
+      },
+    };
+    useSystemConfigMock.mockReturnValue(stateWithTwoChannels);
+    const page = renderSettingsPage();
+
+    // Rename backup channel to match primary channel.
+    fireEvent.click(await screen.findByRole('button', { name: /backup/i }));
+    fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: 'primary' } });
+
+    // Switch to base, edit STOCK_LIST, and click top Save.
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    expect(save).not.toHaveBeenCalled();
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+
+    useSystemConfigMock.mockReturnValue({
+      ...stateWithTwoChannels,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+    });
+    page.rerenderSettingsPage();
+    expect(await screen.findByText('存在重复的渠道名称，请为每条渠道设置唯一名称。')).toBeInTheDocument();
+  });
+
+  it('switches to AI model and displays server-returned LLM_CHANNELS validation errors when top save fails', async () => {
+    editorTestMode.real = true;
+    const serverIssues = [
+      {
+        key: 'LLM_CHANNELS',
+        code: 'mixed_api_surfaces_for_route',
+        message: "LLM route alias 'openai/gpt-4o-mini' is declared with multiple API surfaces: chat_completions, responses",
+        severity: 'error' as const,
+      },
+    ];
+    const baseState = buildSystemConfigState({
+      activeCategory: 'ai_model',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+    });
+    save.mockResolvedValue({
+      success: false,
+      message: '配置校验未通过',
+      issues: serverIssues,
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+    const page = renderSettingsPage();
+
+    // Edit primary channel Base URL (passes local validation).
+    fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+    fireEvent.change(await screen.findByLabelText('Base URL'), {
+      target: { value: 'https://relay.example/v1' },
+    });
+
+    // Switch to base and edit STOCK_LIST, then trigger top Save.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
+    });
+    page.rerenderSettingsPage();
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(setActiveCategory).toHaveBeenCalledWith('ai_model');
+
+    // Rerender with server validation error state propagated from useSystemConfig.
+    useSystemConfigMock.mockReturnValue({
+      ...baseState,
+      activeCategory: 'ai_model',
+      hasDirty: true,
+      dirtyCount: 1,
+      issueByKey: { LLM_CHANNELS: serverIssues },
+      saveError: {
+        title: '配置校验未通过',
+        message: '请先修正表单错误后再保存。',
+        rawMessage: '配置校验未通过，请先修正表单错误。',
+        category: 'http_error',
+      },
+      retryAction: 'save',
+    });
+    page.rerenderSettingsPage();
+
+    expect(await screen.findByText('服务端渠道配置校验未通过')).toBeInTheDocument();
+    expect(screen.getByText(/LLM_CHANNELS: LLM route alias 'openai\/gpt-4o-mini' is declared with multiple API surfaces/)).toBeInTheDocument();
+  });
+
+  it('surfaces hidden AI channel server validation errors under saveError when active category also has errors', async () => {
+    editorTestMode.real = true;
+    const channelIssue = {
+      key: 'LLM_CHANNELS',
+      code: 'duplicate_channel_name',
+      message: "LLM channel 'primary' is declared more than once",
+      severity: 'error' as const,
+    };
+    const stockIssue = {
+      key: 'STOCK_LIST',
+      code: 'invalid_stock_code',
+      message: 'Invalid ticker',
+      severity: 'error' as const,
+    };
+    const baseState = buildSystemConfigState({
+      activeCategory: 'base',
+      hasDirty: true,
+      dirtyCount: 1,
+      getChangedItems: () => [{ key: 'STOCK_LIST', value: 'BAD' }],
+      issueByKey: {
+        STOCK_LIST: [stockIssue],
+        LLM_CHANNELS: [channelIssue],
+      },
+      saveError: {
+        title: '配置校验未通过',
+        message: '请先修正表单错误后再保存。',
+        rawMessage: '配置校验未通过，请先修正表单错误。',
+        category: 'http_error',
+      },
+      retryAction: 'save',
+    });
+    useSystemConfigMock.mockReturnValue(baseState);
+    renderSettingsPage();
+
+    const matches = screen.getAllByText(/LLM_CHANNELS: LLM channel 'primary' is declared more than once/);
+    expect(matches.some((node) => !node.closest('[hidden]'))).toBe(true);
+  });
+
+  it('runs Screening enable flow from the settings card', async () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'data_source',
+      activeCategory: 'base',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: [
+        base: [
+          ...configState.itemsByCategory.base,
           {
-            key: 'ALPHASIFT_ENABLED',
+            key: 'SCREENING_ENABLED',
             value: 'false',
             rawValueExists: true,
             isMasked: false,
             schema: {
-              key: 'ALPHASIFT_ENABLED',
-              category: 'data_source',
+              key: 'SCREENING_ENABLED',
+              category: 'base',
               dataType: 'boolean',
               uiControl: 'switch',
               isSensitive: false,
@@ -1418,108 +2043,35 @@ describe('SettingsPage', () => {
               displayOrder: 16,
             },
           },
-          {
-            key: 'ALPHASIFT_INSTALL_SPEC',
-            value: 'git+https://github.com/ZhuLinsen/alphasift.git@2c76b2b6074ae3bae01d52e5e830a4af3e3246b2',
-            rawValueExists: true,
-            isMasked: false,
-            schema: {
-              key: 'ALPHASIFT_INSTALL_SPEC',
-              category: 'data_source',
-              dataType: 'string',
-              uiControl: 'password',
-              isSensitive: true,
-              isRequired: false,
-              isEditable: true,
-              options: [],
-              validation: {},
-              displayOrder: 17,
-            },
-          },
         ],
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: '开启选股' }));
 
-    await waitFor(() => expect(alphasiftEnable).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screeningEnable).toHaveBeenCalledTimes(1));
     expect(updateSystemConfig).not.toHaveBeenCalled();
-    expect(alphasiftInstall).not.toHaveBeenCalled();
-    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['ALPHASIFT_ENABLED']);
+    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['SCREENING_ENABLED']);
   });
 
-  it('does not render raw AlphaSift install spec in the settings card', () => {
-    const privateInstallSpec = 'git+https://user:token@example.com/internal/alphasift.git';
+  it('maps SCREENING_ENABLED to the built-in screening card instead of a generic field', () => {
     const configState = buildSystemConfigState();
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'data_source',
+      activeCategory: 'base',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: [
+        base: [
+          ...configState.itemsByCategory.base,
           {
-            key: 'ALPHASIFT_ENABLED',
-            value: 'true',
-            rawValueExists: true,
-            isMasked: false,
-            schema: {
-              key: 'ALPHASIFT_ENABLED',
-              category: 'data_source',
-              dataType: 'boolean',
-              uiControl: 'switch',
-              isSensitive: false,
-              isRequired: false,
-              isEditable: true,
-              options: [],
-              validation: {},
-              displayOrder: 16,
-            },
-          },
-          {
-            key: 'ALPHASIFT_INSTALL_SPEC',
-            value: privateInstallSpec,
-            rawValueExists: true,
-            isMasked: true,
-            schema: {
-              key: 'ALPHASIFT_INSTALL_SPEC',
-              category: 'data_source',
-              dataType: 'string',
-              uiControl: 'password',
-              isSensitive: true,
-              isRequired: false,
-              isEditable: true,
-              options: [],
-              validation: {},
-              displayOrder: 17,
-            },
-          },
-        ],
-      },
-    }));
-
-    render(<SettingsPage />);
-
-    expect(screen.getByText('启用内置 AlphaSift 实验性质选股能力。')).toBeInTheDocument();
-    expect(screen.queryByText(privateInstallSpec)).not.toBeInTheDocument();
-    expect(screen.queryByText(/安装来源/)).not.toBeInTheDocument();
-  });
-
-  it('maps ALPHASIFT_ENABLED to the AlphaSift card instead of a generic settings field', () => {
-    const configState = buildSystemConfigState();
-    useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'data_source',
-      itemsByCategory: {
-        ...configState.itemsByCategory,
-        data_source: [
-          {
-            key: 'ALPHASIFT_ENABLED',
+            key: 'SCREENING_ENABLED',
             value: 'false',
             rawValueExists: true,
             isMasked: false,
             schema: {
-              key: 'ALPHASIFT_ENABLED',
-              category: 'data_source',
+              key: 'SCREENING_ENABLED',
+              category: 'base',
               dataType: 'boolean',
               uiControl: 'switch',
               isSensitive: false,
@@ -1530,46 +2082,29 @@ describe('SettingsPage', () => {
               displayOrder: 16,
             },
           },
-          {
-            key: 'ALPHASIFT_INSTALL_SPEC',
-            value: '******',
-            rawValueExists: true,
-            isMasked: true,
-            schema: {
-              key: 'ALPHASIFT_INSTALL_SPEC',
-              category: 'data_source',
-              dataType: 'string',
-              uiControl: 'password',
-              isSensitive: true,
-              isRequired: false,
-              isEditable: true,
-              options: [],
-              validation: {},
-              displayOrder: 17,
-            },
-          },
         ],
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByRole('button', { name: '开启选股' })).toBeInTheDocument();
-    expect(screen.queryByTestId('settings-field-ALPHASIFT_ENABLED')).not.toBeInTheDocument();
-    expect(screen.getByTestId('settings-field-ALPHASIFT_INSTALL_SPEC')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看配置项' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('settings-field-SCREENING_ENABLED')).not.toBeInTheDocument();
   });
 
-  it('scopes setup and AlphaSift helper cards to their related categories', async () => {
+  it('shows the Screening control only on the base settings page', async () => {
     const configState = buildSystemConfigState();
-    const dataSourceItems = [
+    const baseItems = [
+      ...configState.itemsByCategory.base,
       {
-        key: 'ALPHASIFT_ENABLED',
+        key: 'SCREENING_ENABLED',
         value: 'false',
         rawValueExists: true,
         isMasked: false,
         schema: {
-          key: 'ALPHASIFT_ENABLED',
-          category: 'data_source',
+          key: 'SCREENING_ENABLED',
+          category: 'base',
           dataType: 'boolean',
           uiControl: 'switch',
           isSensitive: false,
@@ -1586,37 +2121,34 @@ describe('SettingsPage', () => {
       activeCategory: 'base',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: dataSourceItems,
+        base: baseItems,
       },
     }));
 
-    const { rerender } = render(<SettingsPage />);
-
+    const { rerenderSettingsPage } = renderSettingsPage();
     expect(await screen.findByRole('heading', { name: '首次启动配置检查' })).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'AlphaSift 选股' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '选股' })).toBeInTheDocument();
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'ai_model',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: dataSourceItems,
+        base: baseItems,
       },
     }));
-    rerender(<SettingsPage />);
-
+    rerenderSettingsPage();
     expect(screen.queryByRole('heading', { name: '首次启动配置检查' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'AlphaSift 选股' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '选股' })).not.toBeInTheDocument();
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'data_source',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: dataSourceItems,
+        base: baseItems,
       },
     }));
-    rerender(<SettingsPage />);
-
-    expect(await screen.findByRole('heading', { name: 'AlphaSift 选股' })).toBeInTheDocument();
+    rerenderSettingsPage();
+    expect(screen.queryByRole('heading', { name: '选股' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '首次启动配置检查' })).not.toBeInTheDocument();
   });
 
@@ -1722,7 +2254,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByTestId('scheduler-settings-card')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-field-SCHEDULE_ENABLED')).not.toBeInTheDocument();
@@ -1790,7 +2322,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(await screen.findByTestId('scheduler-run-now-button'));
 
@@ -1808,6 +2340,7 @@ describe('SettingsPage', () => {
       lastRunAt: '2026-06-21T17:00:00+08:00',
       lastSuccessAt: null,
       lastError: 'analysis failed',
+      lastWarning: 'Scheduled worker abc could not open or write log files.',
     });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'system',
@@ -1855,10 +2388,11 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByTestId('scheduler-last-success')).toHaveTextContent('-');
     expect(screen.getByTestId('scheduler-last-error')).toHaveTextContent('analysis failed');
+    expect(screen.getByTestId('scheduler-last-warning')).toHaveTextContent('Scheduled worker abc could not open or write log files.');
   });
 
   it('shows active runtime scheduler state even when saved schedule flag is false', async () => {
@@ -1918,10 +2452,10 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
 
     fireEvent.click(enabledCheckbox);
 
@@ -1976,7 +2510,7 @@ describe('SettingsPage', () => {
         ],
       },
     }));
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
     expect(enabledCheckbox).toBeChecked();
@@ -2052,13 +2586,13 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const saveButton = screen.getByRole('button', { name: /保存配置/ });
     expect(saveButton).toBeDisabled();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
     fireEvent.click(enabledCheckbox);
 
     await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
@@ -2067,6 +2601,159 @@ describe('SettingsPage', () => {
 
     fireEvent.click(saveButton);
     await waitFor(() => expect(save).toHaveBeenCalledWith([{ key: 'SCHEDULE_ENABLED', value: 'false' }]));
+  });
+
+  it('retries saving through handleSaveConfig so post-save scheduler refresh still runs (OR-COR-ae91fe03 / OR-COR-bc2ab843)', async () => {
+    const baseState = buildSystemConfigState();
+    const retry = vi.fn().mockResolvedValue(true);
+    save.mockResolvedValue({ success: true });
+    getSchedulerStatus.mockResolvedValue({
+      enabled: true,
+      running: false,
+      scheduleTimes: ['18:00'],
+      nextRunAt: '2026-06-21T18:00:00+08:00',
+      lastRunAt: null,
+      lastSuccessAt: null,
+      lastError: null,
+    });
+
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({
+      activeCategory: 'system',
+      hasDirty: true,
+      dirtyCount: 1,
+      saveError: createParsedApiError({
+        title: '保存失败',
+        message: '请求超时，请重试',
+      }),
+      retryAction: 'save',
+      retry,
+      getChangedItems: () => [{ key: 'SCHEDULE_ENABLED', value: 'false' }],
+      itemsByCategory: {
+        ...baseState.itemsByCategory,
+        system: [
+          ...baseState.itemsByCategory.system,
+          {
+            key: 'SCHEDULE_ENABLED',
+            value: 'true',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_ENABLED',
+              category: 'system',
+              dataType: 'boolean',
+              uiControl: 'switch',
+              isSensitive: false,
+              isRequired: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 8,
+            },
+          },
+        ],
+      },
+    }));
+
+    renderSettingsPage();
+
+    await waitFor(() => expect(getSchedulerStatus).toHaveBeenCalledTimes(1));
+    const retryButton = await screen.findByRole('button', { name: '重试保存' });
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith([{ key: 'SCHEDULE_ENABLED', value: 'false' }]));
+    await waitFor(() => expect(getSchedulerStatus).toHaveBeenCalledTimes(2));
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('resets a scheduler-only override and lets navigation proceed', async () => {
+    save.mockResolvedValue({ success: true });
+    getChangedItems.mockReturnValue([]);
+    const configState = buildSystemConfigState();
+    getSchedulerStatus.mockResolvedValue({
+      enabled: true,
+      running: false,
+      scheduleTimes: ['18:00'],
+      nextRunAt: null,
+      lastRunAt: null,
+      lastSuccessAt: null,
+      lastError: null,
+    });
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({
+      activeCategory: 'system',
+      hasDirty: false,
+      dirtyCount: 0,
+      getChangedItems: () => [],
+      itemsByCategory: {
+        ...configState.itemsByCategory,
+        system: [
+          ...configState.itemsByCategory.system,
+          {
+            key: 'SCHEDULE_ENABLED',
+            value: 'false',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_ENABLED',
+              category: 'system',
+              dataType: 'boolean',
+              uiControl: 'switch',
+              isSensitive: false,
+              isRequired: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 8,
+            },
+          },
+          {
+            key: 'SCHEDULE_TIMES',
+            value: '18:00',
+            rawValueExists: true,
+            isMasked: false,
+            schema: {
+              key: 'SCHEDULE_TIMES',
+              category: 'system',
+              dataType: 'string',
+              uiControl: 'text',
+              isSensitive: false,
+              isEditable: true,
+              options: [],
+              validation: {},
+              displayOrder: 11,
+            },
+          },
+        ],
+      },
+    }));
+
+    const { router, rerenderSettingsPage } = renderSettingsPage();
+
+    const saveButton = screen.getByRole('button', { name: /保存配置/ });
+    expect(saveButton).toBeDisabled();
+
+    const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
+    await waitFor(() => expect(enabledCheckbox).toBeChecked());
+    fireEvent.click(enabledCheckbox);
+
+    await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    await waitFor(() => expect(saveButton).toHaveTextContent('保存配置 (1)'));
+    const schedulerState = useSystemConfigMock.mock.results.at(-1)?.value;
+    useSystemConfigMock.mockReturnValue({ ...schedulerState, activeCategory: 'base' });
+    rerenderSettingsPage();
+    expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeVisible();
+    useSystemConfigMock.mockReturnValue(schedulerState);
+    rerenderSettingsPage();
+    expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked();
+
+
+    act(() => { void router.navigate('/chat'); });
+    fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+    fireEvent.click(screen.getByRole('button', { name: '重置' }));
+    await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked());
+    expect(saveButton).toBeDisabled();
+    act(() => { void router.navigate('/chat'); });
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
   });
 
   it('can reconcile runtime scheduler state when runtime is disabled but saved value is enabled', async () => {
@@ -2130,13 +2817,13 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const saveButton = screen.getByRole('button', { name: /保存配置/ });
     expect(saveButton).toBeDisabled();
 
     const enabledCheckbox = await screen.findByTestId('scheduler-enabled-checkbox');
-    expect(enabledCheckbox).not.toBeChecked();
+    await waitFor(() => expect(enabledCheckbox).not.toBeChecked());
     fireEvent.click(enabledCheckbox);
 
     await waitFor(() => expect(enabledCheckbox).toBeChecked());
@@ -2218,7 +2905,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('未启用')).toBeInTheDocument();
 
@@ -2228,22 +2915,23 @@ describe('SettingsPage', () => {
     expect(await screen.findByText('已启用')).toBeInTheDocument();
   });
 
-  it('refreshes AlphaSift state when the enable flow fails', async () => {
+  it('refreshes Screening state when the enable flow fails', async () => {
     const configState = buildSystemConfigState();
-    alphasiftEnable.mockRejectedValueOnce(new Error('config update failed'));
+    screeningEnable.mockRejectedValueOnce(new Error('config update failed'));
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'data_source',
+      activeCategory: 'base',
       itemsByCategory: {
         ...configState.itemsByCategory,
-        data_source: [
+        base: [
+          ...configState.itemsByCategory.base,
           {
-            key: 'ALPHASIFT_ENABLED',
+            key: 'SCREENING_ENABLED',
             value: 'false',
             rawValueExists: true,
             isMasked: false,
             schema: {
-              key: 'ALPHASIFT_ENABLED',
-              category: 'data_source',
+              key: 'SCREENING_ENABLED',
+              category: 'base',
               dataType: 'boolean',
               uiControl: 'switch',
               isSensitive: false,
@@ -2258,14 +2946,13 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(screen.getByRole('button', { name: '开启选股' }));
 
-    await waitFor(() => expect(alphasiftEnable).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screeningEnable).toHaveBeenCalledTimes(1));
     expect(updateSystemConfig).not.toHaveBeenCalled();
-    expect(alphasiftInstall).not.toHaveBeenCalled();
-    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['ALPHASIFT_ENABLED']);
+    expect(refreshAfterExternalSave).toHaveBeenCalledWith(['SCREENING_ENABLED']);
   });
 
   it('passes LLM channel support keys to the channel editor without rendering them as generic fields', async () => {
@@ -2366,7 +3053,7 @@ describe('SettingsPage', () => {
           },
           {
             key: 'LLM_MY_PROXY_MODELS',
-            value: 'gpt-5.5',
+            value: 'gpt-6.1-sol',
             rawValueExists: true,
             isMasked: false,
             schema: {
@@ -2386,7 +3073,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     const llmEditorItems = await screen.findByTestId('llm-channel-editor-items');
     expect(llmEditorItems).toHaveTextContent('LLM_CHANNELS');
@@ -2405,7 +3092,7 @@ describe('SettingsPage', () => {
   it('renders notification test panel before notification fields', () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'notification' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByText('通知测试面板:WECHAT_WEBHOOK_URL')).toBeInTheDocument();
     expect(screen.getByText('WECHAT_WEBHOOK_URL')).toBeInTheDocument();
@@ -2416,7 +3103,7 @@ describe('SettingsPage', () => {
   it('uses browser and backend logs in settings panel diagnostic hints outside desktop runtime', () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'notification' }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getAllByText(/浏览器开发者工具控制台与后端日志/)).toHaveLength(2);
     expect(screen.queryByText('desktop.log')).not.toBeInTheDocument();
@@ -2426,14 +3113,14 @@ describe('SettingsPage', () => {
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'notification' }));
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getAllByText('desktop.log')).toHaveLength(2);
     expect(screen.queryByText(/浏览器开发者工具控制台与后端日志/)).not.toBeInTheDocument();
   });
 
   it('renders env backup actions outside desktop runtime', () => {
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByRole('heading', { name: '配置备份' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '导出 .env' })).toBeInTheDocument();
@@ -2448,7 +3135,7 @@ describe('SettingsPage', () => {
       refreshStatus,
     });
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.getByText(/当前 Web 端未开启管理员鉴权/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '导出 .env' })).toBeDisabled();
@@ -2471,7 +3158,7 @@ describe('SettingsPage', () => {
       refreshStatus,
     });
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(screen.queryByText(/当前 Web 端未开启管理员鉴权/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '导出 .env' })).not.toBeDisabled();
@@ -2481,7 +3168,7 @@ describe('SettingsPage', () => {
   it('exports saved env from config backup actions', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '3.12.0' };
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     vi.clearAllMocks();
 
@@ -2496,7 +3183,7 @@ describe('SettingsPage', () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '3.12.0' };
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     vi.clearAllMocks();
 
@@ -2509,7 +3196,7 @@ describe('SettingsPage', () => {
   it('reloads config after successful env import', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '3.12.0' };
 
-    const { container } = render(<SettingsPage />);
+    const { container } = renderSettingsPage();
 
     vi.clearAllMocks();
 
@@ -2603,7 +3290,7 @@ describe('SettingsPage', () => {
       },
     }));
 
-    const { container } = render(<SettingsPage />);
+    const { container } = renderSettingsPage();
 
     await waitFor(() => expect(getSchedulerStatus).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('未启用')).toBeInTheDocument();
@@ -2629,7 +3316,7 @@ describe('SettingsPage', () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = { version: '3.12.0' };
     load.mockResolvedValue(false);
 
-    const { container } = render(<SettingsPage />);
+    const { container } = renderSettingsPage();
 
     vi.clearAllMocks();
     load.mockResolvedValue(false);
@@ -2660,7 +3347,7 @@ describe('SettingsPage', () => {
     });
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText(/发现新版本:当前 3\.12\.0，最新 3\.13\.0/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '前往下载' })).toBeInTheDocument();
@@ -2669,7 +3356,7 @@ describe('SettingsPage', () => {
   it('checks desktop updates on demand and renders the latest-version state', async () => {
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(await screen.findByRole('button', { name: '检查更新' }));
 
@@ -2687,7 +3374,7 @@ describe('SettingsPage', () => {
     });
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     fireEvent.click(await screen.findByRole('button', { name: '前往下载' }));
 
@@ -2710,12 +3397,607 @@ describe('SettingsPage', () => {
     });
     (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
 
-    render(<SettingsPage />);
+    renderSettingsPage();
 
     expect(await screen.findByText('更新已下载:新版本 3.13.0 已下载，可重启应用完成安装。')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '重启安装' }));
 
     await waitFor(() => expect(desktopInstallDownloadedUpdate).toHaveBeenCalledTimes(1));
+  });
+
+  it('disables the settings check button while the header entry is already checking', async () => {
+    const pendingCheck = hangDesktopUpdateCheck();
+    (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
+
+    renderDesktopUpdateEntries();
+
+    fireEvent.click(await screen.findByRole('button', { name: '桌面端更新' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog', { name: '桌面端更新' })).getByRole('button', { name: '检查更新' }),
+    );
+
+    await waitFor(() => expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1));
+
+    const settingsCard = await waitFor(() => {
+      const card = document.querySelector('#desktop-version-info');
+      expect(card).not.toBeNull();
+      expect(within(card as HTMLElement).getByRole('button', { name: '检查中...' })).toBeDisabled();
+      return card as HTMLElement;
+    });
+    const settingsButton = within(settingsCard).getByRole('button', { name: '检查中...' });
+
+    fireEvent.click(settingsButton);
+    expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1);
+
+    await pendingCheck.finish({
+      status: 'up-to-date',
+      currentVersion: '3.12.0',
+      latestVersion: '3.12.0',
+      message: '当前桌面端已是最新版本。',
+    });
+  });
+
+  it('does not start a second check from the header while settings is already checking', async () => {
+    const pendingCheck = hangDesktopUpdateCheck();
+    (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
+
+    renderDesktopUpdateEntries();
+
+    const settingsCard = await waitFor(() => {
+      const card = document.querySelector('#desktop-version-info');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(settingsCard).getByRole('button', { name: '检查更新' }));
+
+    await waitFor(() => expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1));
+    expect(within(settingsCard).getByRole('button', { name: '检查中...' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '桌面端更新' }));
+    expect(screen.queryByRole('button', { name: '检查更新' })).not.toBeInTheDocument();
+    fireEvent.click(within(settingsCard).getByRole('button', { name: '检查中...' }));
+    expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1);
+
+    await pendingCheck.finish({
+      status: 'up-to-date',
+      currentVersion: '3.12.0',
+      latestVersion: '3.12.0',
+      message: '当前桌面端已是最新版本。',
+    });
+  });
+
+  it('keeps both entries busy when a late settings mount receives a stale idle snapshot', async () => {
+    const pendingCheck = hangDesktopUpdateCheck();
+    (window as { dsaDesktop?: unknown }).dsaDesktop = createDesktopRuntime();
+
+    const { router } = renderDesktopUpdateEntries(true);
+
+    fireEvent.click(await screen.findByRole('button', { name: '桌面端更新' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog', { name: '桌面端更新' })).getByRole('button', { name: '检查更新' }),
+    );
+    await waitFor(() => expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1));
+
+    await act(async () => { await router.navigate('/settings'); });
+
+    const settingsCard = await waitFor(() => {
+      const card = document.querySelector('#desktop-version-info');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(within(settingsCard).getByRole('button', { name: '检查中...' })).toBeDisabled();
+    expect(desktopCheckForUpdates).toHaveBeenCalledTimes(1);
+
+    await pendingCheck.finish({
+      status: 'up-to-date',
+      currentVersion: '3.12.0',
+      latestVersion: '3.12.0',
+      message: '当前桌面端已是最新版本。',
+    });
+  });
+  describe('unsaved changes navigation guard (issue #1948 point 4)', () => {
+    let beforeUnloadListeners: Array<(event: BeforeUnloadEvent) => void>;
+
+    beforeEach(() => {
+      // jsdom does not natively dispatch `beforeunload` events on `reload` /
+      // close — we approximate the behaviour by tracking whether the page
+      // attached a listener and what it does when invoked with a synthetic
+      // BeforeUnloadEvent.
+      beforeUnloadListeners = [];
+      vi.spyOn(window, 'addEventListener').mockImplementation((type, listener) => {
+        if (type === 'beforeunload' && typeof listener === 'function') {
+          beforeUnloadListeners.push(listener as (event: BeforeUnloadEvent) => void);
+        }
+        return undefined;
+      });
+      vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener) => {
+        if (type !== 'beforeunload' || typeof listener !== 'function') {
+          return;
+        }
+        const idx = beforeUnloadListeners.indexOf(listener as (event: BeforeUnloadEvent) => void);
+        if (idx >= 0) {
+          beforeUnloadListeners.splice(idx, 1);
+        }
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('retains real LLM drafts and both guards across category changes', async () => {
+      editorTestMode.real = true;
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const page = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: 'UNSAVED_NAME' } });
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base', hasDirty: false }));
+      page.rerenderSettingsPage();
+      await waitFor(() => expect(screen.getByLabelText('渠道名称')).not.toBeVisible());
+      expect(beforeUnloadListeners.length).toBe(1);
+      act(() => { void page.router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      expect(page.router.state.location.pathname).toBe('/settings');
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      page.rerenderSettingsPage();
+      expect(await screen.findByLabelText('渠道名称')).toHaveValue('unsaved_name');
+      expect(screen.getByLabelText('渠道名称')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      expect(await screen.findByLabelText('渠道名称')).toHaveValue('primary');
+    });
+
+    it('waits for a hidden real LLM save and refresh before allowing reset, import, or departure', async () => {
+      editorTestMode.real = true;
+      const pendingUpdate = createDeferred<{ warnings: string[] }>();
+      const pendingRefresh = createDeferred<void>();
+      updateSystemConfig.mockReturnValueOnce(pendingUpdate.promise);
+      refreshAfterExternalSave.mockReturnValueOnce(pendingRefresh.promise);
+      const configState = buildSystemConfigState({ activeCategory: 'ai_model' });
+      useSystemConfigMock.mockReturnValue(configState);
+      const page = renderSettingsPage();
+
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('Base URL'), { target: { value: 'https://draft.example.com/v1' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+      await waitFor(() => expect(updateSystemConfig).toHaveBeenCalledTimes(1));
+      expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      expect(resetDraft).not.toHaveBeenCalled();
+
+      useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('Base URL')).not.toBeVisible();
+      expect(screen.getByLabelText('Base URL')).toHaveValue('https://draft.example.com/v1');
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+      expect(screen.queryByText('导入会覆盖当前草稿')).not.toBeInTheDocument();
+      expect(importEnv).not.toHaveBeenCalled();
+
+      act(() => { void page.router.navigate('/chat'); });
+      expect(await screen.findByText('配置正在保存。已发出的保存请求不会被取消，请等待保存完成后再离开。')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '保存中...' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: '放弃并离开' })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(page.router.state.location.pathname).toBe('/settings');
+
+      await act(async () => pendingUpdate.resolve({ warnings: [] }));
+      await waitFor(() => expect(refreshAfterExternalSave).toHaveBeenCalledTimes(1));
+      const savedItems = updateSystemConfig.mock.calls[0][0].items as Array<{ key: string; value: string }>;
+      useSystemConfigMock.mockReturnValue({
+        ...configState,
+        activeCategory: 'system',
+        itemsByCategory: { ...configState.itemsByCategory, ai_model: savedItems },
+      });
+      page.rerenderSettingsPage();
+      await waitFor(() => expect(screen.getByText('当前没有未保存的改动')).not.toBeVisible());
+      expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeDisabled();
+      expect(beforeUnloadListeners).toHaveLength(1);
+      act(() => { void page.router.navigate('/chat'); });
+      expect(await screen.findByRole('button', { name: '保存中...' })).toBeDisabled();
+
+      await act(async () => pendingRefresh.resolve());
+      expect(await screen.findByText('配置已保存，可以继续离开此页面。')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '重置' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: '导入 .env' })).toBeEnabled();
+      expect(beforeUnloadListeners).toHaveLength(0);
+      expect(screen.queryByText('当前没有未保存的改动')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '确定' }));
+      await waitFor(() => expect(page.router.state.location.pathname).toBe('/chat'));
+      expect(updateSystemConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it('confirms import for a hidden invalid LLM draft and preserves it on Cancel', async () => {
+      editorTestMode.real = true;
+      const configState = buildSystemConfigState({ activeCategory: 'ai_model' });
+      useSystemConfigMock.mockReturnValue(configState);
+      const page = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+      fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+      await waitFor(() => expect(beforeUnloadListeners).toHaveLength(1));
+      expect(screen.getByTestId('generation-backend-status-items')).toBeEmptyDOMElement();
+
+      useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('渠道名称')).not.toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+      expect(await screen.findByText('导入会覆盖当前草稿')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(importEnv).not.toHaveBeenCalled();
+      expect(resetDraft).not.toHaveBeenCalled();
+      expect(beforeUnloadListeners).toHaveLength(1);
+
+      useSystemConfigMock.mockReturnValue(configState);
+      page.rerenderSettingsPage();
+      expect(screen.getByLabelText('渠道名称')).toBeVisible();
+      expect(screen.getByLabelText('渠道名称')).toHaveValue('');
+    });
+
+    it.each(['reloaded', 'reload-failed', 'import-failed'] as const)(
+      'handles confirmed import with hidden model and scheduler drafts: %s', async (outcome) => {
+        editorTestMode.real = true;
+        const pendingImport = createDeferred<{ updatedKeys: string[] }>();
+        importEnv.mockReturnValueOnce(pendingImport.promise);
+        getSchedulerStatus.mockResolvedValue({ enabled: true, running: false, scheduleTimes: ['18:00'] });
+        const initial = buildSystemConfigState({ activeCategory: 'ai_model' });
+        const schedulerTemplate = initial.itemsByCategory.system[0];
+        const configState = {
+          ...initial,
+          itemsByCategory: {
+            ...initial.itemsByCategory,
+            system: [...initial.itemsByCategory.system, {
+              ...schedulerTemplate, key: 'SCHEDULE_ENABLED', value: 'false',
+              schema: { ...(schedulerTemplate.schema as Record<string, unknown>), key: 'SCHEDULE_ENABLED' },
+            }],
+          },
+        };
+        useSystemConfigMock.mockReturnValue(configState);
+        const page = renderSettingsPage();
+        fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+        fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: '' } });
+        useSystemConfigMock.mockReturnValue({ ...configState, activeCategory: 'system' });
+        page.rerenderSettingsPage();
+        await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked());
+        fireEvent.click(screen.getByTestId('scheduler-enabled-checkbox'));
+        await waitFor(() => expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked());
+        fireEvent.click(screen.getByRole('button', { name: '导入 .env' }));
+        expect(await screen.findByText('导入会覆盖当前草稿')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '继续导入' }));
+        const fileInput = page.container.querySelector('input[type="file"]') as HTMLInputElement;
+        load.mockResolvedValueOnce(outcome !== 'reload-failed');
+        fireEvent.change(fileInput, {
+          target: { files: [new File(['STOCK_LIST=300750\n'], 'backup.env', { type: 'text/plain' })] },
+        });
+        await waitFor(() => expect(importEnv).toHaveBeenCalledTimes(1));
+        expect(resetDraft).not.toHaveBeenCalled();
+        expect(screen.getByLabelText('渠道名称')).toHaveValue('');
+        expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
+
+        if (outcome === 'import-failed') {
+          await act(async () => pendingImport.reject(new Error('import rejected')));
+          expect(await screen.findByText('import rejected')).toBeInTheDocument();
+          expect(resetDraft).not.toHaveBeenCalled();
+          expect(screen.getByTestId('scheduler-enabled-checkbox')).not.toBeChecked();
+          expect(beforeUnloadListeners).toHaveLength(1);
+        } else {
+          await act(async () => pendingImport.resolve({ updatedKeys: ['STOCK_LIST'] }));
+          await waitFor(() => expect(resetDraft).toHaveBeenCalledTimes(1));
+          await waitFor(() => expect(beforeUnloadListeners).toHaveLength(0));
+          expect(screen.getByTestId('scheduler-enabled-checkbox')).toBeChecked();
+          expect(screen.getByRole('button', { name: /保存配置/ })).toBeDisabled();
+          if (outcome === 'reload-failed') {
+            expect(screen.getByText('配置已导入但刷新失败')).toBeInTheDocument();
+          }
+        }
+        useSystemConfigMock.mockReturnValue(configState);
+        page.rerenderSettingsPage();
+        if (!screen.queryByLabelText('渠道名称')) {
+          fireEvent.click(await screen.findByRole('button', { name: /primary/i }));
+        }
+        expect(await screen.findByLabelText('渠道名称')).toHaveValue(outcome === 'import-failed' ? '' : 'primary');
+        if (outcome !== 'import-failed') {
+          act(() => { void page.router.navigate('/chat'); });
+          await waitFor(() => expect(page.router.state.location.pathname).toBe('/chat'));
+        }
+      },
+    );
+
+    it('guards LLM-only edits and clears local editors on the actual Reset button', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      act(() => { void router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      fireEvent.click(screen.getByRole('button', { name: '重置' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      expect(resetDraft).toHaveBeenCalledTimes(1);
+      act(() => { void router.navigate('/chat'); });
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+    });
+
+    it('keeps the LLM-only guard after Cancel and releases it when the editor becomes clean', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      act(() => { void router.navigate('/chat'); });
+      fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+      expect(beforeUnloadListeners.length).toBe(1);
+      expect(resetDraft).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'restore llm draft' }));
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+      act(() => { void router.navigate('/chat'); });
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+    });
+
+    it('discards LLM-only edits and preserves the pending destination', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'ai_model', hasDirty: false }));
+      const { router } = renderSettingsPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'edit incomplete llm draft' }));
+      act(() => { void router.navigate('/chat?draft=1#target'); });
+      fireEvent.click(await screen.findByRole('button', { name: '放弃并离开' }));
+      await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+      expect(router.state.location.search).toBe('?draft=1');
+      expect(router.state.location.hash).toBe('#target');
+      expect(resetDraft).toHaveBeenCalledTimes(1);
+      expect(beforeUnloadListeners.length).toBe(0);
+    });
+
+    it('registers a beforeunload listener when there are unsaved drafts', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
+
+      renderSettingsPage();
+      // Wait for the initial load effect (which also re-renders with the
+      // mocked system-config state) to settle — the guard effect runs as a
+      // layout commit after the first paint with effectiveHasDirty === true.
+      await waitFor(() => {
+        expect(beforeUnloadListeners.length).toBeGreaterThanOrEqual(1);
+      });
+    });
+
+    it('does not register a beforeunload listener when no drafts are dirty', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+
+      renderSettingsPage();
+
+      // Give any pending effects (load() promise, async setState) time to settle
+      // before we assert no listener was attached.
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+      expect(beforeUnloadListeners.length).toBe(0);
+    });
+
+    it('guards the navigation by setting returnValue on the synthetic event', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      const event = new Event('beforeunload') as BeforeUnloadEvent;
+      // jsdom does not implement `returnValue` on Event, so we attach a plain
+      // property to mirror the DOM semantics in tests.
+      Object.defineProperty(event, 'returnValue', {
+        configurable: true,
+        writable: true,
+        value: '',
+      });
+      const handler = beforeUnloadListeners[0]!;
+      const result = handler(event);
+
+      expect(event.returnValue).not.toBe('');
+      // The handler also returns the message so older browsers (Firefox) can
+      // surface it natively.
+      expect(result).toBe(event.returnValue);
+    });
+
+    it('re-attaches a fresh listener when the dirty state flips back and forth', async () => {
+      // Start dirty → listener attached.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      const { rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      const firstHandler = beforeUnloadListeners[0]!;
+
+      // Clear dirty → listener removed on next render.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      // Dirty again → new listener attached, distinct from the original reference.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(beforeUnloadListeners[0]).not.toBe(firstHandler);
+    });
+
+    // ───────────────────────────────────────────────────────────────────────
+    // In-app route guards (issue #1948 — ZhuLinsen reviewer contract points
+    // 3–6). `beforeunload` only fires on reload / tab close / external nav;
+    // these tests exercise the `useBlocker`-backed `ConfirmDialog` flow that
+    // covers SPA-internal navigation (sidebar `NavLink`, `navigate()`,
+    // browser back/forward).
+    // ───────────────────────────────────────────────────────────────────────
+
+    it('prompts on in-app navigation away from /settings when dirty, and stays when cancelled', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      const { router } = renderSettingsPage();
+      // Wait for the useBlocker effect to attach (it depends on
+      // effectiveHasDirty, which is derived from the mocked hook return value
+      // after the initial load effect runs).
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(router.state.location.pathname).toBe('/settings');
+
+      // Trigger an in-app navigation to /chat — the blocker should intercept
+      // and keep us on /settings, surfacing the confirm dialog instead.
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).toBeInTheDocument();
+      });
+      // Blocker cancelled the navigation: still on /settings, and the stub
+      // chat page has NOT mounted.
+      expect(router.state.location.pathname).toBe('/settings');
+      expect(screen.queryByTestId('chat-page-stub')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(router.state.location.pathname).toBe('/settings');
+      expect(resetDraft).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: '放弃并离开' })).not.toBeInTheDocument();
+      act(() => { void router.navigate('/chat'); });
+      expect(await screen.findByRole('button', { name: '放弃并离开' })).toBeInTheDocument();
+    });
+
+    it('discards the draft and proceeds to the target route on confirm', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      resetDraft.mockClear();
+
+      const { router } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '放弃并离开' })).toBeInTheDocument();
+      });
+
+      // Confirm → resetDraft flips dirty to false, then proceed() replays the
+      // pending navigation to /chat.
+      fireEvent.click(screen.getByRole('button', { name: '放弃并离开' }));
+
+      await waitFor(() => {
+        expect(resetDraft).toHaveBeenCalledTimes(1);
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.getByTestId('chat-page-stub')).toBeInTheDocument();
+    });
+
+    it('does not prompt on in-app navigation when there are no dirty drafts', async () => {
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+
+      const { router } = renderSettingsPage();
+      await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+      expect(beforeUnloadListeners.length).toBe(0);
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      // No dialog ever shown.
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+
+    it('prompts when the user triggers browser-style back navigation away from /settings', async () => {
+      // Back navigation is approximated with `router.navigate(-1)` from a
+      // history that contains a non-/settings entry — this is the closest
+      // jsdom-equivalent to a real `popstate` for the data router.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+
+      const { router } = renderSettingsPage(['/chat', '/settings']);
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+      expect(router.state.location.pathname).toBe('/settings');
+
+      act(() => {
+        void router.navigate(-1);
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).toBeInTheDocument();
+      });
+      // Cancelled: still on /settings, history entry not popped.
+      expect(router.state.location.pathname).toBe('/settings');
+    });
+
+    it('clears the in-app guard once dirty drops to zero (after reset button)', async () => {
+      // Start dirty → both beforeunload listener and useBlocker active.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 2 }));
+      const { router, rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      // Simulate "Reset" button success — dirty clears, listener should be
+      // torn down and a subsequent in-app navigation should NOT prompt.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+
+    it('clears the in-app guard once dirty drops to zero (after save success)', async () => {
+      // Same shape as the reset-button variant, but the contract point 5 also
+      // explicitly calls out "保存成功后必须立即解除两类 guard". Save success
+      // is the same observable from the hook's perspective: hasDirty flips
+      // false. We model that here by switching the mock return value.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: true, dirtyCount: 1 }));
+      const { router, rerenderSettingsPage } = renderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(1));
+
+      // Save success — dirty clears.
+      useSystemConfigMock.mockReturnValue(buildSystemConfigState({ hasDirty: false, dirtyCount: 0 }));
+      rerenderSettingsPage();
+      await waitFor(() => expect(beforeUnloadListeners.length).toBe(0));
+
+      act(() => {
+        void router.navigate('/chat');
+      });
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe('/chat');
+      });
+      expect(screen.queryByText('当前页面还有未保存的修改。刷新页面、关闭标签页或离开该页面会丢弃这些本地草稿。要继续吗？')).not.toBeInTheDocument();
+    });
+  });
+
+  it('calls refreshAfterExternalSave without committed STOCK_LIST key on IntelligentImport conflict', async () => {
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
+    refreshAfterExternalSave.mockResolvedValueOnce(undefined);
+    renderSettingsPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'merge stock list conflict' }));
+    await waitFor(() => expect(refreshAfterExternalSave).toHaveBeenCalledWith([]));
+  });
+
+  it('formats and renders build time fallback in English when active language is en', async () => {
+    expect(formatWebBuildTime('未提供', 'en')).toBe('Not provided');
+    expect(formatWebBuildTime('未提供', 'zh')).toBe('未提供');
+    expect(formatWebBuildTime('2026-03-29T02:15:30.000Z', 'en')).toBe('2026-03-29T02:15:30.000Z');
+
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    Object.assign(webBuildInfoMock, {
+      buildTime: '未提供',
+    });
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/settings',
+          element: (
+            <UiLanguageProvider>
+              <SettingsPage />
+            </UiLanguageProvider>
+          ),
+        },
+      ],
+      { initialEntries: ['/settings'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    expect(await screen.findByText('Not provided')).toBeInTheDocument();
+    expect(screen.queryByText('未提供')).not.toBeInTheDocument();
   });
 });

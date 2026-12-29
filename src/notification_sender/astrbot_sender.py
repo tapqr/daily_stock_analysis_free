@@ -14,7 +14,7 @@ from typing import Optional
 import requests
 
 from src.config import Config
-from src.formatters import markdown_to_html_document
+from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ class AstrbotSender:
         if self._astrbot_config['astrbot_url']:
             return self._send_astrbot(content, timeout_seconds=timeout_seconds)
 
-        logger.warning("AstrBot 配置不完整，跳过推送")
+        logger.warning("AstrBot configuration incomplete, skipping notification")
         return False
 
 
@@ -70,7 +70,8 @@ class AstrbotSender:
             是否发送成功
         """
 
-        html_content = markdown_to_html_document(content)
+        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        html_content = markdown_to_html_document(sanitized_content)
 
         try:
             payload = {
@@ -100,11 +101,12 @@ class AstrbotSender:
             )
 
             if response.status_code == 200:
-                logger.info("AstrBot 消息发送成功")
+                logger.info("AstrBot message sent successfully")
                 return True
             else:
-                logger.error(f"AstrBot 发送失败: {response.status_code} {response.text}")
+                # Response bodies and request exceptions can echo private webhook URLs.
+                logger.error("AstrBot send failed: HTTP %s", response.status_code)
                 return False
         except Exception as e:
-            logger.error(f"AstrBot 发送异常: {e}")
+            logger.error("AstrBot send error: %s", type(e).__name__)
             return False

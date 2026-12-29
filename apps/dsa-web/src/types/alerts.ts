@@ -63,6 +63,7 @@ export interface AlertRuleItem {
 }
 
 export interface AlertRuleListResponse {
+  ruleSources?: { legacyConfigured: number; legacyEffective: number } | null;
   items: AlertRuleItem[];
   total: number;
   page: number;
@@ -94,6 +95,7 @@ export interface AlertRuleTestResponse {
   triggeredCount?: number;
   degradedCount?: number;
   skippedCount?: number;
+  failedCount?: number;
   targetResults?: AlertRuleTargetResult[];
 }
 

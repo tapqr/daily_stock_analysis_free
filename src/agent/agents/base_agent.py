@@ -10,13 +10,15 @@ runner, and structured opinion output.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.llm_adapter import LLMToolAdapter
-from src.agent.memory import AgentMemory
+from src.agent.memory import AgentMemory, backtest_prompt_fields
 from src.agent.protocols import (
     AgentContext,
     AgentOpinion,
@@ -26,6 +28,7 @@ from src.agent.protocols import (
 )
 from src.agent.runner import RunLoopResult, run_agent_loop
 from src.agent.skills.defaults import extract_skill_id
+from src.agent.stock_scope import sanitize_portfolio_context_for_llm
 from src.agent.tools.registry import ToolRegistry
 from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
@@ -33,6 +36,85 @@ from src.report_language import normalize_report_language
 from src.services.daily_market_context import format_daily_market_context_prompt_section
 
 logger = logging.getLogger(__name__)
+
+
+def coerce_finite_float(raw: Any) -> Optional[float]:
+    """Parse a finite float from scalar input, rejecting booleans and non-finite values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        candidate: Any = stripped
+    else:
+        candidate = raw
+    try:
+        val = float(candidate)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def coerce_confidence(
+    raw: Any,
+    *,
+    default: float = 0.5,
+    scale: float = 1.0,
+    present: bool = True,
+) -> tuple[float, bool]:
+    """Coerce a raw confidence/score input to ``(clamped_0_to_1, input_valid)``."""
+    if not present:
+        return (default, False)
+    val = coerce_finite_float(raw)
+    if val is None or scale <= 0 or not math.isfinite(scale):
+        return (default, False)
+    scaled = val / scale
+    is_numeric_input = isinstance(raw, (int, float)) and not isinstance(raw, bool)
+    input_valid = is_numeric_input and (0.0 <= scaled <= 1.0)
+    return (max(0.0, min(1.0, scaled)), input_valid)
+
+
+def coerce_text(
+    raw: Any,
+    *,
+    default: str = "",
+    fallback_on_empty: bool = False,
+) -> str:
+    """Coerce an optional scalar value to text without crashing on None or containers."""
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        return raw if (raw.strip() or not fallback_on_empty) else default
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if coerce_finite_float(raw) is None:
+            return default
+        return str(raw)
+    return default
+
+
+def coerce_str_list(raw: Any) -> List[str]:
+    """Coerce a list or single string into non-empty strings without char iteration."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    if isinstance(raw, list):
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def coerce_key_levels(raw: Any) -> Dict[str, float]:
+    """Extract finite numeric price levels from a dict-shaped key_levels payload."""
+    if not isinstance(raw, dict):
+        return {}
+    levels: Dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            continue
+        num = coerce_finite_float(v)
+        if num is not None:
+            levels[k] = num
+    return levels
 
 
 class BaseAgent(ABC):
@@ -92,6 +174,45 @@ class BaseAgent(ABC):
         """
         return None
 
+    def _format_json_output_language_instruction(
+        self,
+        ctx: AgentContext,
+        *,
+        enum_fields: str = "",
+    ) -> str:
+        """Build a shared output-language section for structured-JSON sub-agents."""
+        lang = normalize_report_language(ctx.meta.get("report_language", "zh"))
+        enum_en = (
+            f"- Canonical enum fields ({enum_fields}) must remain exact lowercase ASCII tokens.\n"
+            if enum_fields
+            else ""
+        )
+        enum_zh = (
+            f"- 枚举字段（{enum_fields}）必须保持约定的英文小写标识。\n"
+            if enum_fields
+            else ""
+        )
+        if lang == "en":
+            return (
+                "\n## Output Language\n"
+                "- Keep every JSON key unchanged.\n"
+                f"{enum_en}"
+                "- Write all human-readable string values (e.g. reasoning, alerts, descriptions, summaries) in English.\n"
+            )
+        if lang == "ko":
+            return (
+                "\n## Output Language\n"
+                "- Keep every JSON key unchanged.\n"
+                f"{enum_en}"
+                "- Write all human-readable string values (e.g. reasoning, alerts, descriptions, summaries) in Korean (한국어).\n"
+            )
+        return (
+            "\n## 输出语言\n"
+            "- 所有 JSON 键名保持不变。\n"
+            f"{enum_zh}"
+            "- 所有人类可读文本值（如 reasoning、alerts、descriptions、summary）必须使用中文。\n"
+        )
+
     # -----------------------------------------------------------------
     # Execution
     # -----------------------------------------------------------------
@@ -111,15 +232,43 @@ class BaseAgent(ABC):
         4. Call :meth:`post_process` to produce an opinion.
         5. Append the opinion to ``ctx.opinions``.
         """
+        from src.agent.news_evidence import (
+            NewsEvidenceAccumulator, get_current_news_evidence, reset_news_evidence_scope,
+            set_news_evidence_accumulator,
+        )
+
         t0 = time.time()
         result = StageResult(stage_name=self.agent_name, status=StageStatus.RUNNING)
+        parent = get_current_news_evidence()
+        stage = None
+        token = None
 
         try:
             messages = self._build_messages(ctx)
+            # The decision prompt is assembled above, after all parallel opinions
+            # have been joined. Attribute other stages' tool calls independently.
+            if parent is not None and self.agent_name != "decision":
+                stage = NewsEvidenceAccumulator()
+                token = set_news_evidence_accumulator(stage)
 
             # Restrict tools if the agent declares a subset
             registry = self._filtered_registry()
 
+            from src.agent.tool_semantics import ToolFailureFact, normalize_task_type
+
+            task_type = normalize_task_type(
+                ctx.meta.get("task_type"),
+                agent_name=self.agent_name,
+            )
+            upstream_failures = (
+                tuple(
+                    item
+                    for item in (ctx.meta.get("tool_failures") or ())
+                    if type(item) is ToolFailureFact
+                )
+                if self.agent_name in {"decision", "risk"}
+                else ()
+            )
             loop_result: RunLoopResult = run_agent_loop(
                 messages=messages,
                 tool_registry=registry,
@@ -129,13 +278,25 @@ class BaseAgent(ABC):
                 max_wall_clock_seconds=timeout_seconds,
                 stock_scope=ctx.meta.get("stock_scope"),
                 emit_stage_events=False,
+                task_type=task_type,
+                upstream_tool_failures=upstream_failures,
             )
 
             result.tokens_used = loop_result.total_tokens
             result.tool_calls_count = len(loop_result.tool_calls_log)
+            # Keep compatibility with lightweight test doubles and legacy
+            # adapters that predate RunLoopResult.total_steps.
+            result.total_steps = getattr(loop_result, "total_steps", 0)
             result.meta["raw_text"] = loop_result.content
             result.meta["models_used"] = loop_result.models_used
             result.meta["tool_calls_log"] = loop_result.tool_calls_log
+            stage_tool_failures = tuple(
+                item
+                for item in (getattr(loop_result, "tool_failures", ()) or ())
+                if type(item) is ToolFailureFact
+            )
+            if stage_tool_failures:
+                result.meta["tool_failures"] = stage_tool_failures
             failure_reason = getattr(loop_result, "failure_reason", None)
             result.failure_reason = failure_reason
 
@@ -149,6 +310,11 @@ class BaseAgent(ABC):
             opinion = self.post_process(ctx, loop_result.content)
             if opinion is not None:
                 opinion.agent_name = self.agent_name
+                opinion.source_evidence_ids = tuple(dict.fromkeys(
+                    f"tool:{entry['tool_call_id']}"
+                    for entry in loop_result.tool_calls_log
+                    if entry.get("success") and entry.get("tool_call_id")
+                ))
                 self._apply_memory_calibration(ctx, opinion, result)
                 ctx.add_opinion(opinion)
                 result.opinion = opinion
@@ -166,6 +332,9 @@ class BaseAgent(ABC):
             result.error = str(exc)
             result.failure_reason = StageFailureReason.STAGE_FAILURE
         finally:
+            if stage is not None and parent is not None:
+                reset_news_evidence_scope(token)
+                parent.finish_stage(stage, result.opinion if result.status == StageStatus.COMPLETED else None)
             result.duration_s = round(time.time() - t0, 2)
 
         return result
@@ -179,6 +348,16 @@ class BaseAgent(ABC):
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt(ctx)},
         ]
+        scope = ctx.meta.get("stock_scope")
+        strict_chat = scope is not None and scope.strict
+        if strict_chat:
+            messages[0]["content"] += (
+                "\n\n[Server-confirmed Chat scope]\n"
+                + json.dumps(scope.as_log_payload(), ensure_ascii=False)
+                + "\nAn empty main object is intentional, not missing input. Do not select a main "
+                "stock from history or from the allowed comparison set. Use only the allowed identities "
+                "for stock tools. With an empty allowed set, answer the general question without stock tools."
+            )
 
         history = ctx.meta.get("conversation_history")
         if isinstance(history, list):
@@ -215,6 +394,9 @@ class BaseAgent(ABC):
         analysis_context_pack_summary = ctx.meta.get("analysis_context_pack_summary")
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             messages.append({"role": "user", "content": analysis_context_pack_summary})
+        analysis_memory_section = ctx.meta.get("analysis_memory_section")
+        if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+            messages.append({"role": "user", "content": analysis_memory_section})
 
         # Inject pre-fetched data as a synthetic assistant context
         cached_data = self._inject_cached_data(ctx)
@@ -222,7 +404,11 @@ class BaseAgent(ABC):
             messages.append({"role": "user", "content": cached_data})
             messages.append({"role": "assistant", "content": "Understood, I have the pre-fetched data. Proceeding with analysis."})
 
-        messages.append({"role": "user", "content": self.build_user_message(ctx)})
+        if strict_chat and not ctx.stock_code:
+            user_message = f"Current Chat question: {ctx.query}\nNo main object is confirmed. Apply your stage to this question within the server-confirmed scope."
+        else:
+            user_message = self.build_user_message(ctx)
+        messages.append({"role": "user", "content": user_message})
         return messages
 
     def _inject_cached_data(self, ctx: AgentContext) -> str:
@@ -234,11 +420,22 @@ class BaseAgent(ABC):
         import json
         parts: List[str] = []
         for key, value in ctx.data.items():
+            if (self.agent_name == "decision" and key == "intel_opinion"
+                    and any(op.raw_data is value for op in ctx.opinions)):
+                # DecisionAgent includes this exact opinion in the evidence chain.
+                continue
             if value is not None:
+                payload = (
+                    sanitize_portfolio_context_for_llm(value)
+                    if key == "portfolio_context"
+                    else value
+                )
+                if payload is None:
+                    continue
                 try:
-                    serialised = json.dumps(value, ensure_ascii=False, default=str)
+                    serialised = json.dumps(payload, ensure_ascii=False, default=str)
                 except (TypeError, ValueError):
-                    serialised = str(value)
+                    serialised = str(payload)
                 # Cap per-field size to avoid overwhelming the context window
                 if len(serialised) > 8000:
                     serialised = serialised[:8000] + "...(truncated)"
@@ -257,7 +454,9 @@ class BaseAgent(ABC):
             return self.tool_registry
 
         from src.agent.tools.registry import ToolRegistry as TR
-        filtered = TR()
+        # Carry the source registry's category-timeout map so the filtered subset
+        # still enforces the per-category ceilings (review OR-COM-7f3d3f5b).
+        filtered = TR(category_timeout_map=self.tool_registry.category_timeout_map)
         for name in self.tool_names:
             tool_def = self.tool_registry.get(name)
             if tool_def:
@@ -271,28 +470,40 @@ class BaseAgent(ABC):
         if not self.memory.enabled or not ctx.stock_code:
             return ""
 
-        entries = self.memory.get_stock_history(ctx.stock_code, limit=3)
-        if not entries:
+        has_structured_memory = bool(str(ctx.meta.get("analysis_memory_section") or "").strip())
+        entries = [] if has_structured_memory else self.memory.get_stock_history(ctx.stock_code, limit=3)
+        review = self.memory.get_decision_signal_review(ctx.stock_code)
+        if not entries and review is None:
             return ""
 
-        lines = ["[Memory: recent analysis history]"]
-        for entry in entries:
-            parts = [
-                entry.date or "unknown_date",
-                f"signal={entry.signal or 'unknown'}",
-                f"sentiment={entry.sentiment_score}",
+        sections: List[str] = []
+        if entries:
+            lines = ["[Memory: recent analysis history]"]
+            for entry in entries:
+                parts = [
+                    entry.date or "unknown_date",
+                    f"signal={entry.signal or 'unknown'}",
+                    f"sentiment={entry.sentiment_score}",
+                ]
+                if entry.price_at_analysis:
+                    parts.append(f"price={entry.price_at_analysis}")
+                parts.extend(backtest_prompt_fields(
+                    outcome_5d=entry.outcome_5d, outcome_20d=entry.outcome_20d,
+                    engine_version=getattr(entry, "engine_version", None),
+                    was_correct=entry.was_correct, evaluation_days=getattr(entry, "evaluation_days", None),
+                ))
+                lines.append("- " + ", ".join(parts))
+            lines.append("Use this memory as context only; do not copy it verbatim into the final answer.")
+            sections.append("\n".join(lines))
+        if review is not None:
+            review_lines = [
+                "[Memory: decision-signal review]",
+                "- " + review.to_prompt_line(),
+                "This review is observation-only context; do not treat historical "
+                "hit rate as a buy/sell strength signal.",
             ]
-            if entry.price_at_analysis:
-                parts.append(f"price={entry.price_at_analysis}")
-            if entry.outcome_5d is not None:
-                parts.append(f"outcome_5d={entry.outcome_5d}")
-            if entry.outcome_20d is not None:
-                parts.append(f"outcome_20d={entry.outcome_20d}")
-            if entry.was_correct is not None:
-                parts.append(f"was_correct={entry.was_correct}")
-            lines.append("- " + ", ".join(parts))
-        lines.append("Use this memory as context only; do not copy it verbatim into the final answer.")
-        return "\n".join(lines)
+            sections.append("\n".join(review_lines))
+        return "\n\n".join(sections)
 
     def _apply_memory_calibration(self, ctx: AgentContext, opinion: AgentOpinion, result: StageResult) -> None:
         """Adjust confidence using historical calibration when enabled."""

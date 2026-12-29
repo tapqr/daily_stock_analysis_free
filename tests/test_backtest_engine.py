@@ -18,6 +18,27 @@ class Bar:
 
 
 class BacktestEngineTestCase(unittest.TestCase):
+    def test_invalid_targets_do_not_simulate_a_trade_from_new_entry(self):
+        for stop_loss, take_profit in ((95, 105), (95, 110), (110, 120), (115, None)):
+            with self.subTest(stop_loss=stop_loss, take_profit=take_profit):
+                res = BacktestEngine.evaluate_single(
+                    operation_advice="买入",
+                    analysis_date=date(2024, 1, 5),
+                    start_price=110,
+                    forward_bars=[Bar(date(2024, 1, 8), high=112, low=109, close=111)],
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    config=EvaluationConfig(eval_window_days=1),
+                )
+                self.assertEqual(res["eval_status"], "completed")
+                self.assertAlmostEqual(res["stock_return_pct"], 100 / 110)
+                self.assertIsNone(res["hit_stop_loss"])
+                self.assertIsNone(res["hit_take_profit"])
+                self.assertIsNone(res["simulated_exit_price"])
+                self.assertIsNone(res["simulated_return_pct"])
+                self.assertEqual(res["simulated_exit_reason"], "invalid_targets")
+                self.assertEqual(res["first_hit"], "not_applicable")
+
     def _bars(self, start: date, closes, highs=None, lows=None):
         highs = highs or closes
         lows = lows or closes
@@ -441,6 +462,138 @@ class BacktestEngineTestCase(unittest.TestCase):
             BacktestEngine.infer_direction_expected("观望后买入"),
             "flat",
         )
+
+    def test_gap_down_below_stop_loss_fills_at_open_price(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        gap_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=88.0, high=91.0, low=87.0, close=89.0),
+            OhlcBar(date=date(2024, 1, 3), open=89.0, high=92.0, low=88.0, close=90.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=gap_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertTrue(res["hit_stop_loss"])
+        self.assertEqual(res["first_hit"], "stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 88.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -12.0)
+
+        # Normal intraday breakdown from open >= stop_loss still fills at stop_loss
+        intraday_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=97.5, high=98.0, low=93.0, close=94.0),
+            OhlcBar(date=date(2024, 1, 3), open=94.0, high=95.0, low=92.0, close=93.0),
+        ]
+        res_intraday = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=intraday_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_intraday["simulated_exit_price"], 95.0)
+        self.assertAlmostEqual(res_intraday["simulated_return_pct"], -5.0)
+
+    def test_gap_up_above_take_profit_wins_when_stop_is_also_touched(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        bars = [
+            OhlcBar(date=date(2024, 1, 2), open=115.0, high=116.0, low=90.0, close=92.0),
+            OhlcBar(date=date(2024, 1, 3), open=92.0, high=93.0, low=91.0, close=92.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+
+        self.assertEqual(res["first_hit"], "take_profit")
+        self.assertEqual(res["simulated_exit_reason"], "take_profit")
+        self.assertEqual(res["simulated_exit_price"], 110.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], 10.0)
+
+    def test_gap_down_below_stop_loss_wins_when_take_profit_is_also_touched(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        bars = [
+            OhlcBar(date=date(2024, 1, 2), open=90.0, high=115.0, low=89.0, close=92.0),
+            OhlcBar(date=date(2024, 1, 3), open=92.0, high=93.0, low=91.0, close=92.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+
+        self.assertEqual(res["first_hit"], "stop_loss")
+        self.assertEqual(res["simulated_exit_reason"], "stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 90.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -10.0)
+
+    def test_same_bar_hits_with_open_inside_targets_stay_ambiguous(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        bars = [
+            OhlcBar(date=date(2024, 1, 2), open=105.0, high=116.0, low=90.0, close=92.0),
+            OhlcBar(date=date(2024, 1, 3), open=92.0, high=93.0, low=91.0, close=92.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+
+        self.assertEqual(res["first_hit"], "ambiguous")
+        self.assertEqual(res["simulated_exit_reason"], "ambiguous_stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 95.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -5.0)
 
 
 if __name__ == "__main__":

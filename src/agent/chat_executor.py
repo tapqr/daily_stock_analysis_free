@@ -5,12 +5,18 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 from src.agent.agent_backend import AgentBackend, AgentRunRequest
 from src.agent.conversation import conversation_manager
 from src.agent.executor import AgentResult, PreparedAgentChat, prepare_agent_chat
 from src.agent.provider_trace import persist_provider_trace_turns
+from src.agent.stock_scope import StockScopeResolution
+from src.report_language import format_chat_failure_message
+from src.storage import DatabaseManager
+
+if TYPE_CHECKING:
+    from src.services.agent_chat_session_service import AgentChatSessionService, ResolvedChatTurn
 
 
 @dataclass(frozen=True)
@@ -23,6 +29,8 @@ class PreparedAgentChatTurn:
     baseline_len: int
     run_id: str
     user_message_id: int
+    accepted_snapshot: Optional[Dict[str, Any]] = None
+    db_manager: Optional[DatabaseManager] = None
 
 
 class AgentChatExecutor:
@@ -39,6 +47,7 @@ class AgentChatExecutor:
         use_legacy_default_prompt: bool = False,
         max_steps: int = 10,
         timeout_seconds: Optional[float] = None,
+        skill_manager: Optional[Any] = None,
     ) -> None:
         self.backend = backend
         self.config = config
@@ -48,6 +57,7 @@ class AgentChatExecutor:
         self.use_legacy_default_prompt = use_legacy_default_prompt
         self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
+        self.skill_manager = skill_manager
 
     def chat(
         self,
@@ -55,17 +65,21 @@ class AgentChatExecutor:
         session_id: str,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         context: Optional[Dict[str, Any]] = None,
-        cancel_event=None,
+        selected_skill_ids: Optional[List[str]] = None,
+        resolved_turn: Optional[ResolvedChatTurn] = None,
+        session_service: Optional[AgentChatSessionService] = None,
     ) -> AgentResult:
         turn = self.prepare_turn(
             message=message,
             session_id=session_id,
             context=context,
+            selected_skill_ids=selected_skill_ids,
+            resolved_turn=resolved_turn,
+            session_service=session_service,
         )
         return self.execute_turn(
             turn,
             progress_callback=progress_callback,
-            cancel_event=cancel_event,
         )
 
     def prepare_turn(
@@ -74,9 +88,24 @@ class AgentChatExecutor:
         message: str,
         session_id: str,
         context: Optional[Dict[str, Any]] = None,
+        selected_skill_ids: Optional[List[str]] = None,
+        resolved_turn: Optional[ResolvedChatTurn] = None,
+        session_service: Optional[AgentChatSessionService] = None,
     ) -> PreparedAgentChatTurn:
         """Prepare context and persist the user message without starting a backend."""
-        conversation_manager.get_or_create(session_id)
+        resolved_kwargs = {}
+        if resolved_turn is not None:
+            if (session_service is None or resolved_turn.snapshot["session_id"] != session_id
+                    or resolved_turn.message != message or resolved_turn.clarification is not None):
+                raise ValueError("Resolved Chat preparation requires its session owner and a non-clarification turn")
+            resolved_kwargs = {
+                "scope_resolution": StockScopeResolution(resolved_turn.effective_context, resolved_turn.stock_scope),
+                "db_manager": session_service.db,
+                "source_snapshot": resolved_turn.snapshot,
+            }
+        else:
+            db, snapshot = conversation_manager.prepare_turn(session_id)
+            resolved_kwargs = {"db_manager": db, "source_snapshot": snapshot}
         prepared = prepare_agent_chat(
             message=message,
             session_id=session_id,
@@ -86,13 +115,20 @@ class AgentChatExecutor:
             skill_instructions=self.skill_instructions,
             default_skill_policy=self.default_skill_policy,
             use_legacy_default_prompt=self.use_legacy_default_prompt,
-            use_codex_prompt=self.backend.backend_id == "codex_app_server",
-            include_provider_trace=not self.backend.runtime_owns_loop,
-            strict_initial_stock_scope=self.backend.runtime_owns_loop,
+            include_provider_trace=True,
+            strict_initial_stock_scope=False,
+            skill_manager=self.skill_manager,
+            **resolved_kwargs,
         )
         baseline_len = len(prepared.history_messages) + 2
         run_id = str(uuid.uuid4())
-        user_message_id = conversation_manager.add_message(session_id, "user", message)
+        accepted = None
+        if resolved_turn is not None:
+            accepted = session_service.commit_user_turn(resolved_turn)
+            user_message_id = accepted["user_message_id"]
+        else:
+            accepted = conversation_manager.commit_user_turn(db, snapshot, message, selected_skill_ids)
+            user_message_id = accepted["user_message_id"]
         return PreparedAgentChatTurn(
             message=message,
             session_id=session_id,
@@ -100,6 +136,8 @@ class AgentChatExecutor:
             baseline_len=baseline_len,
             run_id=run_id,
             user_message_id=user_message_id,
+            accepted_snapshot=accepted,
+            db_manager=session_service.db if resolved_turn is not None else db,
         )
 
     def execute_turn(
@@ -107,7 +145,6 @@ class AgentChatExecutor:
         turn: PreparedAgentChatTurn,
         *,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
-        cancel_event=None,
     ) -> AgentResult:
         """Execute a previously accepted turn and persist its terminal result."""
         backend_result = self.backend.run(
@@ -120,7 +157,6 @@ class AgentChatExecutor:
                 max_steps=self.max_steps,
                 max_wall_clock_seconds=self.timeout_seconds,
                 progress_callback=progress_callback,
-                cancel_event=cancel_event,
             )
         )
         total_tokens = 0
@@ -143,8 +179,14 @@ class AgentChatExecutor:
         )
 
         if result.success:
-            assistant_message_id = conversation_manager.add_message(turn.session_id, "assistant", result.content)
-            if not self.backend.runtime_owns_loop:
+            if turn.accepted_snapshot is not None:
+                assistant_message_id = conversation_manager.add_message(
+                    turn.session_id, "assistant", result.content, accepted_turn=turn.accepted_snapshot,
+                    db_manager=turn.db_manager,
+                )
+            else:
+                assistant_message_id = conversation_manager.add_message(turn.session_id, "assistant", result.content)
+            if assistant_message_id is not None:
                 persist_provider_trace_turns(
                     session_id=turn.session_id,
                     run_id=turn.run_id,
@@ -152,19 +194,16 @@ class AgentChatExecutor:
                     baseline_len=turn.baseline_len,
                     user_message_id=turn.user_message_id,
                     assistant_message_id=assistant_message_id,
+                    **({"accepted_turn": turn.accepted_snapshot, "db_factory": lambda: turn.db_manager}
+                       if turn.accepted_snapshot is not None else {}),
                 )
         else:
-            if not self.backend.runtime_owns_loop:
-                failure_note = f"[分析失败] {result.error or '未知错误'}"
-            elif result.error_code == "cancelled":
-                failure_note = "[已停止] 本次分析已由用户停止。"
-            elif result.error_code == "timeout":
-                failure_note = "[已超时] 本次分析已在时间限制内结束。"
+            failure_note = format_chat_failure_message(result.error, turn.prepared.report_language)
+            if turn.accepted_snapshot is not None:
+                conversation_manager.add_message(
+                    turn.session_id, "assistant", failure_note, accepted_turn=turn.accepted_snapshot,
+                    db_manager=turn.db_manager,
+                )
             else:
-                failure_note = f"[分析失败] {result.error or '未知错误'}"
-            conversation_manager.add_message(
-                turn.session_id,
-                "assistant",
-                failure_note,
-            )
+                conversation_manager.add_message(turn.session_id, "assistant", failure_note)
         return result

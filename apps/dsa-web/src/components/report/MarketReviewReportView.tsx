@@ -1,6 +1,6 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, Clipboard, FileText, Gauge, Layers, ShieldAlert, TrendingUp, WalletCards, Workflow } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, Clipboard, FileText, Gauge, Layers, ShieldAlert, TrendingUp, TriangleAlert, WalletCards, Workflow } from 'lucide-react';
 import { historyApi } from '../../api/history';
 import { formatUiText, UI_TEXT } from '../../i18n/uiText';
 import type {
@@ -9,11 +9,13 @@ import type {
   MarketReviewPayloadSection,
   ReportLanguage,
 } from '../../types/analysis';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { markdownToPlainText } from '../../utils/markdown';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { Card } from '../common';
 import { Tooltip } from '../common/Tooltip';
 import { ReportMarkdownBody } from './ReportMarkdownBody';
+import { ShareImageButton } from './ShareImageButton';
 
 interface MarketReviewReportViewProps {
   report?: AnalysisReport;
@@ -26,6 +28,12 @@ interface MarketReviewReportViewProps {
 }
 
 type CopyType = 'markdown' | 'text';
+type CopyStatus = 'copied' | 'failed';
+type CopyFeedback = {
+  type: CopyType;
+  status: CopyStatus;
+  contentKey: string;
+};
 type LoadedMarkdown = {
   recordId: number;
   content: string;
@@ -47,6 +55,11 @@ type StructuredMarketData = {
   indices: NonNullable<MarketReviewPayload['indices']>;
   sectors?: MarketReviewPayload['sectors'];
   concepts?: MarketReviewPayload['concepts'];
+  summary?: MarketReviewPayload['summary'];
+  styleRotation?: MarketReviewPayload['styleRotation'];
+  catalysts?: MarketReviewPayload['catalysts'];
+  nextDayPlan?: MarketReviewPayload['nextDayPlan'];
+  crossMarketNote?: MarketReviewPayload['crossMarketNote'];
 };
 
 const isMarketReviewPayload = (value: unknown): value is MarketReviewPayload =>
@@ -101,12 +114,18 @@ const getSectionIcon = (title: string): typeof FileText => {
   return FileText;
 };
 
-const splitMarketReviewSections = (markdown: string): MarketReviewSection[] => {
+const splitMarketReviewSections = (
+  markdown: string,
+  fallbackTitles: { fullReview: string; overview: string } = {
+    fullReview: MARKET_REVIEW_TEXT.zh.fullReview,
+    overview: MARKET_REVIEW_TEXT.zh.overview,
+  },
+): MarketReviewSection[] => {
   const matches = Array.from(markdown.matchAll(SECTION_HEADING_PATTERN));
   if (matches.length === 0) {
     return [{
       id: 'full-review',
-      title: '复盘正文',
+      title: fallbackTitles.fullReview,
       content: markdown,
       icon: FileText,
     }];
@@ -116,7 +135,7 @@ const splitMarketReviewSections = (markdown: string): MarketReviewSection[] => {
   const sections: MarketReviewSection[] = intro
     ? [{
         id: 'overview',
-        title: '复盘概览',
+        title: fallbackTitles.overview,
         content: intro,
         icon: FileText,
       }]
@@ -164,16 +183,85 @@ const getPayloadSections = (payload?: MarketReviewPayload | null): MarketReviewS
     .map((section, index) => ({
       id: `${section.key || index}-${normalizeHeading(section.title).replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-') || 'section'}`,
       title: section.title || 'Review',
-      content: section.markdown,
+      content: stripInvalidSavedRankingTables(section.markdown, payload.concepts),
       icon: getSectionIcon(section.title || ''),
-    }));
+    }))
+    .filter((section) => section.content.trim());
 };
 
 const hasRankingRows = (rankings?: MarketReviewPayload['sectors']): boolean =>
   Boolean(rankings?.top?.length || rankings?.bottom?.length);
 
+// Keep in sync with the board-name exclusions in data_provider/board_rankings.py.
+const broadBoardKeywords = [
+  '融资融券', '深股通', '沪股通', '创业板', '昨日', '机构重仓', '富时罗素', 'MSCI',
+  '标普', '上证', '深证', '中证', 'HS300', '证金', 'QFII', '基金', '转融券', '预增',
+  '预盈', '亏损', '低价', '小盘股', '中盘股', '百元股', '破发', '破增发', '趋势股',
+  '广东板块', '江苏板块', '浙江板块', '上海板块', '深圳特区', '央国企', '国企改革',
+  '专精特新', '其他', 'Ⅱ', 'Ⅲ',
+];
+
+const filterConceptRankings = (concepts?: MarketReviewPayload['concepts']): MarketReviewPayload['concepts'] => {
+  if (!concepts) {
+    return undefined;
+  }
+  const filterSide = (rows: typeof concepts.top, direction: number) =>
+    (Array.isArray(rows) ? rows : []).filter((row) => {
+      const name = row?.name;
+      const change = coerceFiniteNumber(row?.changePct);
+      return typeof name === 'string' && Boolean(name.trim())
+        && !broadBoardKeywords.some((keyword) => name.includes(keyword))
+        && change !== null && direction * change > 0;
+    });
+  return { top: filterSide(concepts.top, 1), bottom: filterSide(concepts.bottom, -1) };
+};
+
+const stripInvalidSavedRankingTables = (markdown: string, concepts: MarketReviewPayload['concepts']): string => {
+  const filtered = filterConceptRankings(concepts);
+  const hasInvalidRows = (['top', 'bottom'] as const).some((side) =>
+    Array.isArray(concepts?.[side]) && concepts[side].length !== filtered?.[side]?.length);
+  if (!hasInvalidRows) {
+    return markdown;
+  }
+
+  const conceptHeading = '(?:概念板块领[涨跌]|领[涨跌](?:概念|题材)|(?:Leading|Lagging) (?:Concept|Theme))';
+  const hasThemes = hasRankingRows(filtered);
+  const headings = hasThemes
+    ? `${conceptHeading}|领[涨跌]板块|行业板块领[涨跌]|(?:Leading|Lagging) (?:Industry )?Sectors`
+    : conceptHeading;
+  const labels = hasThemes
+    ? '概念板块|概念|题材|Concept|Theme|行业板块|板块|Sector'
+    : '概念板块|概念|题材|Concept|Theme';
+  const headingSuffix = String.raw`[^\r\n]*\r?\n(?:[ \t]*\r?\n)*`;
+  const tableHeader = String.raw`\|[ \t]*(?:排名|Rank)[ \t]*\|[ \t]*`;
+  const rankingTable = new RegExp(
+    String.raw`^(?:(?:####[ \t]+(?:${headings})${headingSuffix})?${tableHeader}(?:${labels})`
+    + String.raw`|####[ \t]+${conceptHeading}${headingSuffix}${tableHeader}Sector)`
+    + String.raw`[ \t]*\|[ \t]*(?:涨跌幅|Change)[ \t]*\|[ \t]*\r?\n`
+    + String.raw`\|[ \t:|\-]+\|[ \t]*(?:\r?\n|$)(?:\|[^\r\n]+(?:\r?\n|$))*`,
+    'gim',
+  );
+  return markdown.replace(rankingTable, '');
+};
+
+/** Issue #1584: optional enhanced structured fields (summary/rotation/catalysts/plan). */
+const hasEnhancedInsightData = (payload?: MarketReviewPayload | null): boolean =>
+  Boolean(
+    payload?.summary
+    || payload?.styleRotation
+    || payload?.catalysts?.length
+    || payload?.nextDayPlan
+    || payload?.crossMarketNote,
+  );
+
 const hasStructuredMarketData = (payload?: MarketReviewPayload | null): boolean =>
-  Boolean(payload?.breadth || payload?.indices?.length || hasRankingRows(payload?.sectors) || hasRankingRows(payload?.concepts));
+  Boolean(
+    payload?.breadth
+    || payload?.indices?.length
+    || hasRankingRows(payload?.sectors)
+    || hasRankingRows(payload?.concepts)
+    || hasEnhancedInsightData(payload),
+  );
 
 const getStructuredMarketData = (payload?: MarketReviewPayload | null): StructuredMarketData[] => {
   if (!payload) {
@@ -182,18 +270,24 @@ const getStructuredMarketData = (payload?: MarketReviewPayload | null): Structur
 
   if (payload.markets) {
     return Object.entries(payload.markets)
-      .filter(([, marketPayload]) => hasStructuredMarketData(marketPayload))
       .map(([region, marketPayload]) => ({
         id: region,
         title: marketPayload.title || region.toUpperCase(),
         breadth: marketPayload.breadth,
         indices: marketPayload.indices || [],
         sectors: marketPayload.sectors,
-        concepts: marketPayload.concepts,
-      }));
+        concepts: filterConceptRankings(marketPayload.concepts),
+        summary: marketPayload.summary,
+        styleRotation: marketPayload.styleRotation,
+        catalysts: marketPayload.catalysts,
+        nextDayPlan: marketPayload.nextDayPlan,
+        crossMarketNote: marketPayload.crossMarketNote,
+      }))
+      .filter(hasStructuredMarketData);
   }
 
-  if (!hasStructuredMarketData(payload)) {
+  const concepts = filterConceptRankings(payload.concepts);
+  if (!hasStructuredMarketData({ ...payload, concepts })) {
     return [];
   }
 
@@ -203,7 +297,12 @@ const getStructuredMarketData = (payload?: MarketReviewPayload | null): Structur
     breadth: payload.breadth,
     indices: payload.indices || [],
     sectors: payload.sectors,
-    concepts: payload.concepts,
+    concepts,
+    summary: payload.summary,
+    styleRotation: payload.styleRotation,
+    catalysts: payload.catalysts,
+    nextDayPlan: payload.nextDayPlan,
+    crossMarketNote: payload.crossMarketNote,
   }];
 };
 
@@ -256,7 +355,21 @@ const formatMarketHighLow = (high: unknown, low: unknown): string => {
   return highText === '-' && lowText === '-' ? '-' : `${highText} / ${lowText}`;
 };
 
+type MarketReviewCatalystItem = NonNullable<MarketReviewPayload['catalysts']>[number];
+
+const formatCatalystDirection = (
+  direction: MarketReviewCatalystItem['direction'],
+  text: { catalystDirection: Record<string, string> },
+): string | null => {
+  if (!direction || typeof direction !== 'string') {
+    return null;
+  }
+  return text.catalystDirection[direction] || null;
+};
+
 const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
+  fullReview: string;
+  overview: string;
   reviewSummary: string;
   noReviewSummary: string;
   noSentimentScore: string;
@@ -276,10 +389,28 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   highLow: string;
   industryBoards: string;
   conceptBoards: string;
+  sampledThemes: string;
   leading: string;
   lagging: string;
+  /** ---- Issue #1584 optional structured fields ---- */
+  temperature: string;
+  marketStatus: string;
+  positionAdvice: string;
+  coreConclusion: string;
+  divergenceDiagnosis: string;
+  styleRotation: string;
+  catalysts: string;
+  nextDayPlan: string;
+  invalidation: string;
+  notes: string;
+  crossMarketNote: string;
+  catalystDirection: Record<string, string>;
+  digestedLabel: string;
+  notDigestedLabel: string;
 }> = {
   zh: {
+    fullReview: '复盘正文',
+    overview: '复盘概览',
     reviewSummary: '复盘摘要',
     noReviewSummary: '暂无摘要',
     noSentimentScore: '暂无评分',
@@ -298,11 +429,28 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     change: '涨跌幅',
     highLow: '高/低',
     industryBoards: '行业板块',
-    conceptBoards: '概念板块',
+    conceptBoards: '题材',
+    sampledThemes: '东方财富板块异动样本，按涨跌幅排序。',
     leading: '领涨',
     lagging: '领跌',
+    temperature: '市场温度',
+    marketStatus: '市场状态',
+    positionAdvice: '建议仓位',
+    coreConclusion: '核心结论',
+    divergenceDiagnosis: '宽度分化诊断',
+    styleRotation: '风格轮动',
+    catalysts: '消息催化',
+    nextDayPlan: '明日计划',
+    invalidation: '失效条件',
+    notes: '备注',
+    crossMarketNote: '跨市场参考',
+    catalystDirection: { bullish: '利好', bearish: '利空', neutral: '中性' },
+    digestedLabel: '已消化',
+    notDigestedLabel: '未消化',
   },
   en: {
+    fullReview: 'Review Body',
+    overview: 'Review Overview',
     reviewSummary: 'Review Summary',
     noReviewSummary: 'No review summary yet',
     noSentimentScore: 'No score yet',
@@ -321,11 +469,28 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     change: 'Change',
     highLow: 'High/Low',
     industryBoards: 'Industry Sectors',
-    conceptBoards: 'Concept Themes',
+    conceptBoards: 'Themes',
+    sampledThemes: 'Eastmoney board-movers sample, ranked by price change.',
     leading: 'Leading',
     lagging: 'Lagging',
+    temperature: 'Market Temperature',
+    marketStatus: 'Market Status',
+    positionAdvice: 'Position Advice',
+    coreConclusion: 'Core Conclusion',
+    divergenceDiagnosis: 'Breadth Divergence',
+    styleRotation: 'Style Rotation',
+    catalysts: 'News Catalysts',
+    nextDayPlan: 'Next-Day Plan',
+    invalidation: 'Invalidation',
+    notes: 'Notes',
+    crossMarketNote: 'Cross-Market Note',
+    catalystDirection: { bullish: 'Bullish', bearish: 'Bearish', neutral: 'Neutral' },
+    digestedLabel: 'Digested',
+    notDigestedLabel: 'Not digested',
   },
   ko: {
+    fullReview: '리뷰 본문',
+    overview: '리뷰 개요',
     reviewSummary: '리뷰 요약',
     noReviewSummary: '요약 없음',
     noSentimentScore: '점수 없음',
@@ -345,8 +510,23 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     highLow: '고가/저가',
     industryBoards: '업종 섹터',
     conceptBoards: '테마 섹터',
+    sampledThemes: '이스트머니 업종·테마 변동 표본을 등락률순으로 정렬했습니다.',
     leading: '강세',
     lagging: '약세',
+    temperature: '시장 온도',
+    marketStatus: '시장 상태',
+    positionAdvice: '포지션 권고',
+    coreConclusion: '핵심 결론',
+    divergenceDiagnosis: '지수-개별주 괴리 진단',
+    styleRotation: '스타일 로테이션',
+    catalysts: '뉴스 촉매',
+    nextDayPlan: '익일 계획',
+    invalidation: '무효 조건',
+    notes: '메모',
+    crossMarketNote: '교차 시장 참고',
+    catalystDirection: { bullish: '강세', bearish: '약세', neutral: '중립' },
+    digestedLabel: '소화됨',
+    notDigestedLabel: '미소화',
   },
 };
 
@@ -374,7 +554,10 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   const marketReviewText = MARKET_REVIEW_TEXT[normalizedReportLanguage];
   const [loadedMarkdown, setLoadedMarkdown] = useState<LoadedMarkdown | null>(null);
   const [loadError, setLoadError] = useState<LoadError | null>(null);
-  const [copiedType, setCopiedType] = useState<CopyType | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
+  const mountedRef = useRef(true);
+  const copyTokenRef = useRef(0);
+  const copyResetTimerRef = useRef<number | null>(null);
   const summary = report?.summary;
   const meta = report?.meta;
   const contextPayload = report?.details?.contextSnapshot?.marketReviewPayload;
@@ -392,9 +575,17 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   const sections = useMemo(
     () => {
       const payloadSections = getPayloadSections(marketReviewPayload);
-      return payloadSections.length > 0 ? payloadSections : splitMarketReviewSections(structuredContent);
+      return payloadSections.length > 0
+        ? payloadSections
+        : splitMarketReviewSections(
+          stripInvalidSavedRankingTables(
+            structuredContent,
+            marketReviewPayload?.markets?.cn?.concepts ?? marketReviewPayload?.concepts,
+          ),
+          marketReviewText,
+        );
     },
-    [marketReviewPayload, structuredContent],
+    [marketReviewPayload, marketReviewText, structuredContent],
   );
   const structuredMarketData = useMemo(
     () => getStructuredMarketData(marketReviewPayload),
@@ -431,19 +622,102 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
     };
   }, [hasStructuredContent, providedContent, recordId, text.loadReportFailed]);
 
+  const contentKey = `${recordId ?? ''}\u0000${content}`;
+  const [prevContentKey, setPrevContentKey] = useState(contentKey);
+  if (prevContentKey !== contentKey) {
+    setPrevContentKey(contentKey);
+    setCopyFeedback(null);
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyTokenRef.current += 1;
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after content renders.
+  useLayoutEffect(() => {
+    copyTokenRef.current += 1;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+  }, [contentKey]);
+
   const handleCopy = useCallback(async (type: CopyType) => {
     if (!content) {
       return;
     }
+    const token = ++copyTokenRef.current;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    setCopyFeedback(null);
+
+    const isAttemptCurrent = () =>
+      mountedRef.current && copyTokenRef.current === token;
+
+    let ok = false;
     try {
       const value = type === 'markdown' ? content : markdownToPlainText(content);
-      await navigator.clipboard.writeText(value);
-      setCopiedType(type);
-      window.setTimeout(() => setCopiedType(null), 2000);
+      ok = await copyTextToClipboard(value, {
+        shouldFallback: isAttemptCurrent,
+      });
+      if (!ok && isAttemptCurrent()) {
+        console.error('Copy failed: clipboard unavailable');
+      }
     } catch (err) {
-      console.error('Copy failed:', err);
+      if (isAttemptCurrent()) {
+        console.error('Copy failed:', err);
+      }
+      ok = false;
     }
-  }, [content]);
+
+    if (!isAttemptCurrent()) {
+      return;
+    }
+
+    setCopyFeedback({
+      type,
+      status: ok ? 'copied' : 'failed',
+      contentKey,
+    });
+
+    copyResetTimerRef.current = window.setTimeout(() => {
+      copyResetTimerRef.current = null;
+      if (!mountedRef.current || copyTokenRef.current !== token) {
+        return;
+      }
+      setCopyFeedback(null);
+    }, 2000);
+  }, [content, contentKey]);
+
+  const activeCopyFeedback =
+    copyFeedback && copyFeedback.contentKey === contentKey ? copyFeedback : null;
+  const markdownCopyStatus =
+    activeCopyFeedback?.type === 'markdown' ? activeCopyFeedback.status : 'idle';
+  const plainTextCopyStatus =
+    activeCopyFeedback?.type === 'text' ? activeCopyFeedback.status : 'idle';
+  const markdownButtonLabel =
+    markdownCopyStatus === 'copied'
+      ? text.copied
+      : markdownCopyStatus === 'failed'
+        ? text.copyFailed
+        : text.copyMarkdownSource;
+  const plainTextButtonLabel =
+    plainTextCopyStatus === 'copied'
+      ? text.copied
+      : plainTextCopyStatus === 'failed'
+        ? text.copyFailed
+        : text.copyPlainText;
 
   const insightCards = useMemo(() => [
     {
@@ -473,7 +747,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   return (
     <div className={`animate-fade-in space-y-4 pb-8 ${className}`}>
       <Card variant="gradient" padding="md" className="home-report-hero text-left">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="mb-2 inline-flex items-center gap-2 text-xs font-semibold text-secondary-text">
               <BarChart3 className="h-4 w-4" aria-hidden="true" />
@@ -491,6 +765,11 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <ShareImageButton
+              recordId={recordId}
+              reportTitle={displayTitle}
+              reportLanguage={reportLanguage}
+            />
             {canOpenRunFlow ? (
               <Tooltip content={runFlowText['runFlow.open']}>
                 <span className="inline-flex">
@@ -505,38 +784,50 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                 </span>
               </Tooltip>
             ) : null}
-            <Tooltip content={text.copyMarkdownSource}>
+            <Tooltip content={markdownButtonLabel}>
               <span className="inline-flex">
                 <button
                   type="button"
                   onClick={() => void handleCopy('markdown')}
-                  disabled={isLoading || !content || copiedType !== null}
-                  className="home-surface-button flex h-10 w-10 items-center justify-center rounded-lg text-secondary-text hover:text-foreground disabled:opacity-50"
-                  aria-label={text.copyMarkdownSource}
+                  disabled={isLoading || !content}
+                  className={`home-surface-button flex h-10 w-10 items-center justify-center rounded-lg disabled:opacity-50 ${
+                    markdownCopyStatus === 'failed'
+                      ? 'text-danger hover:text-danger'
+                      : 'text-secondary-text hover:text-foreground'
+                  }`}
+                  aria-label={markdownButtonLabel}
                 >
-                  {copiedType === 'markdown' ? (
+                  {markdownCopyStatus === 'copied' ? (
                     <svg className="h-5 w-5 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
                     </svg>
+                  ) : markdownCopyStatus === 'failed' ? (
+                    <TriangleAlert className="h-5 w-5 text-danger" aria-hidden="true" />
                   ) : (
                     <Clipboard className="h-5 w-5" aria-hidden="true" />
                   )}
                 </button>
               </span>
             </Tooltip>
-            <Tooltip content={text.copyPlainText}>
+            <Tooltip content={plainTextButtonLabel}>
               <span className="inline-flex">
                 <button
                   type="button"
                   onClick={() => void handleCopy('text')}
-                  disabled={isLoading || !content || copiedType !== null}
-                  className="home-surface-button flex h-10 w-10 items-center justify-center rounded-lg text-secondary-text hover:text-foreground disabled:opacity-50"
-                  aria-label={text.copyPlainText}
+                  disabled={isLoading || !content}
+                  className={`home-surface-button flex h-10 w-10 items-center justify-center rounded-lg disabled:opacity-50 ${
+                    plainTextCopyStatus === 'failed'
+                      ? 'text-danger hover:text-danger'
+                      : 'text-secondary-text hover:text-foreground'
+                  }`}
+                  aria-label={plainTextButtonLabel}
                 >
-                  {copiedType === 'text' ? (
+                  {plainTextCopyStatus === 'copied' ? (
                     <svg className="h-5 w-5 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
                     </svg>
+                  ) : plainTextCopyStatus === 'failed' ? (
+                    <TriangleAlert className="h-5 w-5 text-danger" aria-hidden="true" />
                   ) : (
                     <FileText className="h-5 w-5" aria-hidden="true" />
                   )}
@@ -573,36 +864,67 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
             </span>
             <h3 className="text-base font-semibold text-foreground">{marketReviewText.structuredMarketData}</h3>
           </div>
-          <div className="space-y-5">
+          <div className="space-y-4">
             {structuredMarketData.map((marketData) => (
               <div key={marketData.id} className="space-y-3">
                 {showStructuredMarketTitles ? (
                   <h4 className="text-sm font-semibold text-foreground">{marketData.title}</h4>
                 ) : null}
+                {(() => {
+                  // Issue #1584: optional market summary chips (all fields may be null).
+                  const summary = marketData.summary;
+                  if (!summary) {
+                    return null;
+                  }
+                  const summaryChips = [
+                    {
+                      label: marketReviewText.temperature,
+                      value: summary.temperature !== null && summary.temperature !== undefined
+                        ? String(summary.temperature)
+                        : null,
+                    },
+                    { label: marketReviewText.marketStatus, value: summary.marketStatus || null },
+                    { label: marketReviewText.positionAdvice, value: summary.positionAdvice || null },
+                    { label: marketReviewText.coreConclusion, value: summary.coreConclusion || null },
+                  ].filter((chip) => chip.value);
+                  if (summaryChips.length === 0) {
+                    return null;
+                  }
+                  return (
+                    <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
+                      {summaryChips.map((chip) => (
+                        <div key={chip.label} className="rounded-lg border border-subtle px-3 py-2.5">
+                          <p className="label-uppercase">{chip.label}</p>
+                          <p className="mt-0.5 break-words font-semibold leading-5 text-foreground">{chip.value}</p>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
                 {marketData.breadth ? (
                   <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
-                    <div className="rounded-lg border border-subtle p-3">
+                    <div className="rounded-lg border border-subtle px-3 py-2.5">
                       <p className="label-uppercase">{marketReviewText.advancers}</p>
-                      <p className="mt-1 font-semibold text-foreground">
+                      <p className="mt-0.5 font-semibold leading-5 text-foreground">
                         {formatMarketCount(marketData.breadth.upCount)}
                       </p>
                     </div>
-                    <div className="rounded-lg border border-subtle p-3">
+                    <div className="rounded-lg border border-subtle px-3 py-2.5">
                       <p className="label-uppercase">{marketReviewText.decliners}</p>
-                      <p className="mt-1 font-semibold text-foreground">
+                      <p className="mt-0.5 font-semibold leading-5 text-foreground">
                         {formatMarketCount(marketData.breadth.downCount)}
                       </p>
                     </div>
-                    <div className="rounded-lg border border-subtle p-3">
+                    <div className="rounded-lg border border-subtle px-3 py-2.5">
                       <p className="label-uppercase">{marketReviewText.limitUpDown}</p>
-                      <p className="mt-1 font-semibold text-foreground">
+                      <p className="mt-0.5 font-semibold leading-5 text-foreground">
                         {formatMarketCount(marketData.breadth.limitUpCount)} /{' '}
                         {formatMarketCount(marketData.breadth.limitDownCount)}
                       </p>
                     </div>
-                    <div className="rounded-lg border border-subtle p-3">
+                    <div className="rounded-lg border border-subtle px-3 py-2.5">
                       <p className="label-uppercase">{marketReviewText.turnover}</p>
-                      <p className="mt-1 font-semibold text-foreground">
+                      <p className="mt-0.5 font-semibold leading-5 text-foreground">
                         {formatMarketAmount(marketData.breadth.totalAmount, marketData.breadth.turnoverUnit)}
                       </p>
                     </div>
@@ -610,54 +932,63 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                 ) : (
                   <p className="text-sm text-secondary-text">{marketReviewText.noBreadthData}</p>
                 )}
-                {marketData.indices.length > 0 ? (
-                  <div className="overflow-x-auto">
-                    <table className="min-w-full text-sm">
-                      <thead className="text-left text-xs uppercase text-muted-text">
-                        <tr>
-                          <th className="px-2 py-2">{marketReviewText.index}</th>
-                          <th className="px-2 py-2">{marketReviewText.last}</th>
-                          <th className="px-2 py-2">{marketReviewText.change}</th>
-                          <th className="px-2 py-2">{marketReviewText.highLow}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-subtle">
-                        {marketData.indices.map((index) => (
-                          <tr key={index.code || index.name}>
-                            <td className="px-2 py-2 font-medium text-foreground">{index.name}</td>
-                            <td className="px-2 py-2 text-secondary-text">{formatMarketNumber(index.current)}</td>
-                            <td className="px-2 py-2 text-secondary-text">{formatMarketPercent(index.changePct)}</td>
-                            <td className="px-2 py-2 text-secondary-text">{formatMarketHighLow(index.high, index.low)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                {marketData.breadth?.divergenceDiagnosis ? (
+                  <p className="rounded-lg border border-subtle bg-primary/5 px-3 py-2.5 text-sm leading-5 text-secondary-text">
+                    <span className="font-semibold text-foreground">{marketReviewText.divergenceDiagnosis}</span>
+                    {': '}
+                    <span>{marketData.breadth.divergenceDiagnosis}</span>
+                  </p>
                 ) : null}
                 {(() => {
-                  const boardTypes = [{
-                    key: 'sectors' as const,
-                    title: marketReviewText.industryBoards,
-                    rankings: marketData.sectors,
-                  }, {
-                    key: 'concepts' as const,
-                    title: marketReviewText.conceptBoards,
-                    rankings: marketData.concepts,
-                  }].filter(({ rankings }) => hasRankingRows(rankings));
-                  if (boardTypes.length === 0) {
+                  if (marketData.indices.length === 0) {
                     return null;
                   }
-                  const renderPanels = (
-                    key: string,
-                    title: string,
-                    rankings: MarketReviewPayload['sectors'],
-                  ) => (['top', 'bottom'] as const).map((side) => {
+                  return (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full text-sm">
+                        <thead className="text-left text-xs uppercase text-muted-text">
+                          <tr>
+                            <th className="px-2 py-1.5">{marketReviewText.index}</th>
+                            <th className="px-2 py-1.5">{marketReviewText.last}</th>
+                            <th className="px-2 py-1.5">{marketReviewText.change}</th>
+                            <th className="px-2 py-1.5">{marketReviewText.highLow}</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-subtle">
+                          {marketData.indices.map((index) => (
+                            <tr key={index.code || index.name}>
+                              <td className="px-2 py-1.5">
+                                <div className="font-medium text-foreground">{index.name}</div>
+                                {index.comment ? (
+                                  <div className="mt-0.5 text-xs text-muted-text">{index.comment}</div>
+                                ) : null}
+                              </td>
+                              <td className="px-2 py-1.5 text-secondary-text">{formatMarketNumber(index.current)}</td>
+                              <td className="px-2 py-1.5 text-secondary-text">{formatMarketPercent(index.changePct)}</td>
+                              <td className="px-2 py-1.5 text-secondary-text">{formatMarketHighLow(index.high, index.low)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
+                {(() => {
+                  const hasThemes = hasRankingRows(marketData.concepts);
+                  const rankings = hasThemes ? marketData.concepts : marketData.sectors;
+                  if (!hasRankingRows(rankings)) {
+                    return null;
+                  }
+                  const title = hasThemes ? marketReviewText.conceptBoards : marketReviewText.industryBoards;
+                  const sampledThemes = hasThemes && [...(rankings?.top || []), ...(rankings?.bottom || [])]
+                    .some((item) => item.source === 'eastmoney_board_movers_sample');
+                  const panels = (['top', 'bottom'] as const).map((side) => {
                     const rows = rankings?.[side] || [];
                     if (rows.length === 0) {
                       return null;
                     }
                     return (
-                      <div key={`${key}-${side}`} className="rounded-lg border border-subtle p-3">
+                      <div key={side} className="rounded-lg border border-subtle p-3">
                         <div className="mb-2 flex items-center justify-between gap-2">
                           <p className="label-uppercase">{title}</p>
                           <span className="text-xs text-secondary-text">
@@ -677,25 +1008,135 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                       </div>
                     );
                   });
-                  // 两类板块都存在时按 行业|概念 左右并列，节省纵向空间；只有一类时保留 领涨|领跌 横向布局。
-                  if (boardTypes.length >= 2) {
-                    return (
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        {boardTypes.map(({ key, title, rankings }) => (
-                          <div key={key} className="space-y-3">
-                            {renderPanels(key, title, rankings)}
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  }
-                  const { key, title, rankings } = boardTypes[0];
                   return (
-                    <div key={key} className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                      {renderPanels(key, title, rankings)}
+                    <div className="space-y-2">
+                      {sampledThemes ? <p className="text-xs text-secondary-text">{marketReviewText.sampledThemes}</p> : null}
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {panels}
+                      </div>
                     </div>
                   );
                 })()}
+                {/* 叙述型板块：轮动/跨市场为通栏细条；催化与明日计划（两个高面板）并排，信息架构不变。 */}
+                {(() => {
+                  // Issue #1584: optional style rotation (slim bar, full width).
+                  const rotation = marketData.styleRotation;
+                  const rotationSignal = rotation?.signal || null;
+                  const rotationComment = rotation?.comment || null;
+                  if (!rotationSignal && !rotationComment) {
+                    return null;
+                  }
+                  return (
+                    <p className="break-words rounded-lg border border-subtle px-3 py-2.5 text-sm leading-5">
+                      <span className="font-semibold text-foreground">{marketReviewText.styleRotation}</span>
+                      {': '}
+                      {rotationSignal ? <span className="font-semibold text-foreground">{rotationSignal}</span> : null}
+                      {rotationSignal && rotationComment ? <span className="text-muted-text"> · </span> : null}
+                      {rotationComment ? <span className="text-secondary-text">{rotationComment}</span> : null}
+                    </p>
+                  );
+                })()}
+                {(() => {
+                  // Catalysts and the next-day plan are the two tall panels: side by side when both exist,
+                  // full width when only one of them does.
+                  const catalysts = (marketData.catalysts || []).filter((item) => item?.title);
+                  const plan = marketData.nextDayPlan;
+                  const watchlist = (plan?.watchlist || []).filter((item) => item);
+                  const hasCatalysts = catalysts.length > 0;
+                  const hasPlan = watchlist.length > 0 || Boolean(plan?.positionAdvice || plan?.invalidation || plan?.notes);
+                  if (!hasCatalysts && !hasPlan) {
+                    return null;
+                  }
+                  const panelClassName = [
+                    'rounded-lg border border-subtle p-3',
+                    hasCatalysts && hasPlan ? '' : 'md:col-span-2',
+                  ].filter(Boolean).join(' ');
+                  return (
+                    <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-2">
+                      {hasCatalysts ? (
+                        <div className={panelClassName}>
+                          <p className="label-uppercase">{marketReviewText.catalysts}</p>
+                          <div className="mt-1.5 space-y-1.5">
+                            {catalysts.slice(0, 8).map((catalyst, index) => {
+                              const directionText = formatCatalystDirection(catalyst.direction, marketReviewText);
+                              const directionTone = catalyst.direction === 'bullish'
+                                ? 'text-success'
+                                : catalyst.direction === 'bearish'
+                                  ? 'text-danger'
+                                  : 'text-secondary-text';
+                              const catalystMeta = [catalyst.scope, catalyst.persistence].filter(Boolean).join(' · ');
+                              return (
+                                <div
+                                  key={`${catalyst.title}-${index}`}
+                                  className="flex items-start justify-between gap-3 text-sm"
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-medium text-foreground">{catalyst.title}</span>
+                                    {catalystMeta ? (
+                                      <span className="ml-2 text-xs text-muted-text">{catalystMeta}</span>
+                                    ) : null}
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5 text-xs">
+                                    {directionText ? (
+                                      <span className={`font-medium ${directionTone}`}>{directionText}</span>
+                                    ) : null}
+                                    {catalyst.digested === true ? (
+                                      <span className="rounded bg-primary/10 px-1.5 py-0.5 text-secondary-text">
+                                        {marketReviewText.digestedLabel}
+                                      </span>
+                                    ) : null}
+                                    {catalyst.digested === false ? (
+                                      <span className="rounded bg-primary/10 px-1.5 py-0.5 text-muted-text">
+                                        {marketReviewText.notDigestedLabel}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+                      {hasPlan && plan ? (
+                        <div className={`${panelClassName} text-sm`}>
+                          <p className="label-uppercase">{marketReviewText.nextDayPlan}</p>
+                          <div className="mt-1.5 space-y-1">
+                            {watchlist.map((item, index) => (
+                              <div key={`${item}-${index}`} className="flex items-start gap-2 text-secondary-text">
+                                <span className="text-primary">·</span>
+                                <span className="min-w-0 break-words">{item}</span>
+                              </div>
+                            ))}
+                            {plan.positionAdvice ? (
+                              <p className="break-words text-secondary-text">{plan.positionAdvice}</p>
+                            ) : null}
+                            {plan.invalidation ? (
+                              <p className="break-words text-xs text-muted-text">
+                                <span>{marketReviewText.invalidation}</span>
+                                <span>{': '}</span>
+                                <span>{plan.invalidation}</span>
+                              </p>
+                            ) : null}
+                            {plan.notes ? (
+                              <p className="break-words text-xs text-muted-text">
+                                <span>{marketReviewText.notes}</span>
+                                <span>{': '}</span>
+                                <span>{plan.notes}</span>
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+                {marketData.crossMarketNote ? (
+                  <p className="break-words rounded-lg border border-subtle px-3 py-2.5 text-sm leading-5 text-secondary-text">
+                    <span className="font-semibold text-foreground">{marketReviewText.crossMarketNote}</span>
+                    {': '}
+                    <span>{marketData.crossMarketNote}</span>
+                  </p>
+                ) : null}
               </div>
             ))}
           </div>

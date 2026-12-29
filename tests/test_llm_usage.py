@@ -19,14 +19,12 @@ from sqlalchemy.exc import OperationalError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub, remove_litellm_stub
 
-remove_litellm_stub()
-try:
-    from litellm.types.utils import Usage
-except ModuleNotFoundError:
-    ensure_litellm_stub()
-    from litellm.types.utils import Usage
+class Usage(SimpleNamespace):
+    """Lightweight Pydantic-like usage object for usage normalization tests."""
+
+    def model_dump(self):
+        return dict(self.__dict__)
 
 from src.llm.usage import (
     attach_legacy_message_stability_audit,
@@ -1071,6 +1069,38 @@ class TestLLMUsageNormalizer(unittest.TestCase):
                 "prompt_tokens_details": {"text_tokens": 5},
             },
         )
+
+    def test_sanitize_redacts_serverchan_max_and_sc3_urls_only(self):
+        from src.utils.sanitize import sanitize_decision_signal_text
+
+        max_url = "https://12345.max.ft07.com/scx-12345-AbCdEfGhIjKlMnOpQrStUvWx.send"
+        sc3_url = "https://12345.push.ft07.com/send/sctp12345tAbCdEf.send"
+        docs_url = "https://doc.max.ft07.com/"
+
+        sanitized = sanitize_decision_signal_text(f"max={max_url} sc3={sc3_url} docs={docs_url}")
+
+        self.assertNotIn("scx-12345-AbCdEfGhIjKlMnOpQrStUvWx", sanitized)
+        self.assertNotIn("sctp12345tAbCdEf", sanitized)
+        self.assertIn("https://doc.max.ft07.com/", sanitized)
+
+    def test_sanitize_redacts_quoted_backtick_and_trailing_slash_max_urls(self):
+        from src.utils.sanitize import sanitize_decision_signal_text
+
+        secret = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        cases = [
+            f"通道地址 `{f'https://12345.max.ft07.com/{secret}.send'}` 异常",
+            f"通道地址 “https://12345.max.ft07.com/{secret}.send”已失效",
+            f'url="https://12345.max.ft07.com/{secret}.send"',
+            f"url='https://12345.max.ft07.com/{secret}.send/'",
+            f"https://12345.max.ft07.com/{secret}.send/",
+            f"https://12345.max.ft07.com/send/{secret}.send/",
+            f"地址：https://12345.max.ft07.com/{secret}.send。",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                sanitized = sanitize_decision_signal_text(raw)
+                self.assertNotIn(secret, sanitized)
+                self.assertIn("[REDACTED_URL]", sanitized)
 
 
 class TestLLMUsageHMAC(unittest.TestCase):

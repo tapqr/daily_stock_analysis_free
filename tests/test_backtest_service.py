@@ -15,12 +15,40 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from data_provider.base import normalize_stock_code
 from src.config import Config
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
 from src.repositories.backtest_repo import BacktestRepository
 from src.services.backtest_service import BacktestService
+from src.services.stock_daily_start_resolver import (
+    DailyStockStartResolution,
+    resolve_stock_daily_start,
+)
 from src.storage import AnalysisHistory, BacktestResult, BacktestSummary, DatabaseManager, StockDaily
+
+
+def _phase_snapshot(
+    analysis_date: date,
+    *,
+    phase: str,
+    market: str,
+    effective_date: date | str | None = None,
+    trigger_source: str | None = None,
+) -> str:
+    summary = {"phase": phase, "market": market}
+    if effective_date is not None:
+        summary["effective_daily_bar_date"] = (
+            effective_date.isoformat()
+            if isinstance(effective_date, date)
+            else str(effective_date)
+        )
+    if trigger_source is not None:
+        summary["trigger_source"] = trigger_source
+    return json.dumps(
+        {
+            "enhanced_context": {"date": analysis_date.isoformat()},
+            "market_phase_summary": summary,
+        }
+    )
 
 
 class BacktestServiceTestCase(unittest.TestCase):
@@ -33,6 +61,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                 "ENV_FILE",
                 "DATABASE_PATH",
                 "BACKTEST_EVAL_WINDOW_DAYS",
+                "BACKTEST_ENGINE_VERSION",
             )
         }
         self._env_path = os.path.join(self._temp_dir.name, ".env")
@@ -42,6 +71,8 @@ class BacktestServiceTestCase(unittest.TestCase):
         os.environ["ENV_FILE"] = self._env_path
         os.environ["DATABASE_PATH"] = self._db_path
         os.environ["BACKTEST_EVAL_WINDOW_DAYS"] = "3"
+        # API modules can load the developer's .env during test collection.
+        os.environ.pop("BACKTEST_ENGINE_VERSION", None)
 
         Config._instance = None
         DatabaseManager.reset_instance()
@@ -64,15 +95,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=95.0,
                     take_profit=110.0,
                     created_at=old_created_at,
-                    context_snapshot=json.dumps(
-                        {
-                            "enhanced_context": {"date": "2024-01-01"},
-                            "market_phase_summary": {
-                                "phase": "premarket",
-                                "market": "cn",
-                                "trigger_source": "api",
-                            },
-                        }
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="premarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 1),
+                        trigger_source="api",
                     ),
                 )
             )
@@ -111,6 +139,8 @@ class BacktestServiceTestCase(unittest.TestCase):
         start_close: float,
         forward_bars: list[StockDaily],
         phase: str = "intraday",
+        market: str = "cn",
+        include_effective_date: bool = True,
     ) -> None:
         with self.db.get_session() as session:
             session.add(
@@ -126,15 +156,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=created_at,
-                    context_snapshot=json.dumps(
-                        {
-                            "enhanced_context": {"date": analysis_date.isoformat()},
-                            "market_phase_summary": {
-                                "phase": phase,
-                                "market": "cn",
-                                "trigger_source": "api",
-                            },
-                        }
+                    context_snapshot=_phase_snapshot(
+                        analysis_date,
+                        phase=phase,
+                        market=market,
+                        effective_date=analysis_date if include_effective_date else None,
+                        trigger_source="api",
                     ),
                 )
             )
@@ -160,6 +187,41 @@ class BacktestServiceTestCase(unittest.TestCase):
             ])
             session.commit()
 
+    def _seed_legacy_offshore_analysis(
+        self,
+        *,
+        query_id: str,
+        code: str,
+        market: str,
+        analysis_date: date,
+        start_close: float,
+        forward_date: date,
+        end_close: float,
+        include_effective_date: bool = True,
+    ) -> None:
+        self._seed_analysis(
+            query_id=query_id,
+            code=code,
+            analysis_date=analysis_date,
+            created_at=datetime.combine(analysis_date, datetime.min.time()),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=start_close,
+            forward_bars=[
+                StockDaily(
+                    code=code,
+                    date=forward_date,
+                    open=end_close,
+                    high=end_close + 1,
+                    low=end_close - 1,
+                    close=end_close,
+                )
+            ],
+            phase="postmarket",
+            market=market,
+            include_effective_date=include_effective_date,
+        )
+
     def tearDown(self) -> None:
         Config._instance = None
         DatabaseManager.reset_instance()
@@ -180,7 +242,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         analysis_history_id: int,
         analysis_date: date,
         eval_window_days: int = 1,
-        engine_version: str = "v1",
+        engine_version: str = "v1.2",
     ) -> BacktestResult:
         return BacktestResult(
             analysis_history_id=analysis_history_id,
@@ -201,6 +263,207 @@ class BacktestServiceTestCase(unittest.TestCase):
             simulated_return_pct=1.0,
         )
 
+    def test_kr_suffix_filter_reaches_legacy_bare_history(self) -> None:
+        self._seed_legacy_offshore_analysis(
+            query_id="q_kr_legacy_bare_filter",
+            code="005930",
+            market="kr",
+            analysis_date=date(2024, 10, 2),
+            start_close=100.0,
+            forward_date=date(2024, 10, 4),
+            end_close=105.0,
+        )
+
+        candidates = BacktestRepository(self.db).get_candidates(
+            code="005930.KS",
+            min_age_days=0,
+            limit=10,
+            eval_window_days=1,
+            engine_version="v1.2",
+            force=True,
+        )
+
+        self.assertEqual(
+            [candidate.query_id for candidate in candidates],
+            ["q_kr_legacy_bare_filter"],
+        )
+
+    def test_jp_suffix_filter_reaches_legacy_bare_history(self) -> None:
+        self._seed_legacy_offshore_analysis(
+            query_id="q_jp_legacy_bare_filter",
+            code="7203",
+            market="jp",
+            analysis_date=date(2024, 10, 1),
+            start_close=200.0,
+            forward_date=date(2024, 10, 2),
+            end_close=210.0,
+        )
+
+        candidates = BacktestRepository(self.db).get_candidates(
+            code="7203.T",
+            min_age_days=0,
+            limit=10,
+            eval_window_days=1,
+            engine_version="v1.2",
+            force=True,
+        )
+
+        self.assertEqual(
+            [candidate.query_id for candidate in candidates],
+            ["q_jp_legacy_bare_filter"],
+        )
+
+    def test_unfiltered_rerun_uses_persisted_market_for_legacy_jp_kr_bare_codes(
+        self,
+    ) -> None:
+        self._seed_legacy_offshore_analysis(
+            query_id="q_jp_legacy_bare_rerun",
+            code="7203",
+            market="jp",
+            analysis_date=date(2024, 10, 1),
+            start_close=200.0,
+            forward_date=date(2024, 10, 2),
+            end_close=210.0,
+            include_effective_date=False,
+        )
+        self._seed_legacy_offshore_analysis(
+            query_id="q_kr_legacy_bare_rerun",
+            code="005930",
+            market="kr",
+            analysis_date=date(2024, 10, 2),
+            start_close=100.0,
+            forward_date=date(2024, 10, 4),
+            end_close=105.0,
+            include_effective_date=False,
+        )
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data") as refill:
+            stats = service.run_backtest(
+                code=None,
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2024, 10, 1),
+                analysis_date_to=date(2024, 10, 2),
+                limit=10,
+            )
+
+        refill.assert_not_called()
+        self.assertEqual(stats["processed"], 2)
+        self.assertEqual(stats["completed"], 2)
+        self.assertEqual(stats["insufficient"], 0)
+        with self.db.get_session() as session:
+            results = {
+                result.code: result
+                for result in session.query(BacktestResult)
+                .filter(BacktestResult.code.in_(["7203", "005930"]))
+                .all()
+            }
+
+        self.assertEqual(results["7203"].analysis_date, date(2024, 10, 1))
+        self.assertEqual(results["7203"].start_price, 200.0)
+        self.assertEqual(results["005930"].analysis_date, date(2024, 10, 2))
+        self.assertEqual(results["005930"].start_price, 100.0)
+
+    def test_unfiltered_rerun_rebuilds_legacy_cn_snapshot_for_indexed_bare_jp_code(
+        self,
+    ) -> None:
+        self._seed_legacy_offshore_analysis(
+            query_id="q_jp_legacy_cn_bare_rerun",
+            code="7203",
+            market="cn",
+            analysis_date=date(2024, 10, 1),
+            start_close=200.0,
+            forward_date=date(2024, 10, 2),
+            end_close=210.0,
+            include_effective_date=False,
+        )
+        with self.db.get_session() as session:
+            analysis = (
+                session.query(AnalysisHistory)
+                .filter(AnalysisHistory.query_id == "q_jp_legacy_cn_bare_rerun")
+                .one()
+            )
+            snapshot = json.loads(analysis.context_snapshot)
+            snapshot["market_phase_summary"].update(
+                {
+                    "market_local_time": "2024-10-01T16:00:00+08:00",
+                    "session_date": "2024-10-01",
+                    "effective_daily_bar_date": "2024-10-01",
+                }
+            )
+            analysis.context_snapshot = json.dumps(snapshot)
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data") as refill:
+            stats = service.run_backtest(
+                code=None,
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2024, 10, 1),
+                analysis_date_to=date(2024, 10, 1),
+                limit=10,
+            )
+
+        refill.assert_not_called()
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["insufficient"], 0)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "7203")
+                .one()
+            )
+
+        self.assertEqual(result.analysis_date, date(2024, 10, 1))
+        self.assertEqual(result.start_price, 200.0)
+
+    def test_canonical_hk_query_does_not_backtest_legacy_bare_jp_collision(
+        self,
+    ) -> None:
+        self._seed_legacy_offshore_analysis(
+            query_id="q_jp_legacy_bare_hk_collision",
+            code="8035",
+            market="jp",
+            analysis_date=date(2024, 10, 1),
+            start_close=200.0,
+            forward_date=date(2024, 10, 2),
+            end_close=210.0,
+        )
+
+        repo_candidates = BacktestRepository(self.db).get_candidates(
+            code="08035.HK",
+            min_age_days=0,
+            limit=10,
+            eval_window_days=1,
+            engine_version="v1.1",
+            force=True,
+        )
+        stats = BacktestService(self.db).run_backtest(
+            code="08035.HK",
+            force=False,
+            eval_window_days=1,
+            min_age_days=0,
+            analysis_date_from=date(2024, 10, 1),
+            analysis_date_to=date(2024, 10, 1),
+            limit=10,
+        )
+
+        self.assertEqual(repo_candidates, [])
+        self.assertEqual(stats["processed"], 0)
+        self.assertEqual(stats["saved"], 0)
+        with self.db.get_session() as session:
+            self.assertEqual(
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "8035")
+                .count(),
+                0,
+            )
+
     def test_force_semantics(self) -> None:
         service = BacktestService(self.db)
 
@@ -219,6 +482,18 @@ class BacktestServiceTestCase(unittest.TestCase):
         stats3 = service.run_backtest(code="600519", force=True, eval_window_days=3, min_age_days=0, limit=10)
         self.assertEqual(stats3["saved"], 1)
         self.assertEqual(self._count_results(), 1)
+
+    def test_run_backtest_rejects_invalid_eval_window_days_at_entry(self) -> None:
+        service = BacktestService(self.db)
+
+        for value in (0, -1, 1.5, True, "1"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    service.run_backtest(
+                        code="600519",
+                        eval_window_days=value,
+                        min_age_days=0,
+                    )
 
     def test_run_backtest_accepts_dotted_exchange_prefix_and_filters_analysis_date_range(self) -> None:
         service = BacktestService(self.db)
@@ -303,7 +578,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 2, 15, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-02-15"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 2, 15),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 2, 15),
+                    ),
                 )
             )
             session.add(
@@ -391,7 +671,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 2, 25, 0, 0, 0),
-                    context_snapshot=json.dumps({"enhanced_context": {"date": "2024-02-25"}}),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 2, 25),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 2, 25),
+                    ),
                 )
             )
             session.add(
@@ -455,7 +740,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 3, 1, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-03-01"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 3, 1),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 3, 1),
+                    ),
                 )
             )
             session.add(
@@ -507,7 +797,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 4, 1, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-04-01"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 4, 1),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 4, 1),
+                    ),
                 )
             )
             session.add(
@@ -546,94 +841,6 @@ class BacktestServiceTestCase(unittest.TestCase):
         data = service.get_recent_evaluations(code="BJ920748", eval_window_days=2, limit=10, page=1)
         self.assertEqual(data["total"], 1)
 
-    def test_build_market_code_variants_includes_compact_prefix_and_bj_forms(self) -> None:
-        sh_variants = BacktestRepository._build_market_code_variants("600519", "600519")
-        self.assertIn("SH600519", sh_variants)
-        self.assertIn("SH.600519", sh_variants)
-        self.assertIn("SS600519", sh_variants)
-
-        bj_variants = BacktestRepository._build_market_code_variants("920748", "920748")
-        self.assertIn("BJ920748", bj_variants)
-        self.assertIn("920748.BJ", bj_variants)
-
-        us_bare_variants = BacktestRepository._build_market_code_variants("AAPL", "AAPL")
-        self.assertIn("AAPL.US", us_bare_variants)
-        us_suffix_variants = BacktestRepository._build_market_code_variants("AAPL.US", "AAPL.US")
-        self.assertIn("AAPL", us_suffix_variants)
-
-    def test_daily_refill_codes_normalize_legacy_ss_aliases_once(self) -> None:
-        candidates = BacktestService._build_daily_code_candidates("605066.SH")
-
-        self.assertIn("SS605066", candidates)
-        self.assertEqual(normalize_stock_code("SS605066"), "605066")
-        for alias in ("605066.SH", "605066", "SH605066", "SH.605066", "605066.SS", "SS.605066"):
-            with self.subTest(alias=alias):
-                self.assertEqual(BacktestService._normalize_daily_refill_code(alias), "605066")
-        self.assertEqual(
-            BacktestService._ordered_daily_refill_codes(
-                code_candidates=candidates,
-                preferred_code="605066.SH",
-            ),
-            ["605066"],
-        )
-
-    def test_try_fill_daily_data_uses_normalized_a_share_code_for_legacy_ss_alias(self) -> None:
-        requested_codes = []
-
-        class FakeDataFetcherManager:
-            def get_daily_data(self, stock_code, start_date=None, end_date=None, days=30):
-                requested_codes.append(stock_code)
-                return (
-                    pd.DataFrame(
-                        [
-                            {
-                                "date": date(2024, 7, 1),
-                                "open": 10.0,
-                                "high": 11.0,
-                                "low": 9.0,
-                                "close": 10.5,
-                                "volume": 1000,
-                            }
-                        ]
-                    ),
-                    "FakeFetcher",
-                )
-
-        service = BacktestService(self.db)
-        with patch("data_provider.base.DataFetcherManager", FakeDataFetcherManager):
-            service._try_fill_daily_data(
-                code="SS605066",
-                analysis_date=date(2024, 7, 1),
-                eval_window_days=1,
-            )
-
-        self.assertEqual(requested_codes, ["605066"])
-        self.assertEqual(
-            [row.code for row in self.db.get_data_range("605066", date(2024, 7, 1), date(2024, 7, 1))],
-            ["605066"],
-        )
-        self.assertEqual(self.db.get_data_range("SS605066", date(2024, 7, 1), date(2024, 7, 1)), [])
-
-    def test_build_market_code_variants_rejects_hk_suffix_with_6_digit_base(self) -> None:
-        invalid_variants = BacktestRepository._build_market_code_variants("600519.HK", "600519.HK")
-        self.assertNotIn("600519", invalid_variants)
-        self.assertNotIn("600519.HK", invalid_variants)
-
-        valid_variants = BacktestRepository._build_market_code_variants("1810.HK", "01810")
-        self.assertIn("01810.HK", valid_variants)
-        self.assertIn("HK01810", valid_variants)
-        self.assertIn("HK.01810", valid_variants)
-
-    def test_build_market_code_variants_rejects_wrong_explicit_exchange_for_bse_code(self) -> None:
-        self.assertEqual(
-            BacktestRepository._build_market_code_variants("920748.SH", "920748"),
-            [],
-        )
-        self.assertEqual(
-            BacktestRepository._build_market_code_variants("SH920748", "920748"),
-            [],
-        )
-
     def test_get_candidates_does_not_match_invalid_a_share_hk_cross_input(self) -> None:
         repo = BacktestRepository(self.db)
         matches = repo.get_candidates(
@@ -641,7 +848,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             min_age_days=0,
             limit=10,
             eval_window_days=3,
-            engine_version="v1",
+            engine_version="v1.1",
             force=True,
         )
 
@@ -656,7 +863,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                     min_age_days=0,
                     limit=10,
                     eval_window_days=3,
-                    engine_version="v1",
+                    engine_version="v1.1",
                     force=True,
                 )
                 self.assertEqual(matches, [])
@@ -775,7 +982,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 2, 5, 0, 0, 0),
-                    context_snapshot=json.dumps({"enhanced_context": {"date": "2024-02-05"}}),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 2, 5),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 2, 5),
+                    ),
                 )
             )
             session.add(
@@ -815,12 +1027,12 @@ class BacktestServiceTestCase(unittest.TestCase):
             self.assertEqual(result.start_price, 100.0)
             self.assertEqual(result.end_close, 105.0)
 
-    def test_run_backtest_uses_forward_bars_from_other_code_shape_when_start_daily_shape_differs(self) -> None:
+    def test_run_backtest_does_not_mix_start_and_forward_bars_across_code_shapes(self) -> None:
         with self.db.get_session() as session:
             session.add(
                 AnalysisHistory(
                     query_id="q_shape_split",
-                    code="600519",
+                    code="600518",
                     name="贵州茅台",
                     report_type="simple",
                     sentiment_score=60,
@@ -829,14 +1041,19 @@ class BacktestServiceTestCase(unittest.TestCase):
                     analysis_summary="split code shape with start on dotted daily",
                     stop_loss=None,
                     take_profit=None,
-                    created_at=datetime(2024, 2, 10, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-02-10"}}',
+                    created_at=datetime(2024, 1, 7, 0, 0, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 7),
+                        phase="non_trading",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
                 )
             )
             session.add(
                 StockDaily(
-                    code="600519.SH",
-                    date=date(2024, 2, 10),
+                    code="600518.SH",
+                    date=date(2024, 1, 5),
                     open=100.0,
                     high=100.0,
                     low=100.0,
@@ -845,33 +1062,530 @@ class BacktestServiceTestCase(unittest.TestCase):
             )
             session.add_all(
                 [
-                    StockDaily(code="600519", date=date(2024, 2, 11), high=106.0, low=99.0, close=105.0),
-                    StockDaily(code="600519", date=date(2024, 2, 12), high=110.0, low=100.0, close=108.0),
+                    StockDaily(code="600518", date=date(2024, 1, 8), high=106.0, low=99.0, close=105.0),
+                    StockDaily(code="600518", date=date(2024, 1, 9), high=110.0, low=100.0, close=108.0),
                 ]
             )
             session.commit()
 
         service = BacktestService(self.db)
-        stats = service.run_backtest(
-            code="600519",
-            force=False,
-            eval_window_days=2,
-            min_age_days=0,
-            analysis_date_from=date(2024, 2, 10),
-            analysis_date_to=date(2024, 2, 10),
-            limit=10,
-        )
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(
+                code="600518",
+                force=False,
+                eval_window_days=2,
+                min_age_days=0,
+                analysis_date_from=date(2024, 1, 7),
+                analysis_date_to=date(2024, 1, 7),
+                limit=10,
+            )
 
         self.assertEqual(stats["processed"], 1)
         self.assertEqual(stats["saved"], 1)
+        self.assertEqual(stats["completed"], 0)
+        self.assertEqual(stats["insufficient"], 1)
+
+        with self.db.get_session() as session:
+            result = session.query(BacktestResult).filter(BacktestResult.code == "600518").one()
+            self.assertEqual(result.analysis_date, date(2024, 1, 7))
+            self.assertIsNone(result.start_price)
+            self.assertIsNone(result.end_close)
+
+    def test_run_backtest_uses_exact_expected_start_across_code_aliases(self) -> None:
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_newest_complete_window",
+                    code="600519.SH",
+                    name="贵州茅台",
+                    report_type="simple",
+                    sentiment_score=60,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="prefer complete bare-code daily window",
+                    stop_loss=None,
+                    take_profit=None,
+                    created_at=datetime(2024, 1, 7, 0, 0, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 7),
+                        phase="non_trading",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
+                )
+            )
+            session.add_all(
+                [
+                    StockDaily(
+                        code="600519.SH",
+                        date=date(2024, 1, 2),
+                        open=50.0,
+                        high=50.0,
+                        low=50.0,
+                        close=50.0,
+                    ),
+                    StockDaily(
+                        code="600519",
+                        date=date(2024, 1, 5),
+                        open=100.0,
+                        high=100.0,
+                        low=100.0,
+                        close=100.0,
+                    ),
+                    StockDaily(
+                        code="600519",
+                        date=date(2024, 1, 8),
+                        open=105.0,
+                        high=106.0,
+                        low=99.0,
+                        close=105.0,
+                    ),
+                ]
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch(
+            "src.services.stock_daily_start_resolver.resolve_historical_daily_bar_date",
+            return_value=date(2024, 1, 5),
+        ) as resolve_historical_date:
+            stats = service.run_backtest(
+                code="600519.SH",
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2024, 1, 7),
+                analysis_date_to=date(2024, 1, 7),
+                limit=10,
+            )
+
+        resolve_historical_date.assert_called_once_with(
+            "cn",
+            date(2024, 1, 5),
+            "postmarket",
+        )
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["insufficient"], 0)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "600519.SH")
+                .one()
+            )
+            self.assertEqual(result.eval_status, "completed")
+            self.assertEqual(result.start_price, 100.0)
+            self.assertEqual(result.end_close, 105.0)
+
+    def test_run_backtest_replays_legacy_non_session_effective_date_from_local_bars(
+        self,
+    ) -> None:
+        self._seed_analysis(
+            query_id="q_legacy_non_session_effective_date",
+            code="600520",
+            analysis_date=date(2024, 1, 1),
+            created_at=datetime(2024, 1, 1, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=[
+                StockDaily(
+                    code="600520",
+                    date=date(2024, 1, 2),
+                    high=102.0,
+                    low=99.0,
+                    close=101.0,
+                ),
+                StockDaily(
+                    code="600520",
+                    date=date(2024, 1, 3),
+                    high=103.0,
+                    low=100.0,
+                    close=102.0,
+                ),
+                StockDaily(
+                    code="600520",
+                    date=date(2024, 1, 4),
+                    high=104.0,
+                    low=101.0,
+                    close=103.0,
+                ),
+            ],
+            phase="postmarket",
+        )
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data") as refill:
+            stats = service.run_backtest(
+                code="600520",
+                force=False,
+                eval_window_days=3,
+                min_age_days=0,
+                analysis_date_from=date(2024, 1, 1),
+                analysis_date_to=date(2024, 1, 1),
+                limit=10,
+            )
+
+        refill.assert_not_called()
+        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["insufficient"], 0)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "600520")
+                .one()
+            )
+            self.assertEqual(result.eval_status, "completed")
+            self.assertEqual(result.start_price, 100.0)
+            self.assertEqual(result.end_close, 103.0)
+
+    def test_non_session_resolution_exposes_backtest_only_local_start(
+        self,
+    ) -> None:
+        resolution = resolve_stock_daily_start(
+            stock_code="600520",
+            context_snapshot=_phase_snapshot(
+                date(2024, 1, 6),
+                phase="postmarket",
+                market="cn",
+                effective_date=date(2024, 1, 6),
+                trigger_source="api",
+            ),
+            analysis_date=date(2024, 1, 6),
+        )
+
+        self.assertIsNone(resolution.expected_start_date)
+        self.assertEqual(
+            resolution.failure_reason,
+            "invalid_effective_daily_bar_date",
+        )
+        self.assertEqual(
+            resolution.backtest_start_date,
+            date(2024, 1, 6),
+        )
+
+    def test_run_backtest_consumes_explicit_backtest_only_start(self) -> None:
+        analysis_date = date(2024, 1, 6)
+        self._seed_analysis(
+            query_id="q_explicit_backtest_only_start",
+            code="600521",
+            analysis_date=analysis_date,
+            created_at=datetime(2024, 1, 6, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=[
+                StockDaily(
+                    code="600521",
+                    date=date(2024, 1, 8),
+                    high=103.0,
+                    low=99.0,
+                    close=102.0,
+                )
+            ],
+            phase="postmarket",
+        )
+        identity = resolve_stock_daily_start(
+            stock_code="600521",
+            context_snapshot=_phase_snapshot(
+                analysis_date,
+                phase="postmarket",
+                market="cn",
+                effective_date=analysis_date,
+                trigger_source="api",
+            ),
+            analysis_date=analysis_date,
+        ).identity
+        resolution = DailyStockStartResolution(
+            identity=identity,
+            expected_start_date=None,
+            failure_reason="invalid_effective_daily_bar_date",
+            legacy_backtest_start_date=analysis_date,
+        )
+
+        with patch(
+            "src.services.backtest_service.resolve_stock_daily_start",
+            return_value=resolution,
+        ):
+            stats = BacktestService(self.db).run_backtest(
+                code="600521",
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=analysis_date,
+                analysis_date_to=analysis_date,
+                limit=10,
+            )
+
         self.assertEqual(stats["completed"], 1)
         self.assertEqual(stats["insufficient"], 0)
 
+    def test_run_backtest_rebuilds_legacy_cn_snapshot_for_jp_history(self) -> None:
+        legacy_snapshot = json.dumps(
+            {
+                "enhanced_context": {"date": "2026-01-01"},
+                "market_phase_summary": {
+                    "market": "cn",
+                    "phase": "postmarket",
+                    "market_local_time": "2026-01-01T10:00:00+08:00",
+                    "session_date": "2026-01-01",
+                    "effective_daily_bar_date": "2025-12-31",
+                    "is_trading_day": True,
+                    "is_market_open_now": False,
+                    "is_partial_bar": False,
+                    "trigger_source": "scheduled_job",
+                    "analysis_intent": "postmarket",
+                    "warnings": ["legacy_snapshot"],
+                },
+            }
+        )
         with self.db.get_session() as session:
-            result = session.query(BacktestResult).filter(BacktestResult.code == "600519").one()
-            self.assertEqual(result.analysis_date, date(2024, 2, 10))
+            session.add(
+                AnalysisHistory(
+                    query_id="q_jp_legacy_cn_snapshot",
+                    code="7203.T",
+                    name="Toyota",
+                    report_type="simple",
+                    sentiment_score=60,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="legacy CN phase snapshot",
+                    stop_loss=None,
+                    take_profit=None,
+                    created_at=datetime(2026, 1, 1, 0, 0, 0),
+                    context_snapshot=legacy_snapshot,
+                )
+            )
+            session.add_all(
+                [
+                    StockDaily(
+                        code="7203.T",
+                        date=date(2025, 12, 30),
+                        open=100.0,
+                        high=100.0,
+                        low=100.0,
+                        close=100.0,
+                    ),
+                    StockDaily(
+                        code="7203.T",
+                        date=date(2026, 1, 5),
+                        open=105.0,
+                        high=106.0,
+                        low=104.0,
+                        close=105.0,
+                    ),
+                ]
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data") as refill:
+            stats = service.run_backtest(
+                code="7203.T",
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2026, 1, 1),
+                analysis_date_to=date(2026, 1, 1),
+                limit=10,
+            )
+
+        refill.assert_not_called()
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["insufficient"], 0)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "7203.T")
+                .one()
+            )
+            self.assertEqual(result.eval_status, "completed")
+            self.assertEqual(result.analysis_date, date(2026, 1, 1))
             self.assertEqual(result.start_price, 100.0)
-            self.assertEqual(result.end_close, 108.0)
+            self.assertEqual(result.end_close, 105.0)
+
+    def test_run_backtest_refills_from_authoritative_start_date(self) -> None:
+        requested = []
+
+        class ControlledDataFetcherManager:
+            def get_daily_data(
+                self,
+                stock_code,
+                start_date=None,
+                end_date=None,
+                days=30,
+            ):
+                requested.append(
+                    {
+                        "stock_code": stock_code,
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "days": days,
+                    }
+                )
+                return (
+                    pd.DataFrame(
+                        [
+                            {
+                                "date": date(2024, 1, 5),
+                                "open": 100.0,
+                                "high": 100.0,
+                                "low": 100.0,
+                                "close": 100.0,
+                                "volume": 1000,
+                            },
+                            {
+                                "date": date(2024, 1, 8),
+                                "open": 105.0,
+                                "high": 106.0,
+                                "low": 99.0,
+                                "close": 105.0,
+                                "volume": 1000,
+                            },
+                        ]
+                    ),
+                    "ControlledFetcher",
+                )
+
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_refill_expected_start",
+                    code="600514.SH",
+                    name="Test Stock",
+                    report_type="simple",
+                    sentiment_score=60,
+                    operation_advice="buy",
+                    trend_prediction="bullish",
+                    analysis_summary="refill from authoritative start",
+                    created_at=datetime(2024, 1, 8, 8, 0, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 8),
+                        phase="premarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
+                )
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch(
+            "data_provider.base.DataFetcherManager",
+            ControlledDataFetcherManager,
+        ):
+            stats = service.run_backtest(
+                code="600514.SH",
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2024, 1, 8),
+                analysis_date_to=date(2024, 1, 8),
+                limit=10,
+            )
+
+        self.assertEqual(len(requested), 1)
+        self.assertEqual(requested[0]["stock_code"], "600514")
+        self.assertEqual(requested[0]["start_date"], "2024-01-05")
+        self.assertEqual(stats["completed"], 1)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "600514.SH")
+                .one()
+            )
+            self.assertEqual(result.eval_status, "completed")
+            self.assertEqual(result.start_price, 100.0)
+            self.assertEqual(result.end_close, 105.0)
+
+    def test_run_backtest_rejects_all_stale_daily_window_candidates(self) -> None:
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_all_stale_daily_windows",
+                    code="600517.SH",
+                    name="Test Stock",
+                    report_type="simple",
+                    sentiment_score=60,
+                    operation_advice="buy",
+                    trend_prediction="bullish",
+                    analysis_summary="reject all stale daily windows",
+                    stop_loss=None,
+                    take_profit=None,
+                    created_at=datetime(2024, 1, 7, 0, 0, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 7),
+                        phase="non_trading",
+                        market="cn",
+                        effective_date=date(2024, 1, 5),
+                    ),
+                )
+            )
+            session.add_all(
+                [
+                    StockDaily(
+                        code="600517.SH",
+                        date=date(2020, 1, 2),
+                        open=50.0,
+                        high=50.0,
+                        low=50.0,
+                        close=50.0,
+                    ),
+                    StockDaily(
+                        code="600517.SH",
+                        date=date(2024, 1, 8),
+                        open=55.0,
+                        high=55.0,
+                        low=55.0,
+                        close=55.0,
+                    ),
+                    StockDaily(
+                        code="600517",
+                        date=date(2021, 1, 4),
+                        open=60.0,
+                        high=60.0,
+                        low=60.0,
+                        close=60.0,
+                    ),
+                    StockDaily(
+                        code="600517",
+                        date=date(2024, 1, 9),
+                        open=65.0,
+                        high=65.0,
+                        low=65.0,
+                        close=65.0,
+                    ),
+                ]
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(
+                code="600517.SH",
+                force=False,
+                eval_window_days=1,
+                min_age_days=0,
+                analysis_date_from=date(2024, 1, 7),
+                analysis_date_to=date(2024, 1, 7),
+                limit=10,
+            )
+
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["completed"], 0)
+        self.assertEqual(stats["insufficient"], 1)
+        with self.db.get_session() as session:
+            result = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "600517.SH")
+                .one()
+            )
+            self.assertEqual(result.eval_status, "insufficient_data")
+            self.assertEqual(result.analysis_date, date(2024, 1, 7))
+            self.assertIsNone(result.start_price)
+            self.assertIsNone(result.end_close)
+            self.assertIsNone(result.stock_return_pct)
 
     def test_run_backtest_supports_us_suffix_code_shape_when_run_with_suffix(self) -> None:
         self._seed_analysis(
@@ -885,6 +1599,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             forward_bars=[
                 StockDaily(code="AAPL.US", date=date(2024, 1, 4), high=101.0, low=95.0, close=96.0),
             ],
+            market="us",
         )
 
         service = BacktestService(self.db)
@@ -905,6 +1620,50 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(data["items"][0]["code"], "AAPL.US")
         self.assertEqual(data["items"][0]["analysis_date"], "2024-01-03")
 
+    def test_run_backtest_preserves_supported_us_index_identity(self) -> None:
+        self._seed_analysis(
+            query_id="q_nasdaq",
+            code="NASDAQ",
+            analysis_date=date(2024, 1, 5),
+            created_at=datetime(2024, 1, 5, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=[
+                StockDaily(
+                    code="NASDAQ",
+                    date=date(2024, 1, 8),
+                    high=103.0,
+                    low=99.0,
+                    close=102.0,
+                ),
+            ],
+            phase="postmarket",
+            market="us",
+        )
+
+        service = BacktestService(self.db)
+        stats = service.run_backtest(
+            code="NASDAQ",
+            force=False,
+            eval_window_days=1,
+            min_age_days=0,
+            analysis_date_from=date(2024, 1, 5),
+            analysis_date_to=date(2024, 1, 5),
+            limit=10,
+        )
+
+        self.assertEqual(stats["processed"], 1)
+        self.assertEqual(stats["completed"], 1)
+        data = service.get_recent_evaluations(
+            code="NASDAQ",
+            eval_window_days=1,
+            limit=10,
+            page=1,
+        )
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["items"][0]["code"], "NASDAQ")
+
     def test_run_backtest_us_suffix_query_matches_bare_history_and_summary(self) -> None:
         self._seed_analysis(
             query_id="q_aapl_bare_history",
@@ -917,6 +1676,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             forward_bars=[
                 StockDaily(code="AAPL", date=date(2024, 1, 7), high=104.0, low=99.0, close=103.0),
             ],
+            market="us",
         )
 
         service = BacktestService(self.db)
@@ -963,6 +1723,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             forward_bars=[
                 StockDaily(code="AAPL.US", date=date(2024, 1, 9), high=104.0, low=99.0, close=103.0),
             ],
+            market="us",
         )
 
         service = BacktestService(self.db)
@@ -1032,7 +1793,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                         code="AAPL",
                         analysis_date=date(2024, 1, 10),
                         eval_window_days=1,
-                        engine_version="v1",
+                        engine_version="v1.2",
                         eval_status="completed",
                         evaluated_at=datetime(2024, 1, 20, 0, 0, 0),
                         operation_advice="买入",
@@ -1050,7 +1811,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                         code="AAPL.US",
                         analysis_date=date(2024, 1, 11),
                         eval_window_days=1,
-                        engine_version="v1",
+                        engine_version="v1.2",
                         eval_status="completed",
                         evaluated_at=datetime(2024, 1, 21, 0, 0, 0),
                         operation_advice="买入",
@@ -1088,7 +1849,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         )
         self.assertIsNotNone(suffix_summary)
         assert suffix_summary is not None
-        self.assertEqual(suffix_summary["code"], "AAPL.US")
+        self.assertEqual(suffix_summary["code"], "AAPL")
         self.assertEqual(suffix_summary["total_evaluations"], 1)
 
         bare_query = service.get_recent_evaluations(
@@ -1114,12 +1875,12 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(bare_summary["code"], "AAPL")
         self.assertEqual(bare_summary["total_evaluations"], 1)
 
-    def test_run_backtest_matches_hk_different_code_shapes_in_analysis_history_and_daily(self) -> None:
+    def test_run_backtest_reaches_legacy_bare_hk_rows_from_supported_aliases(self) -> None:
         with self.db.get_session() as session:
             session.add(
                 AnalysisHistory(
                     query_id="q_hk_history_dot",
-                    code="01810.HK",
+                    code="1810",
                     name="恒生指数成份股",
                     report_type="simple",
                     sentiment_score=60,
@@ -1129,12 +1890,17 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 1, 0, 0, 0),
-                    context_snapshot=json.dumps({"enhanced_context": {"date": "2024-01-01"}}),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="hk",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
                 StockDaily(
-                    code="HK01810",
+                    code="1810",
                     date=date(2024, 1, 1),
                     open=100.0,
                     high=100.0,
@@ -1144,7 +1910,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             )
             session.add(
                 StockDaily(
-                    code="HK01810",
+                    code="1810",
                     date=date(2024, 1, 2),
                     high=102.0,
                     low=95.0,
@@ -1155,7 +1921,7 @@ class BacktestServiceTestCase(unittest.TestCase):
 
         service = BacktestService(self.db)
         stats = service.run_backtest(
-            code="1810.HK",
+            code="01810",
             force=False,
             eval_window_days=1,
             min_age_days=0,
@@ -1168,11 +1934,24 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(stats["saved"], 1)
         self.assertEqual(stats["completed"], 1)
 
-        data = service.get_recent_evaluations(code="1810.HK", eval_window_days=1, limit=10, page=1)
-        self.assertEqual(data["total"], 1)
+        for alias in ("1810", "01810", "1810.HK", "HK.01810"):
+            data = service.get_recent_evaluations(
+                code=alias,
+                eval_window_days=1,
+                limit=10,
+                page=1,
+            )
+            self.assertEqual(data["total"], 1)
+            self.assertEqual(data["items"][0]["code"], "1810")
 
-        query_by_bare = service.get_recent_evaluations(code="01810", eval_window_days=1, limit=10, page=1)
-        self.assertEqual(query_by_bare["total"], 1)
+            summary = service.get_summary(
+                scope="stock",
+                code=alias,
+                eval_window_days=1,
+            )
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertEqual(summary["completed_count"], 1)
 
     def test_run_backtest_matches_hk_daily_shape_variants_for_prefixed_history(self) -> None:
         with self.db.get_session() as session:
@@ -1189,7 +1968,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 1, 0, 0, 0),
-                    context_snapshot=json.dumps({"enhanced_context": {"date": "2024-01-01"}}),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="hk",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
@@ -1249,7 +2033,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 1, 0, 0, 0),
-                    context_snapshot=json.dumps({"enhanced_context": {"date": "2024-01-01"}}),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="hk",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
@@ -1324,7 +2113,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 10, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-01-01"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
@@ -1371,7 +2165,11 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 7, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-01-07"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 7),
+                        phase="non_trading",
+                        market="cn",
+                    ),
                 )
             )
             session.add(
@@ -1449,7 +2247,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                     code="000005",
                     analysis_date=date(2024, 1, 5),
                     eval_window_days=1,
-                    engine_version="v1",
+                    engine_version="v1.2",
                     eval_status="completed",
                     evaluated_at=datetime(2024, 1, 8, 0, 0, 0),
                     operation_advice="买入",
@@ -1534,7 +2332,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                     code="000006",
                     analysis_date=date(2024, 1, 5),
                     eval_window_days=1,
-                    engine_version="v1",
+                    engine_version="v1.2",
                     eval_status="completed",
                     evaluated_at=datetime(2024, 1, 8, 0, 0, 0),
                     operation_advice="买入",
@@ -1669,7 +2467,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=datetime(2024, 1, 1, 0, 0, 0),
-                    context_snapshot='{"enhanced_context": {"date": "2024-01-01"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
@@ -1945,7 +2748,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             base_result = session.query(BacktestResult).filter(
                 BacktestResult.code == "600519",
                 BacktestResult.eval_window_days == 3,
-                BacktestResult.engine_version == "v1",
+                BacktestResult.engine_version == "v1.2",
             ).one()
             session.add_all([
                 BacktestResult(
@@ -1953,7 +2756,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                     code=base_result.code,
                     analysis_date=base_result.analysis_date,
                     eval_window_days=1,
-                    engine_version="v1",
+                    engine_version="v1.2",
                     eval_status="completed",
                     evaluated_at=datetime(2024, 1, 5, 0, 0, 0),
                     operation_advice="买入",
@@ -1990,7 +2793,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         rows = service.repo.list_results(
             code="600519",
             eval_window_days=3,
-            engine_version="v1",
+            engine_version="v1.2",
             analysis_date_from=date(2024, 1, 1),
             analysis_date_to=date(2024, 1, 1),
         )
@@ -2006,7 +2809,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         )
         self.assertEqual(evaluations["total"], 1)
         self.assertEqual(len(evaluations["items"]), 1)
-        self.assertEqual(evaluations["items"][0]["engine_version"], "v1")
+        self.assertEqual(evaluations["items"][0]["engine_version"], "v1.2")
         self.assertEqual(evaluations["items"][0]["operation_advice"], "买入")
         self.assertEqual(evaluations["items"][0]["action"], "buy")
         self.assertEqual(evaluations["items"][0]["action_label"], "买入")
@@ -2024,7 +2827,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertIsNotNone(summary_inferred)
         assert summary_inferred is not None
         self.assertEqual(summary_inferred["eval_window_days"], 1)
-        self.assertEqual(summary_inferred["engine_version"], "v1")
+        self.assertEqual(summary_inferred["engine_version"], "v1.2")
         self.assertEqual(summary_inferred["total_evaluations"], 1)
         self.assertEqual(summary_inferred["completed_count"], 1)
         self.assertEqual(summary_inferred["win_count"], 0)
@@ -2042,7 +2845,7 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertIsNotNone(summary_explicit)
         assert summary_explicit is not None
         self.assertEqual(summary_explicit["eval_window_days"], 3)
-        self.assertEqual(summary_explicit["engine_version"], "v1")
+        self.assertEqual(summary_explicit["engine_version"], "v1.2")
         self.assertEqual(summary_explicit["total_evaluations"], 1)
         self.assertEqual(summary_explicit["completed_count"], 1)
         self.assertEqual(summary_explicit["win_count"], 1)
@@ -2130,7 +2933,7 @@ class BacktestServiceTestCase(unittest.TestCase):
             base_result = session.query(BacktestResult).filter(
                 BacktestResult.code == "600519",
                 BacktestResult.eval_window_days == 3,
-                BacktestResult.engine_version == "v1",
+                BacktestResult.engine_version == "v1.2",
             ).one()
             session.add(
                 BacktestResult(
@@ -2138,7 +2941,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                     code=base_result.code,
                     analysis_date=base_result.analysis_date,
                     eval_window_days=1,
-                    engine_version="v1",
+                    engine_version="v1.2",
                     eval_status="completed",
                     evaluated_at=datetime(2024, 1, 5, 0, 0, 0),
                     operation_advice="买入",
@@ -2320,7 +3123,12 @@ class BacktestServiceTestCase(unittest.TestCase):
                     stop_loss=None,
                     take_profit=None,
                     created_at=old_created_at,
-                    context_snapshot='{"enhanced_context": {"date": "2024-01-01"}}',
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 1, 1),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 1, 1),
+                    ),
                 )
             )
             session.add(
@@ -2429,6 +3237,854 @@ class BacktestServiceTestCase(unittest.TestCase):
                 session.query(BacktestResult).filter(BacktestResult.code == "000858").count(),
                 1,
             )
+
+    def test_intraday_snapshot_anchors_session_date_instead_of_previous_day(self) -> None:
+        """Intraday analyses must evaluate forward returns from session T, not T-1."""
+        for phase in ("intraday", "lunch_break", "closing_auction"):
+            with self.subTest(phase=phase):
+                res = resolve_stock_daily_start(
+                    stock_code="600519",
+                    context_snapshot=json.dumps({
+                        "market_phase_summary": {
+                            "market": "cn",
+                            "phase": phase,
+                            "session_date": "2024-01-05",
+                            "effective_daily_bar_date": "2024-01-04",
+                        }
+                    }),
+                    analysis_date=date(2024, 1, 5),
+                )
+                self.assertIsNone(res.failure_reason)
+                self.assertEqual(res.expected_start_date, date(2024, 1, 5))
+
+                res_no_eff = resolve_stock_daily_start(
+                    stock_code="600519",
+                    context_snapshot=json.dumps({
+                        "market_phase_summary": {
+                            "market": "cn",
+                            "phase": phase,
+                            "session_date": "2024-01-05",
+                        }
+                    }),
+                    analysis_date=date(2024, 1, 5),
+                )
+                self.assertIsNone(res_no_eff.failure_reason)
+                self.assertEqual(res_no_eff.expected_start_date, date(2024, 1, 5))
+
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_intraday_no_lookahead",
+                    code="600522",
+                    name="测试盘中",
+                    report_type="simple",
+                    sentiment_score=80,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="intraday buy should not include T-1->T return",
+                    created_at=datetime(2024, 1, 5, 10, 30, 0),
+                    context_snapshot=json.dumps({
+                        "enhanced_context": {"date": "2024-01-05"},
+                        "market_phase_summary": {
+                            "market": "cn",
+                            "phase": "intraday",
+                            "session_date": "2024-01-05",
+                            "effective_daily_bar_date": "2024-01-04",
+                        },
+                    }),
+                )
+            )
+            session.add_all([
+                StockDaily(code="600522", date=date(2024, 1, 4), open=90.0, high=90.0, low=90.0, close=90.0),
+                StockDaily(code="600522", date=date(2024, 1, 5), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600522", date=date(2024, 1, 8), open=98.0, high=99.0, low=94.0, close=95.0),
+            ])
+            session.commit()
+
+        stats = BacktestService(self.db).run_backtest(
+            code="600522",
+            force=False,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+        )
+        self.assertEqual(stats["completed"], 1)
+        with self.db.get_session() as session:
+            result = session.query(BacktestResult).filter(BacktestResult.code == "600522").one()
+            self.assertEqual(result.engine_version, "v1.2")
+            self.assertEqual(result.start_price, 100.0)
+            self.assertEqual(result.end_close, 95.0)
+            self.assertAlmostEqual(result.stock_return_pct, -5.0)
+            self.assertEqual(result.outcome, "loss")
+
+    def test_intraday_invalid_targets_are_excluded_from_simulation_and_summary(self) -> None:
+        for code, phase in zip(("600525", "600526", "600527"), ("intraday", "lunch_break", "closing_auction")):
+            with self.subTest(phase=phase):
+                with self.db.get_session() as session:
+                    session.add(AnalysisHistory(
+                        query_id=f"invalid_targets_{phase}", code=code, operation_advice="买入",
+                        stop_loss=95.0, take_profit=105.0, created_at=datetime(2024, 1, 5, 10, 30),
+                        context_snapshot=_phase_snapshot(
+                            date(2024, 1, 5), phase=phase, market="cn", effective_date=date(2024, 1, 4),
+                        ),
+                    ))
+                    session.add_all([
+                        StockDaily(code=code, date=date(2024, 1, 4), high=100, low=98, close=99),
+                        StockDaily(code=code, date=date(2024, 1, 5), high=111, low=99, close=110),
+                        StockDaily(code=code, date=date(2024, 1, 8), high=112, low=109, close=111),
+                    ])
+                    session.commit()
+
+                service = BacktestService(self.db)
+                stats = service.run_backtest(code=code, eval_window_days=1, min_age_days=0)
+                self.assertEqual(stats["completed"], 1)
+                item = service.get_recent_evaluations(code=code, eval_window_days=1)["items"][0]
+                self.assertEqual(item["start_price"], 110)
+                self.assertEqual(item["take_profit"], 105)  # Preserve the original plan for audit.
+                self.assertIsNone(item["hit_take_profit"])
+                self.assertIsNone(item["hit_stop_loss"])
+                self.assertIsNone(item["simulated_exit_price"])
+                self.assertIsNone(item["simulated_return_pct"])
+                self.assertEqual(item["simulated_exit_reason"], "invalid_targets")
+                summary = service.get_summary(scope="stock", code=code, eval_window_days=1)
+                self.assertEqual(summary["completed_count"], 1)
+                self.assertAlmostEqual(summary["avg_stock_return_pct"], 0.9091)
+                self.assertIsNone(summary["avg_simulated_return_pct"])
+                self.assertIsNone(summary["take_profit_trigger_rate"])
+                self.assertIsNone(summary["stop_loss_trigger_rate"])
+
+    def test_premarket_snapshot_keeps_previous_session_start(self) -> None:
+        res = resolve_stock_daily_start(
+            stock_code="600519",
+            context_snapshot=json.dumps({
+                "market_phase_summary": {
+                    "market": "cn",
+                    "phase": "premarket",
+                    "session_date": "2024-01-05",
+                    "effective_daily_bar_date": "2024-01-04",
+                }
+            }),
+            analysis_date=date(2024, 1, 5),
+        )
+        self.assertIsNone(res.failure_reason)
+        self.assertEqual(res.expected_start_date, date(2024, 1, 4))
+
+    def test_legacy_v1_results_are_isolated_from_default_v1_1_summary(self) -> None:
+        service = BacktestService(self.db)
+        with self.db.get_session() as session:
+            history = AnalysisHistory(
+                query_id="q_legacy_v1_isolation",
+                code="600523",
+                name="隔离测试",
+                report_type="simple",
+                sentiment_score=75,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="legacy v1 row",
+                created_at=datetime(2024, 1, 5, 16, 0, 0),
+                context_snapshot='{"enhanced_context": {"date": "2024-01-05"}}',
+            )
+            session.add(history)
+            session.flush()
+            session.add(
+                BacktestResult(
+                    analysis_history_id=history.id,
+                    code="600523",
+                    analysis_date=date(2024, 1, 5),
+                    eval_window_days=3,
+                    engine_version="v1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 1, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                )
+            )
+            session.commit()
+
+        summary_default = service.get_summary(scope="stock", code="600523", eval_window_days=3)
+        self.assertIsNone(summary_default)
+        evals_default = service.get_recent_evaluations(code="600523", eval_window_days=3, limit=10, page=1)
+        self.assertEqual(evals_default["total"], 0)
+        legacy_rows = service.repo.list_results(code="600523", eval_window_days=3, engine_version="v1")
+        self.assertEqual(len(legacy_rows), 1)
+        self.assertEqual(legacy_rows[0].engine_version, "v1")
+        self.assertEqual(legacy_rows[0].outcome, "win")
+
+        # When a legacy user explicitly sets BACKTEST_ENGINE_VERSION=v1 in .env,
+        # intraday resolution must stay on legacy T-1 semantics instead of mixing v1.1 math into v1.
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="q_explicit_v1_intraday",
+                    code="600524",
+                    name="显式旧版测试",
+                    report_type="simple",
+                    sentiment_score=80,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="explicit v1 stays legacy",
+                    created_at=datetime(2024, 1, 5, 10, 30, 0),
+                    context_snapshot=json.dumps({
+                        "enhanced_context": {"date": "2024-01-05"},
+                        "market_phase_summary": {
+                            "market": "cn",
+                            "phase": "intraday",
+                            "session_date": "2024-01-05",
+                            "effective_daily_bar_date": "2024-01-04",
+                        },
+                    }),
+                )
+            )
+            session.add_all([
+                StockDaily(code="600524", date=date(2024, 1, 4), open=90.0, high=90.0, low=90.0, close=90.0),
+                StockDaily(code="600524", date=date(2024, 1, 5), open=100.0, high=101.0, low=99.0, close=100.0),
+            ])
+            session.commit()
+
+        legacy_cfg = Config(backtest_engine_version="v1")
+        with patch("src.services.backtest_service.get_config", return_value=legacy_cfg):
+            legacy_stats = service.run_backtest(code="600524", force=False, eval_window_days=1, min_age_days=0, limit=10)
+        self.assertEqual(legacy_stats["completed"], 1)
+        legacy_row = service.repo.list_results(code="600524", eval_window_days=1, engine_version="v1")[0]
+        self.assertEqual(legacy_row.start_price, 90.0)
+        self.assertEqual(legacy_row.end_close, 100.0)
+
+    def test_v1_2_isolates_legacy_v1_1_cache_and_prevents_summary_or_stop_loss_mixing(self) -> None:
+        from src.storage import BacktestSummary
+
+        service = BacktestService(self.db)
+        with self.db.get_session() as session:
+            # Clear seeded default history so overall summary reflects only this test's records
+            session.query(BacktestResult).delete()
+            session.query(BacktestSummary).delete()
+            session.query(AnalysisHistory).delete()
+            session.query(StockDaily).delete()
+
+            h1 = AnalysisHistory(
+                query_id="q_v12_iso_1",
+                code="600601",
+                name="同日标的A",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="same-day +10% signal A",
+                created_at=datetime(2024, 2, 1, 16, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            h2 = AnalysisHistory(
+                query_id="q_v12_iso_2",
+                code="600602",
+                name="同日标的B",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="same-day +10% signal B",
+                created_at=datetime(2024, 2, 1, 16, 5, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            h3 = AnalysisHistory(
+                query_id="q_v12_iso_3",
+                code="600603",
+                name="跳空止损标的",
+                report_type="simple",
+                sentiment_score=75,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="gap-down open below stop_loss",
+                stop_loss=95.0,
+                take_profit=120.0,
+                created_at=datetime(2024, 2, 5, 16, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 5),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 5),
+                ),
+            )
+            session.add_all([h1, h2, h3])
+            session.flush()
+
+            # Pre-seed legacy v1.1 results (including old -5% ideal stop-loss fill on h3)
+            # and legacy v1.1 cached summary with old serial-compounded 21% cumulative return.
+            session.add_all([
+                BacktestResult(
+                    analysis_history_id=h1.id,
+                    code="600601",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                ),
+                BacktestResult(
+                    analysis_history_id=h2.id,
+                    code="600602",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                ),
+                BacktestResult(
+                    analysis_history_id=h3.id,
+                    code="600603",
+                    analysis_date=date(2024, 2, 5),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=91.0,
+                    stock_return_pct=-9.0,
+                    direction_expected="up",
+                    direction_correct=False,
+                    outcome="loss",
+                    stop_loss=95.0,
+                    take_profit=120.0,
+                    hit_stop_loss=True,
+                    hit_take_profit=False,
+                    first_hit="stop_loss",
+                    simulated_entry_price=100.0,
+                    simulated_exit_price=95.0,
+                    simulated_exit_reason="stop_loss",
+                    simulated_return_pct=-5.0,
+                ),
+                BacktestSummary(
+                    scope="overall",
+                    code="__overall__",
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    computed_at=datetime(2024, 2, 10, 0, 0, 0),
+                    total_evaluations=2,
+                    completed_count=2,
+                    insufficient_count=0,
+                    long_count=2,
+                    cash_count=0,
+                    win_count=2,
+                    loss_count=0,
+                    neutral_count=0,
+                    direction_accuracy_pct=100.0,
+                    win_rate_pct=100.0,
+                    neutral_rate_pct=0.0,
+                    avg_stock_return_pct=10.0,
+                    avg_simulated_return_pct=10.0,
+                    diagnostics_json=json.dumps({"quant_metrics": {"cumulative_return_pct": 21.0}}),
+                ),
+                StockDaily(code="600601", date=date(2024, 2, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600601", date=date(2024, 2, 2), open=102.0, high=111.0, low=101.0, close=110.0),
+                StockDaily(code="600602", date=date(2024, 2, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600602", date=date(2024, 2, 2), open=102.0, high=111.0, low=101.0, close=110.0),
+                StockDaily(code="600603", date=date(2024, 2, 5), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600603", date=date(2024, 2, 6), open=90.0, high=92.0, low=89.0, close=91.0),
+            ])
+            session.commit()
+
+        # Before running v1.2, legacy v1.1 cached 21% summary must NOT leak into default queries.
+        self.assertIsNone(service.get_summary(scope="overall", code=None, eval_window_days=1))
+        pre_dated = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 2, 1),
+            analysis_date_to=date(2024, 2, 1),
+        )
+        self.assertIsNotNone(pre_dated)
+        assert pre_dated is not None
+        self.assertEqual(pre_dated["engine_version"], "v1.2")
+        self.assertEqual(pre_dated["total_evaluations"], 0)
+        self.assertIsNone(pre_dated["quant_metrics"]["cumulative_return_pct"])
+
+        # Normal run (force=False) evaluates all 3 rows under v1.2 without skipping legacy v1.1 rows.
+        stats = service.run_backtest(force=False, eval_window_days=1, min_age_days=0, limit=20)
+        self.assertEqual(stats["completed"], 3)
+
+        # Gap-down stop-loss under v1.2 fills at open (90.0 -> -10%), while legacy v1.1 stays isolated (-5%).
+        v12_gap = service.repo.list_results(code="600603", eval_window_days=1, engine_version="v1.2")[0]
+        v11_gap = service.repo.list_results(code="600603", eval_window_days=1, engine_version="v1.1")[0]
+        self.assertAlmostEqual(v12_gap.simulated_exit_price, 90.0)
+        self.assertAlmostEqual(v12_gap.simulated_return_pct, -10.0)
+        self.assertAlmostEqual(v11_gap.simulated_exit_price, 95.0)
+        self.assertAlmostEqual(v11_gap.simulated_return_pct, -5.0)
+
+        # Same-day cohort (2024-02-01): date-filtered summary uses equal-weight +10% (not 21%).
+        same_day_summary = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 2, 1),
+            analysis_date_to=date(2024, 2, 1),
+        )
+        self.assertIsNotNone(same_day_summary)
+        assert same_day_summary is not None
+        self.assertEqual(same_day_summary["engine_version"], "v1.2")
+        self.assertAlmostEqual(same_day_summary["quant_metrics"]["cumulative_return_pct"], 10.0)
+
+        # Unfiltered overall summary and full-range date-filtered summary must match identically:
+        # Day 1 cohort = +10%, Day 2 cohort = -10% -> (1.10 * 0.90 - 1) * 100 = -1.0%.
+        unfiltered = service.get_summary(scope="overall", code=None, eval_window_days=1)
+        full_range = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 2, 1),
+            analysis_date_to=date(2024, 2, 5),
+        )
+        self.assertIsNotNone(unfiltered)
+        self.assertIsNotNone(full_range)
+        assert unfiltered is not None and full_range is not None
+        self.assertEqual(unfiltered["engine_version"], "v1.2")
+        self.assertEqual(full_range["engine_version"], "v1.2")
+        self.assertAlmostEqual(unfiltered["quant_metrics"]["cumulative_return_pct"], -1.0)
+        self.assertEqual(
+            unfiltered["quant_metrics"]["cumulative_return_pct"],
+            full_range["quant_metrics"]["cumulative_return_pct"],
+        )
+
+    def test_explicit_v1_1_engine_preserves_legacy_compounding_and_stop_loss_fill(self) -> None:
+        from src.storage import BacktestSummary
+
+        service = BacktestService(self.db)
+        with self.db.get_session() as session:
+            session.query(BacktestResult).delete()
+            session.query(BacktestSummary).delete()
+            session.query(AnalysisHistory).delete()
+            session.query(StockDaily).delete()
+
+            h1 = AnalysisHistory(
+                query_id="q_v11_pin_1",
+                code="600701",
+                name="旧版标的A",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="same-day +10% signal A",
+                created_at=datetime(2024, 2, 1, 16, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            h2 = AnalysisHistory(
+                query_id="q_v11_pin_2",
+                code="600702",
+                name="旧版标的B",
+                report_type="simple",
+                sentiment_score=80,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="same-day +10% signal B",
+                created_at=datetime(2024, 2, 1, 16, 5, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            session.add_all([h1, h2])
+            session.flush()
+
+            session.add_all([
+                BacktestResult(
+                    analysis_history_id=h1.id,
+                    code="600701",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                ),
+                BacktestResult(
+                    analysis_history_id=h2.id,
+                    code="600702",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 0, 0, 0),
+                    operation_advice="买入",
+                    position_recommendation="long",
+                    start_price=100.0,
+                    end_close=110.0,
+                    stock_return_pct=10.0,
+                    direction_expected="up",
+                    direction_correct=True,
+                    outcome="win",
+                    simulated_return_pct=10.0,
+                ),
+                BacktestSummary(
+                    scope="overall",
+                    code="__overall__",
+                    eval_window_days=1,
+                    engine_version="v1.1",
+                    computed_at=datetime(2024, 2, 10, 0, 0, 0),
+                    total_evaluations=2,
+                    completed_count=2,
+                    insufficient_count=0,
+                    long_count=2,
+                    cash_count=0,
+                    win_count=2,
+                    loss_count=0,
+                    neutral_count=0,
+                    direction_accuracy_pct=100.0,
+                    win_rate_pct=100.0,
+                    neutral_rate_pct=0.0,
+                    avg_stock_return_pct=10.0,
+                    avg_simulated_return_pct=10.0,
+                    diagnostics_json=json.dumps({"quant_metrics": {"cumulative_return_pct": 21.0}}),
+                ),
+            ])
+            session.commit()
+
+        pinned_cfg = Config(backtest_engine_version="v1.1")
+        with patch("src.services.backtest_service.get_config", return_value=pinned_cfg):
+            unfiltered = service.get_summary(scope="overall", code=None, eval_window_days=1)
+            dated = service.get_summary(
+                scope="overall",
+                code=None,
+                eval_window_days=1,
+                analysis_date_from=date(2024, 2, 1),
+                analysis_date_to=date(2024, 2, 1),
+            )
+        self.assertIsNotNone(unfiltered)
+        self.assertIsNotNone(dated)
+        assert unfiltered is not None and dated is not None
+        self.assertEqual(unfiltered["engine_version"], "v1.1")
+        self.assertEqual(dated["engine_version"], "v1.1")
+        self.assertAlmostEqual(unfiltered["quant_metrics"]["cumulative_return_pct"], 21.0)
+        self.assertAlmostEqual(dated["quant_metrics"]["cumulative_return_pct"], 21.0)
+
+        # Incremental run under explicit v1.1 must preserve legacy stop_loss fill (95.0 -> -5%)
+        # rather than mixing v1.2 gap-open fill (90.0 -> -10%) into v1.1.
+        with self.db.get_session() as session:
+            session.add_all([
+                AnalysisHistory(
+                    query_id="q_v11_pin_gap",
+                    code="600703",
+                    name="旧版跳空止损",
+                    report_type="simple",
+                    sentiment_score=75,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="gap down under pinned v1.1",
+                    stop_loss=95.0,
+                    take_profit=120.0,
+                    created_at=datetime(2024, 2, 5, 16, 0, 0),
+                    context_snapshot=_phase_snapshot(
+                        date(2024, 2, 5),
+                        phase="postmarket",
+                        market="cn",
+                        effective_date=date(2024, 2, 5),
+                    ),
+                ),
+                StockDaily(code="600703", date=date(2024, 2, 5), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600703", date=date(2024, 2, 6), open=90.0, high=92.0, low=89.0, close=91.0),
+            ])
+            session.commit()
+
+        with patch("src.services.backtest_service.get_config", return_value=pinned_cfg):
+            stats = service.run_backtest(force=False, eval_window_days=1, min_age_days=0, limit=20)
+        self.assertEqual(stats["completed"], 1)
+        v11_gap = service.repo.list_results(code="600703", eval_window_days=1, engine_version="v1.1")[0]
+        self.assertAlmostEqual(v11_gap.simulated_exit_price, 95.0)
+        self.assertAlmostEqual(v11_gap.simulated_return_pct, -5.0)
+
+    def test_results_expose_snapshot_identity_distinguishing_reused_sqlite_pk(self) -> None:
+        from src.services.history_service import HistoryService
+
+        with self.db.get_session() as session:
+            history_v1 = AnalysisHistory(
+                query_id="q_pk_reuse_v1",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=85,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original evaluated snapshot",
+                created_at=datetime(2024, 3, 1, 15, 30, 12, 123456),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 3, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 3, 1),
+                ),
+            )
+            session.add(history_v1)
+            session.add_all([
+                StockDaily(code="600519", date=date(2024, 3, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600519", date=date(2024, 3, 4), open=102.0, high=105.0, low=101.0, close=104.0),
+            ])
+            session.commit()
+            original_id = history_v1.id
+
+        service = BacktestService(self.db)
+        history_service = HistoryService(self.db)
+        stats = service.run_backtest(code="600519", force=True, eval_window_days=1, min_age_days=0, limit=10)
+        self.assertGreaterEqual(stats["completed"], 1)
+
+        unfiltered = service.get_recent_evaluations(code="600519", eval_window_days=1, page=1, limit=20)
+        phase_filtered = service.get_recent_evaluations(
+            code="600519",
+            eval_window_days=1,
+            page=1,
+            limit=20,
+            analysis_phase="postmarket",
+        )
+        matched_unfiltered = next(item for item in unfiltered["items"] if item["analysis_history_id"] == original_id)
+        matched_phase = next(item for item in phase_filtered["items"] if item["analysis_history_id"] == original_id)
+        detail_v1 = history_service.resolve_and_get_detail(str(original_id))
+        assert detail_v1 is not None
+
+        self.assertEqual(matched_unfiltered["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_unfiltered["analysis_created_at"], detail_v1["created_at"])
+        self.assertEqual(matched_phase["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_phase["analysis_created_at"], detail_v1["created_at"])
+
+        # Delete max PK row and insert a new analysis for the SAME stock (SQLite reuses original_id)
+        deleted = self.db.delete_analysis_history_records([original_id])
+        self.assertEqual(deleted, 1)
+        with self.db.get_session() as session:
+            history_v2 = AnalysisHistory(
+                query_id="q_pk_reuse_v2",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=40,
+                operation_advice="卖出",
+                trend_prediction="看空",
+                analysis_summary="replacement report reusing same SQLite PK",
+                created_at=datetime(2024, 3, 2, 15, 30, 12, 654321),
+            )
+            session.add(history_v2)
+            session.commit()
+            reused_id = history_v2.id
+
+        self.assertEqual(reused_id, original_id)
+        detail_v2 = history_service.resolve_and_get_detail(str(reused_id))
+        assert detail_v2 is not None
+        self.assertNotEqual(detail_v2["query_id"], matched_unfiltered["analysis_query_id"])
+        self.assertNotEqual(detail_v2["created_at"], matched_unfiltered["analysis_created_at"])
+
+    def test_run_backtest_skips_saving_when_candidate_pk_is_reused_mid_evaluation(self) -> None:
+        from unittest.mock import patch
+        from src.core.backtest_engine import BacktestEngine
+
+        with self.db.get_session() as session:
+            history_buy = AnalysisHistory(
+                query_id="q_mid_run_buy",
+                code="601318",
+                name="中国平安",
+                report_type="detailed",
+                sentiment_score=88,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original buy report evaluated by backtest",
+                created_at=datetime(2024, 2, 1, 15, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            session.add(history_buy)
+            session.add_all([
+                StockDaily(code="601318", date=date(2024, 2, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="601318", date=date(2024, 2, 2), open=102.0, high=106.0, low=101.0, close=105.0),
+            ])
+            session.commit()
+            original_id = history_buy.id
+
+        service = BacktestService(self.db)
+        real_evaluate_single = BacktestEngine.evaluate_single
+
+        def replace_candidate_during_eval(*args, **kwargs):
+            result = real_evaluate_single(*args, **kwargs)
+            self.db.delete_analysis_history_records([original_id])
+            with self.db.get_session() as session:
+                replacement_sell = AnalysisHistory(
+                    query_id="q_mid_run_sell_replacement",
+                    code="601318",
+                    name="中国平安",
+                    report_type="detailed",
+                    sentiment_score=25,
+                    operation_advice="卖出",
+                    trend_prediction="看空",
+                    analysis_summary="replacement sell report reusing same SQLite PK",
+                    created_at=datetime(2024, 2, 5, 15, 0, 0),
+                )
+                session.add(replacement_sell)
+                session.commit()
+                self.assertEqual(replacement_sell.id, original_id)
+            return result
+
+        with patch.object(BacktestEngine, "evaluate_single", side_effect=replace_candidate_during_eval):
+            stats = service.run_backtest(
+                code="601318",
+                force=True,
+                eval_window_days=1,
+                min_age_days=0,
+                limit=10,
+            )
+
+        self.assertEqual(stats["saved"], 0)
+        recent = service.get_recent_evaluations(code="601318", eval_window_days=1, page=1, limit=20)
+        self.assertEqual(recent["total"], 0)
+        self.assertEqual(recent["items"], [])
+
+    def test_save_results_batch_acquires_write_lock_before_verifying_snapshot_across_connections(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from src.repositories.backtest_repo import BacktestRepository
+        from src.storage import BacktestResult, DatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "two_conn_backtest.db")
+            # Release the fixture database before switching the singleton to another file.
+            DatabaseManager.reset_instance()
+            file_db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+            try:
+                created_v1 = datetime(2024, 2, 1, 15, 0, 0)
+                with file_db.get_session() as session:
+                    row_v1 = AnalysisHistory(
+                        query_id="q_conn1_buy",
+                        code="601318",
+                        name="中国平安",
+                        report_type="detailed",
+                        sentiment_score=88,
+                        operation_advice="买入",
+                        trend_prediction="看多",
+                        created_at=created_v1,
+                    )
+                    session.add(row_v1)
+                    session.commit()
+                    target_id = row_v1.id
+
+                repo = BacktestRepository(file_db)
+                real_matches = repo._matches_expected_snapshot
+                lock_held_during_verify: list[bool] = []
+
+                def verify_under_sqlite_write_lock(expected, live):
+                    other_conn = sqlite3.connect(db_path, timeout=0.05)
+                    try:
+                        try:
+                            other_conn.execute("BEGIN IMMEDIATE")
+                            other_conn.rollback()
+                            lock_held_during_verify.append(False)
+                        except sqlite3.OperationalError:
+                            # Expected: connection 1 already holds BEGIN IMMEDIATE!
+                            lock_held_during_verify.append(True)
+                    finally:
+                        other_conn.close()
+                    return real_matches(expected, live)
+
+                from unittest.mock import patch
+                pending_result = BacktestResult(
+                    analysis_history_id=target_id,
+                    code="601318",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 10, 0, 0),
+                    operation_advice="买入",
+                )
+                with patch.object(repo, "_matches_expected_snapshot", side_effect=verify_under_sqlite_write_lock):
+                    saved = repo.save_results_batch(
+                        [pending_result],
+                        replace_existing=True,
+                        expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                    )
+
+                self.assertEqual(saved, 1)
+                self.assertEqual(lock_held_during_verify, [True])
+
+                # If a second connection replaces the row BEFORE save_results_batch acquires BEGIN IMMEDIATE, save skips it
+                other_conn = sqlite3.connect(db_path)
+                try:
+                    other_conn.execute("DELETE FROM backtest_results WHERE analysis_history_id = ?", (target_id,))
+                    other_conn.execute("DELETE FROM analysis_history WHERE id = ?", (target_id,))
+                    other_conn.execute(
+                        "INSERT INTO analysis_history (id, query_id, code, name, report_type, operation_advice, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (target_id, "q_conn2_sell", "601318", "中国平安", "detailed", "卖出", "2024-02-02 15:00:00"),
+                    )
+                    other_conn.commit()
+                finally:
+                    other_conn.close()
+
+                saved_after_replace = repo.save_results_batch(
+                    [
+                        BacktestResult(
+                            analysis_history_id=target_id,
+                            code="601318",
+                            analysis_date=date(2024, 2, 1),
+                            eval_window_days=1,
+                            engine_version="v1.2",
+                            eval_status="completed",
+                            evaluated_at=datetime(2024, 2, 10, 10, 5, 0),
+                            operation_advice="买入",
+                        )
+                    ],
+                    replace_existing=True,
+                    expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                )
+                self.assertEqual(saved_after_replace, 0)
+            finally:
+                file_db._engine.dispose()
 
 
 if __name__ == "__main__":

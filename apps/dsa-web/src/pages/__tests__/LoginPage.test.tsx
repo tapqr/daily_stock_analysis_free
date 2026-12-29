@@ -77,4 +77,84 @@ describe('LoginPage', () => {
     expect(pageRoot).not.toBeNull();
     expect(pageRoot?.getAttribute('style') ?? '').not.toContain('--login-bg-main');
   });
+
+  it('guards synchronous double-submit and skips navigation after unmount', async () => {
+    let resolveLogin!: (result: { success: boolean }) => void;
+    const login = vi.fn().mockImplementation(
+      () => new Promise<{ success: boolean }>((resolve) => {
+        resolveLogin = resolve;
+      }),
+    );
+    useAuthMock.mockReturnValue({
+      login,
+      passwordSet: true,
+      setupState: 'enabled',
+    });
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { unmount } = render(<LoginPage />);
+
+      fireEvent.change(screen.getByLabelText('登录密码'), { target: { value: 'passwd6' } });
+      const submitButton = screen.getByRole('button', { name: '授权进入工作台' });
+      fireEvent.click(submitButton);
+      fireEvent.click(submitButton);
+
+      expect(login).toHaveBeenCalledTimes(1);
+      expect(submitButton).toBeDisabled();
+
+      unmount();
+
+      resolveLogin({ success: true });
+      await Promise.resolve();
+
+      expect(navigate).not.toHaveBeenCalled();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('updates CSS parallax variables on mousemove and disables listener for reduced motion', () => {
+    useAuthMock.mockReturnValue({
+      login: vi.fn(),
+      passwordSet: true,
+      setupState: 'enabled',
+    });
+
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    try {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn().mockReturnValue({ matches: false }),
+      });
+
+      const { container, unmount } = render(<LoginPage />);
+      const pageRoot = container.firstElementChild as HTMLElement;
+
+      fireEvent.mouseMove(window, { clientX: 750, clientY: 200 });
+      expect(pageRoot.style.getPropertyValue('--login-px')).toBe('0.2500');
+      expect(pageRoot.style.getPropertyValue('--login-py')).toBe('-0.2500');
+      unmount();
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn().mockReturnValue({ matches: true }),
+      });
+
+      const reduced = render(<LoginPage />);
+      const reducedRoot = reduced.container.firstElementChild as HTMLElement;
+      fireEvent.mouseMove(window, { clientX: 900, clientY: 700 });
+      expect(reducedRoot.style.getPropertyValue('--login-px')).toBe('');
+      expect(reducedRoot.style.getPropertyValue('--login-py')).toBe('');
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
 });

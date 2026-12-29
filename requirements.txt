@@ -11,7 +11,9 @@ exchange-calendars>=4.13.0   # Trading calendars; 4.5.x is incompatible with pan
 
 # Data source dependencies, ordered by fallback priority
 efinance>=0.5.5             # Priority 0: East Money data source https://github.com/Micro-sheep/efinance
-akshare>=1.12.0             # Priority 1: East Money crawler data source
+akshare>=1.12.0,<1.20.0     # Priority 1: East Money crawler data source; 1.20 moved file_fold to data and reworked its HTTP layer
+# Older mini-racer frozen loaders search the bundle root instead of the package directory.
+mini-racer>=0.13.2; platform_system != "Linux"  # Desktop V8 runtime; keep Linux's AkShare dependency unchanged
 tushare>=1.4.0              # Priority 2: Tushare Pro API
 pytdx>=1.72                 # Priority 2: Tongdaxin quote servers
 baostock>=0.8.0             # Priority 3: Baostock data
@@ -22,8 +24,8 @@ longbridge==0.2.74; platform_system == "Linux" and python_version < "3.12"
 # Priority 5: Longbridge OpenAPI SDK with OAuth support.
 longbridge>=4.0.5,<5; platform_system != "Linux" or python_version >= "3.12"
 tickflow>=0.1.24           # TickFlow official SDK; 0.1.24 verified for klines/get batch quotes/universes
-# Built-in optional AlphaSift screening engine
-git+https://github.com/ZhuLinsen/alphasift.git@9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf#egg=alphasift
+futu-api==10.8.6808        # Futu OpenAPI SDK for read-only --portfolio futu holdings import
+# The screening engine is maintained in src/services/screening.
 
 # Feishu
 lark-oapi>=1.0.0             # Feishu API
@@ -33,18 +35,18 @@ pandas>=2.0.0               # Data analysis
 pypinyin>=0.50.0            # Name-to-code resolver (pinyin matching)
 openpyxl>=3.1.0             # Excel (.xlsx) parsing for import
 numpy>=1.24.0               # Numeric computing
+TA-Lib>=0.8.4               # Technical indicators (Wilder RSI) for screening, alerts and reports
 json-repair>=0.55.1         # JSON repair
-orjson>=3.10,<4             # LiteLLM runtime JSON dependency; explicitly bundled in desktop builds
 
 # AI analysis
-# Keep the historical minimum version while excluding quarantined builds and avoiding future major breaks.
-litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0   # Unified LLM client (Gemini/Anthropic/OpenAI/DeepSeek etc.)
-tiktoken>=0.8.0,<0.12.0    # BPE tokenizer for LLM token counting (pin <0.12 to avoid plugin registration issues, #537)
-openai>=1.0.0               # OpenAI SDK (transitive dependency of litellm, kept explicit)
-PyYAML>=6.0                 # YAML parser for LITELLM_CONFIG support
+# Pure native HTTPX + SSE transport (OpenAI / Anthropic / Gemini / Azure / Cohere / Vertex / relays) uses httpx below.
+# Optional: pip install google-auth only when using Vertex AI with GCP ADC (Express API key mode needs zero extra deps).
+# Optional: pip install "botocore>=1.39" for Bedrock SigV4 or binary InvokeModel and Converse streams.
+PyYAML>=6.0                 # YAML parser for LITELLM_CONFIG / strategies / skills
 
 # Search engines for stock news
-tavily-python>=0.3.0        # Tavily Search API
+tavily-python>=0.3.0        # Tavily Search API (imports tiktoken at runtime)
+tiktoken>=0.8.0,<0.12.0     # Transitive dependency pin for tavily-python (pin <0.12 to avoid PyInstaller plugin registration issues, #537)
 google-search-results>=2.4.0  # SerpAPI
 
 # Network requests
@@ -52,8 +54,9 @@ requests>=2.31.0            # HTTP requests
 markdown2>=2.4.0            # Markdown to HTML
 imgkit>=1.2.0              # Markdown to image; requires wkhtmltopdf
 fake-useragent>=1.4.0       # Random User-Agent support
-httpx[socks]                # HTTP client with SOCKS proxy support; optional OpenAI dependency
+httpx[socks]                # HTTP client with SOCKS proxy support (native LLM transport & network requests)
 dingtalk-stream >= 0.24.3    # DingTalk Stream SDK
+wecom-aibot-python-sdk >= 1.0.2    # WeCom AI Bot (smart robot) WebSocket long-connection SDK; optional at runtime (degrades gracefully when missing)
 # Database
 # SQLite is built into Python and does not need an extra package
 
@@ -72,3 +75,9 @@ jinja2>=3.1.0               # Jinja2 template engine for report rendering
 fastapi>=0.109.0            # Modern Python Web framework
 uvicorn[standard]>=0.27.0   # ASGI server
 python-multipart>=0.0.6     # FastAPI File/Form upload support
+fastapi-guard>=8.1.1        # Optional security middleware (GUARD_ENABLED=true): rate limit, IP allowlist, request screening
+
+# Public macroeconomic tools
+# Installed from a pinned GitHub release wheel (sha256 checked); if that release URL is
+# removed or replaced, update the URL and hash here or installs of this file will fail.
+fxmacrodata-public-client @ https://github.com/fxmacrodata/fxmacrodata-public-client/releases/download/v0.1.0/fxmacrodata_public_client-0.1.0-py3-none-any.whl#sha256=5c60ff217243ff4001f178d4fdd8c3c8ce29001ad1ea0a170ed96606f0dd07c8

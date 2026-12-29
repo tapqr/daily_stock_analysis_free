@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { authApi } from '../../api/auth';
 import { getParsedApiError, isParsedApiError, type ParsedApiError } from '../../api/error';
 import { useAuth } from '../../hooks';
@@ -29,6 +29,15 @@ export const AuthSettingsCard: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | ParsedApiError | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isDirty = desiredEnabled !== authEnabled || currentPassword || password || passwordConfirm;
   const targetActionLabel = createNextModeLabel(authEnabled, desiredEnabled, t);
@@ -60,6 +69,7 @@ export const AuthSettingsCard: React.FC = () => {
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (isSubmitting || submittingRef.current) return;
     setError(null);
     setSuccessMessage(null);
 
@@ -75,6 +85,16 @@ export const AuthSettingsCard: React.FC = () => {
       }
     }
 
+    // Issue #1970 hardening: disabling auth is a high-risk action. Even when the
+    // request carries a valid session cookie, the backend now requires the current
+    // admin password to be re-entered. Block the submit on the client side too so
+    // users get an inline hint instead of a 400 from the API.
+    if (authEnabled && !desiredEnabled && !currentPassword.trim()) {
+      setError(t('settings.authDisableRequiredCurrentPassword'));
+      return;
+    }
+
+    submittingRef.current = true;
     setIsSubmitting(true);
     try {
       await authApi.updateSettings(
@@ -83,13 +103,19 @@ export const AuthSettingsCard: React.FC = () => {
         passwordConfirm.trim() || undefined,
         currentPassword.trim() || undefined,
       );
+      // Keep AuthProvider synchronized even if the card unmounts mid-save (e.g. switching categories).
       await refreshStatus();
+      if (!mountedRef.current) return;
       setSuccessMessage(desiredEnabled ? t('settings.authSuccessUpdated') : t('settings.authSuccessDisabled'));
       resetForm();
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setError(getParsedApiError(err));
     } finally {
-      setIsSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setIsSubmitting(false);
+      }
     }
   };
 

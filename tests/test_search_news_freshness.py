@@ -16,9 +16,12 @@ if "newspaper" not in sys.modules:
     mock_np.Config = MagicMock()
     sys.modules["newspaper"] = mock_np
 
-from src.search_service import SearchResponse, SearchResult, SearchService
+from src.search_service import BochaSearchProvider, SearchResponse, SearchResult, SearchService
+from scripts.check_english_logs import CJK_RE
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
+    build_run_diagnostic_summary,
+    provider_failure_reason,
     current_diagnostic_snapshot,
     reset_run_diagnostic_context,
 )
@@ -82,6 +85,37 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         service.search_stock_news("600519", "贵州茅台", max_results=5)
         kwargs = mock_search.call_args[1]
         self.assertEqual(kwargs["days"], 3)
+
+    def test_search_topic_news_reuses_provider_and_freshness_without_stock_identity_filter(self) -> None:
+        today = datetime.now().date().isoformat()
+        service, mock_search = self._create_service_with_mock_provider(
+            response=_response([
+                _result(
+                    "影视传媒订单与政策催化",
+                    today,
+                    snippet="板块近期出现新订单。",
+                )
+            ]),
+        )
+
+        response = service.search_topic_news("影视传媒", max_results=2)
+
+        self.assertTrue(response.success)
+        self.assertEqual(response.results[0].title, "影视传媒订单与政策催化")
+        self.assertIn('"影视传媒"', mock_search.call_args.args[0])
+        self.assertEqual(mock_search.call_args.kwargs["days"], 3)
+
+    def test_topic_news_checks_quality_before_merging_same_day_titles(self) -> None:
+        today = datetime.now().date().isoformat()
+        service, _ = self._create_service_with_mock_provider(response=_response([
+            _result("影视传媒应用", today, snippet="官方版 安卓版 立即下载 52MB", url="https://example.com/app"),
+            _result("影视传媒动态", today, snippet="官方版 安卓版 立即下载 52MB", url="https://example.com/download"),
+            _result("影视传媒动态", today, snippet="板块近期出现新订单。", url="https://example.com/news"),
+        ]))
+
+        response = service.search_topic_news("影视传媒", max_results=1)
+
+        self.assertEqual([item.url for item in response.results], ["https://example.com/news"])
 
     def test_invalid_profile_falls_back_to_short(self) -> None:
         """Invalid profile should fallback to short (3 days)."""
@@ -207,6 +241,80 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         self.assertFalse(provider_runs[0]["success"])
         self.assertTrue(provider_runs[1]["success"])
         self.assertEqual(provider_runs[1]["record_count"], 1)
+
+    def test_news_diagnostics_separate_delivery_from_followup_search(self) -> None:
+        snapshot = {
+            "analysis_context_pack_overview": {"blocks": [{"key": "news", "status": "missing"}]},
+            "diagnostics": {"provider_runs": [{
+                "data_type": "news_search", "operation": "search_stock_news",
+                "success": False, "provider": "PostRun", "error_message_sanitized": "quota exceeded",
+            }]},
+        }
+        for count in (0, 3):
+            raw = {"news_result_count": count, "data_sources": "agent:example"}
+            news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+            self.assertEqual(news["details"]["record_count"], count)
+            self.assertNotIn("未进入本次分析", news["message"])
+            self.assertNotIn("PostRun", news["message"])
+            self.assertNotIn("额度", news["message"])
+        raw["news_evidence_present"] = False
+        news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertRegex(news["message"], "未传入本次分析|未进入本次分析输入")
+        raw = {"news_result_count": 0, "news_evidence_present": True}
+        news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+        self.assertIn("已有其他新闻", news["message"])
+
+    def test_prompt_diagnostics_require_actual_evidence_and_an_explicit_marker(self) -> None:
+        for count, evidence, included, expected in (
+            (3, True, True, "摘要写入分析提示词"),
+            (3, True, False, "未写入分析提示词"),
+            (0, True, True, "其他资讯已写入分析提示词"),
+            (0, False, True, "新闻"),
+            (3, True, None, "3 条"),
+        ):
+            raw = {"news_result_count": count, "news_evidence_present": evidence, "news_context_in_prompt": included}
+            message = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]["message"]
+            self.assertIn(expected, message)
+            if not evidence or included is None:
+                self.assertNotIn("已写入", message)
+                self.assertNotIn("已将", message)
+
+    def test_provider_failures_do_not_guess_account_balance(self) -> None:
+        for error, expected in (
+            ("HTTP 429", "限流"), ("rate limit exceeded", "限流"), ("HTTP 403", "权限"),
+            ("403: quota exceeded", "额度已用尽"), ("insufficient balance", "余额不足"),
+            ("HTTP 401", "密钥"), ("TimeoutError", "超时"),
+        ):
+            self.assertIn(expected, provider_failure_reason(error))
+        self.assertIsNone(provider_failure_reason("quota policy"))
+        runs = [
+            {"data_type": "daily_data", "provider": "P1", "success": False, "error_type": "TimeoutError"},
+            {"data_type": "daily_data", "provider": "P2", "success": True},
+        ]
+        summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": {"provider_runs": runs}})
+        self.assertIn("P1 请求超时", summary["components"]["daily_data"]["message"])
+        self.assertIn("P2", summary["components"]["daily_data"]["message"])
+
+    def test_comprehensive_search_persists_safe_provider_cause_in_summary(self) -> None:
+        service = SearchService(bocha_keys=["dummy_key"], searxng_public_instances_enabled=False)
+        response = SearchResponse("q", [], "Bocha", False, "HTTP 403: quota exceeded private_payload")
+        service._providers = [SimpleNamespace(is_available=True, name="Bocha", search=MagicMock(return_value=response))]
+        token = activate_run_diagnostic_context(
+            trace_id="trace", task_id="task", query_id="query", stock_code="600519", trigger_source="api",
+        )
+        try:
+            with patch("src.search_service.time.sleep"):
+                service.search_comprehensive_intel("600519", "贵州茅台", max_searches=2)
+            diagnostics = current_diagnostic_snapshot()
+        finally:
+            reset_run_diagnostic_context(token)
+        summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": diagnostics, "news_result_count": 0})
+        self.assertEqual(len(diagnostics["provider_runs"]), 2)
+        self.assertEqual(summary["components"]["news"]["message"].count("Bocha 额度已用尽"), 1)
+        self.assertIn("Bocha 额度已用尽", summary["copy_text"])
+        self.assertNotIn("private_payload", str(diagnostics))
+        self.assertNotIn("private_payload", str(summary))
 
     def test_search_stock_news_tries_next_provider_when_chinese_context_is_english_only(self) -> None:
         """Chinese-preferred queries should not stop on English-only provider results."""
@@ -1878,6 +1986,21 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
                 self.assertEqual(params["search_lang"], expected_lang)
                 self.assertEqual(params["country"], expected_country)
 
+    def test_six_admitted_articles_survive_through_prompt_without_extra_requests(self):
+        today = datetime.now().date().isoformat()
+        service, search = self._create_service_with_mock_provider(news_max_age_days=3, news_strategy_profile="short")
+        items = [_result(f"贵州茅台公告{i}", today, snippet="a" * 170 + "tail") for i in range(6)]
+        search.return_value = _response(items)
+        with patch("src.search_service.time.sleep"):
+            result = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=1)
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(search.call_args.kwargs["max_results"], 6)
+        self.assertEqual(len(result["latest_news"].results), 6)
+        result["announcements"] = _response(items)
+        report = service.format_intel_report(result, "贵州茅台")
+        self.assertEqual(report.count("tail"), 6)
+        self.assertEqual(report.count("贵州茅台公告5"), 1)
+
     def test_search_comprehensive_intel_splits_strict_and_non_strict_filters(self) -> None:
         """Latest news stays strict while market analysis keeps undated results."""
         today = datetime.now().date()
@@ -1907,7 +2030,7 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             [3, service.ANALYTICAL_INTEL_LOOKBACK_DAYS],
         )
         for call in mock_search.call_args_list:
-            self.assertEqual(call[1]["max_results"], 6)  # target 3 -> overfetch 6
+            self.assertEqual(call[1]["max_results"], 6)  # unchanged API candidate budget
 
         self.assertEqual([item.title for item in intel["latest_news"].results], ["fresh"])
         self.assertEqual(
@@ -2176,6 +2299,596 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         expected_local_date = dt_utc.astimezone().date()
         parsed = SearchService._normalize_news_publish_date(rfc_text)
         self.assertEqual(parsed, expected_local_date)
+
+    # ---- Issue #2026: foreign-ticker Chinese display name -> English alias ----
+    # massif-01 on PR #2047 asked for canonical boundary unification: when
+    # STOCK_NAME_MAP maps a foreign ticker to a Chinese display name, the
+    # search/scoring layers must resolve the canonical English alias from the
+    # single source of truth (STOCK_ENGLISH_NAME_MAP in src/data/stock_mapping.py)
+    # before contacting English news providers. These tests pin the contract.
+
+    def test_is_foreign_stock_accepts_canonical_suffix_forms(self) -> None:
+        """_is_foreign_stock must accept .US/.HK suffix and HK-prefixed inputs (massif-01 blocker 1)."""
+        for code, expected in (
+            ("AAPL", True),
+            ("AAPL.US", True),
+            ("AAPL.N", True),
+            ("00700", True),
+            ("00700.HK", True),
+            ("HK00700", True),
+            ("BRK.B", True),
+            ("600519", False),
+            ("600519.SH", False),
+            ("", False),
+        ):
+            with self.subTest(stock_code=code):
+                self.assertEqual(
+                    SearchService._is_foreign_stock(code),
+                    expected,
+                    f"_is_foreign_stock({code!r}) should be {expected}",
+                )
+
+    def test_foreign_english_aliases_returns_canonical_tuple_for_chinese_display_name(self) -> None:
+        """Stock with Chinese display name must resolve to canonical English alias tuple."""
+        cases = (
+            ("AAPL", "苹果", ("Apple Inc.", "Apple")),
+            ("00700", "腾讯控股", ("Tencent Holdings", "Tencent")),
+            ("BABA", "阿里巴巴", ("Alibaba Group Holding Limited", "Alibaba")),
+            ("09988", "阿里巴巴", ("Alibaba Group Holding", "Alibaba")),
+            ("PDD", "拼多多", ("PDD Holdings Inc.", "Pinduoduo")),
+        )
+        for code, name, expected in cases:
+            with self.subTest(stock_code=code, stock_name=name):
+                aliases = SearchService._foreign_english_query_terms(code, name)
+                self.assertEqual(aliases, expected)
+
+    def test_foreign_english_aliases_empty_for_english_display_name(self) -> None:
+        """Stock whose STOCK_NAME_MAP value is already English must not invent aliases."""
+        for code, name in (("AMD", "AMD"), ("META", "Meta"), ("COIN", "Coinbase")):
+            with self.subTest(stock_code=code, stock_name=name):
+                aliases = SearchService._foreign_english_query_terms(code, name)
+                self.assertEqual(aliases, ())
+
+    def test_score_news_relevance_english_alias_for_chinese_display_name(self) -> None:
+        """massif-01 blocker 2: English alias must enable English-news matching."""
+        fresh = datetime.now().date().isoformat()
+        cases = (
+            ("AAPL", "苹果", "Apple reports earnings beat", "Quarterly results surpass estimates."),
+            ("AAPL.US", "苹果", "Apple reports earnings beat", "Quarterly results surpass estimates."),
+            ("00700", "腾讯控股", "Tencent reports profit rise", "Quarterly profit up 12% YoY"),
+            ("00700.HK", "腾讯控股", "Tencent reports profit rise", "Quarterly profit up 12% YoY"),
+            ("BABA", "阿里巴巴", "Alibaba reports earnings beat", "Quarterly revenue up 9% YoY"),
+            ("AMZN", "亚马逊", "Amazon reports earnings beat", "AWS growth re-accelerates"),
+            ("PDD", "拼多多", "Pinduoduo reports quarterly earnings", "Active buyers up 15% QoQ"),
+        )
+        for code, name, title, snippet in cases:
+            with self.subTest(stock_code=code, stock_name=name):
+                scored = SearchService._score_news_relevance(
+                    _result(title, fresh, snippet=snippet),
+                    stock_code=code,
+                    stock_name=name,
+                )
+                self.assertEqual(scored.relevance_category, "direct_company_news")
+                joined_reasons = "；".join(scored.relevance_reasons or [])
+                self.assertIn("英文别名", joined_reasons)
+
+    def test_search_stock_news_query_uses_english_alias_for_chinese_display_name(self) -> None:
+        """massif-01 blocker 1: foreign query path must use canonical English alias, not Chinese name."""
+        service = SearchService(
+            bocha_keys=["dummy_key"],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        captured_query = {}
+
+        def _capture(query, max_results, **kwargs):
+            captured_query["value"] = query
+            return _response([_result("Apple earnings beat", datetime.now().date().isoformat())])
+
+        provider = SimpleNamespace(is_available=True, name="USProvider", search=MagicMock(side_effect=_capture))
+        service._providers = [provider]
+
+        with patch("src.search_service.time.sleep"):
+            service.search_stock_news("AAPL", "苹果", max_results=5)
+
+        q = captured_query.get("value", "")
+        self.assertIn("Apple", q)
+        self.assertNotIn("苹果", q)
+
+    def test_search_comprehensive_intel_query_uses_english_alias_for_chinese_display_name(self) -> None:
+        """search_comprehensive_intel foreign branch must use canonical English alias."""
+        service, mock_search = self._create_service_with_mock_provider(
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        captured_queries: list[str] = []
+
+        def _capture(query, max_results, **kwargs):
+            captured_queries.append(query)
+            return _response([_result("latest_news", datetime.now().date().isoformat())])
+
+        mock_search.side_effect = _capture
+
+        with patch("src.search_service.time.sleep"):
+            service.search_comprehensive_intel(
+                stock_code="AMZN",
+                stock_name="亚马逊",
+                max_searches=3,
+            )
+
+        self.assertTrue(captured_queries, "no queries captured")
+        for q in captured_queries:
+            self.assertIn("Amazon", q)
+            self.assertNotIn("亚马逊", q)
+
+    def test_search_stock_events_query_uses_english_alias_for_chinese_display_name(self) -> None:
+        """search_stock_events foreign branch must use canonical English alias."""
+        service = SearchService(
+            bocha_keys=["dummy_key"],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        captured_query = {}
+
+        def _capture(query, max_results, **kwargs):
+            captured_query["value"] = query
+            return _response([_result("MSFT earnings beat", datetime.now().date().isoformat())])
+
+        provider = SimpleNamespace(is_available=True, name="USProvider", search=MagicMock(side_effect=_capture))
+        service._providers = [provider]
+
+        with patch("src.search_service.time.sleep"):
+            service.search_stock_events("MSFT", "微软")
+
+        q = captured_query.get("value", "")
+        self.assertIn("Microsoft", q)
+        self.assertNotIn("微软", q)
+
+    def test_search_stock_events_reuses_search_cache(self) -> None:
+        service = SearchService(
+            bocha_keys=["dummy_key"],
+            searxng_public_instances_enabled=False,
+        )
+        provider = SimpleNamespace(
+            is_available=True,
+            name="EventProvider",
+            search=MagicMock(
+                return_value=_response(
+                    [_result("贵州茅台年度报告", datetime.now().date().isoformat())]
+                )
+            ),
+        )
+        service._providers = [provider]
+
+        first = service.search_stock_events("600519", "贵州茅台")
+        second = service.search_stock_events("600519", "贵州茅台")
+
+        self.assertIs(second, first)
+        provider.search.assert_called_once()
+
+    def test_stock_english_name_map_is_subset_of_stock_name_map_foreign_keys(self) -> None:
+        """Single source of truth invariant (massif-01 blocker 3):
+        STOCK_ENGLISH_NAME_MAP keys must be a subset of STOCK_NAME_MAP's
+        foreign-ticker keys. This pins the canonical-boundary contract so the
+        two static tables cannot drift.
+        """
+        from src.data.stock_mapping import (
+            STOCK_ENGLISH_NAME_MAP,
+            STOCK_NAME_MAP,
+            canonicalize_foreign_stock_code,
+        )
+
+        stock_name_foreign_keys = {
+            canonicalize_foreign_stock_code(code)
+            for code in STOCK_NAME_MAP
+            if SearchService._is_foreign_stock(code)
+        }
+        english_map_keys = {
+            canonicalize_foreign_stock_code(code)
+            for code in STOCK_ENGLISH_NAME_MAP
+        }
+        self.assertTrue(
+            english_map_keys.issubset(stock_name_foreign_keys),
+            f"STOCK_ENGLISH_NAME_MAP has orphan keys: "
+            f"{sorted(english_map_keys - stock_name_foreign_keys)}",
+        )
+
+    def test_score_news_relevance_english_alias_dedup_prevents_double_count(self) -> None:
+        """massif-01 blocker follow-up: alias expansion dedup prevents
+        double-counting when legal alias and short alias resolve to same term.
+        For AAPL: STOCK_ENGLISH_NAME_MAP['AAPL'] = ('Apple Inc.', 'Apple')
+        _company_identity_terms('Apple Inc.') -> ['Apple Inc.', 'Apple']
+        _company_identity_terms('Apple') -> ['Apple']
+        Without dedup: snippet 'Apple reports earnings beat' would match
+        'Apple' twice (once from each alias path) → 16+16=32 direct_signal
+        With event term +12 = 44 → direct_company_news (incorrect).
+        With dedup: only one 'Apple' term scored → 16 direct_signal
+        With event term +12 = 28 → sector_related_news (correct).
+        """
+        # Setup: generic market title, snippet with only English alias hit
+        item = SearchResult(
+            title="US stocks mixed after Fed comments",
+            snippet="Apple reports earnings beat and revenue grows.",
+            url="",
+            source=""
+        )
+        scored = SearchService._score_news_relevance(
+            item, stock_code="AAPL", stock_name="苹果"
+        )
+        # Should NOT be direct (insufficient signal without title hit)
+        self.assertEqual(scored.relevance_category, "sector_related_news")
+        self.assertLess(scored.relevance_score, 38)
+        # Should have exactly one hit on the alias term
+        reasons = "；".join(scored.relevance_reasons or [])
+        self.assertIn("摘要命中公司英文别名 Apple", reasons)
+        self.assertNotIn("标题命中公司英文别名", reasons)
+
+    def test_search_comprehensive_intel_stock_industry_filters_multi_year_stale_keeps_undated(self) -> None:
+        """Industry intel uses analytical window: drops >180d stale items, keeps undated."""
+        today = datetime.now().date()
+        fresh = today.isoformat()
+        recent_analytical = (today - timedelta(days=30)).isoformat()
+        multi_year_stale = (today - timedelta(days=400)).isoformat()
+        service, mock_search = self._create_service_with_mock_provider(
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        mock_search.side_effect = [
+            _response([_result("latest_news", fresh)]),
+            _response([_result("market_analysis", None)]),
+            _response([_result("risk_check", fresh)]),
+            _response([_result("announcements", fresh)]),
+            _response([_result("earnings", None)]),
+            _response([
+                _result("stale_industry", multi_year_stale),
+                _result("undated_industry", None),
+                _result("recent_industry", recent_analytical),
+                _result("fresh_industry", fresh),
+            ]),
+        ]
+
+        with patch("src.search_service.time.sleep"):
+            intel = service.search_comprehensive_intel(
+                stock_code="600519",
+                stock_name="贵州茅台",
+                max_searches=6,
+            )
+
+        self.assertEqual(
+            [item.title for item in intel["industry"].results],
+            ["undated_industry", "recent_industry", "fresh_industry"],
+        )
+        formatted = service.format_intel_report({"industry": intel["industry"]}, "贵州茅台")
+        self.assertIn("[日期未知·勿作短期催化]", formatted)
+
+    def test_search_comprehensive_intel_etf_industry_preserves_undated_holdings(self) -> None:
+        """Index ETF industry allocation queries keep undated items for tolerance."""
+        fresh = datetime.now().date().isoformat()
+        service, mock_search = self._create_service_with_mock_provider(
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        mock_search.side_effect = [
+            _response([_result("latest_news", fresh)]),
+            _response([_result("market_analysis", None)]),
+            _response([_result("risk_check", None)]),
+            _response([_result("announcements", fresh)]),
+            _response([_result("earnings", None)]),
+            _response([
+                _result("沪深300ETF 行业配置权重", None),
+                _result("沪深300ETF 行业配置权重！", None),
+                _result("沪深300ETF 前十大重仓行业", fresh),
+            ]),
+        ]
+
+        with patch("src.search_service.time.sleep"):
+            intel = service.search_comprehensive_intel(
+                stock_code="510300",
+                stock_name="沪深300ETF",
+                max_searches=6,
+            )
+
+        self.assertEqual(
+            [item.title for item in intel["industry"].results],
+            ["沪深300ETF 行业配置权重", "沪深300ETF 前十大重仓行业"],
+        )
+
+    def test_title_dedup_and_format_intel_report_age_labels(self) -> None:
+        """Duplicate titles collapse and formatted intel marks age or unknown-date guard."""
+        today = datetime.now().date()
+        two_days_ago = (today - timedelta(days=2)).isoformat()
+        service, _ = self._create_service_with_mock_provider(
+            news_max_age_days=7,
+            news_strategy_profile="medium",
+        )
+        filtered = service._filter_news_response(
+            _response([
+                _result("贵州茅台 分红预案!", today.isoformat()),
+                _result("贵州茅台分红预案", today.isoformat()),
+                _result("贵州茅台 产能扩建", two_days_ago),
+            ]),
+            search_days=7,
+            max_results=5,
+            log_scope="dedup_test",
+        )
+        self.assertEqual(
+            [item.title for item in filtered.results],
+            ["贵州茅台 分红预案!", "贵州茅台 产能扩建"],
+        )
+
+        normalized = service._normalize_and_limit_response(
+            _response([
+                _result("Same Title", today.isoformat()),
+                _result("same-title!", today.isoformat()),
+                _result("Second Story", None),
+            ]),
+            max_results=2,
+        )
+        self.assertEqual(
+            [item.title for item in normalized.results],
+            ["Same Title", "Second Story"],
+        )
+
+        formatted = service.format_intel_report(
+            {
+                "latest_news": filtered,
+                "market_analysis": normalized,
+            },
+            "贵州茅台",
+        )
+        self.assertIn(f"[{today.isoformat()} · 今日]", formatted)
+        self.assertIn(f"[{two_days_ago} · 2天前]", formatted)
+        self.assertIn("[日期未知·勿作短期催化]", formatted)
+
+        tomorrow = (today + timedelta(days=1)).isoformat()
+        in_three_days = (today + timedelta(days=3)).isoformat()
+        future_resp = _response([
+            _result("明日公告", tomorrow),
+            _result("三天后公告", in_three_days),
+            _result("不可解析日期报道", "N/A"),
+            _result("超出日期范围的报道", "999999999999 days ago"),
+        ])
+        future_formatted = service.format_intel_report({"latest_news": future_resp}, "贵州茅台")
+        self.assertIn(f"[{tomorrow} · 明日]", future_formatted)
+        self.assertNotIn(f"[{tomorrow} · 今日]", future_formatted)
+        self.assertIn(f"[{in_three_days} · 3天后]", future_formatted)
+        self.assertIn("[N/A · 日期未知·勿作短期催化]", future_formatted)
+        self.assertIn("[999999999999 days ago · 日期未知·勿作短期催化]", future_formatted)
+
+    def test_title_dedup_keeps_direction_and_later_official_copy(self) -> None:
+        """Dedup must not merge signed figures or hide a later official page."""
+        service, _ = self._create_service_with_mock_provider()
+        self.assertNotEqual(
+            service._dedup_title_key("贵州茅台 Q3净利同比+5%"),
+            service._dedup_title_key("贵州茅台 Q3净利同比-5%"),
+        )
+
+        today = datetime.now().date().isoformat()
+        response = service._filter_news_response(
+            _response([
+                _result(
+                    "贵州茅台关于回购股份的公告",
+                    today,
+                    snippet="官方版 安卓版 立即下载 52MB",
+                    url="https://example.com/download/app",
+                ),
+                _result(
+                    "贵州茅台关于回购股份的公告！",
+                    today,
+                    snippet="上交所正式公告",
+                    url="https://www.sse.com.cn/disclosure/announcement",
+                ),
+            ]),
+            search_days=7,
+            max_results=1,
+            log_scope="official_copy_after_duplicate",
+        )
+        self.assertEqual(
+            response.results[0].url,
+            "https://www.sse.com.cn/disclosure/announcement",
+        )
+
+    def test_title_dedup_preserves_unicode_direction_and_dated_evidence(self) -> None:
+        service, _ = self._create_service_with_mock_provider()
+        self.assertNotEqual(
+            service._dedup_title_key("贵州茅台净利同比5%"),
+            service._dedup_title_key("贵州茅台净利同比−5%"),
+        )
+
+        today = datetime.now().date()
+        response = service._deduplicate_news_response(
+            _response([
+                _result("白酒行业周报", (today - timedelta(days=7)).isoformat()),
+                _result("白酒行业周报！", today.isoformat()),
+                _result(
+                    "白酒行业周报",
+                    None,
+                    source="上交所",
+                    url="https://www.sse.com.cn/disclosure/announcement",
+                ),
+            ]),
+            max_results=5,
+        )
+        self.assertEqual(
+            [item.published_date for item in response.results],
+            [(today - timedelta(days=7)).isoformat(), today.isoformat()],
+        )
+
+    def test_industry_admits_relevant_copies_before_title_dedup(self) -> None:
+        today = datetime.now().date().isoformat()
+        news = _response([
+            _result("白酒销量观察", None, snippet="贵州茅台销量继续增长", url="https://example.com/sales"),
+            _result("白酒销量观察", today, snippet="今天天气晴朗", url="https://example.com/weather"),
+            _result("贵州茅台产品销售公告", today),
+        ])
+        service, mock_search = self._create_service_with_mock_provider(response=news)
+        with patch("src.search_service.time.sleep"):
+            industry = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=6)["industry"]
+
+        self.assertIn("https://example.com/sales", [item.url for item in industry.results])
+        self.assertNotIn("https://example.com/weather", [item.url for item in industry.results])
+        self.assertEqual(mock_search.call_args.kwargs["days"], service.ANALYTICAL_INTEL_LOOKBACK_DAYS)
+
+    def test_stock_news_admits_related_copy_before_merging_same_day_titles(self) -> None:
+        today = datetime.now().date().isoformat()
+        service, _ = self._create_service_with_mock_provider(response=_response([
+            _result("销量观察", today, snippet="今天天气晴朗", url="https://example.com/weather"),
+            _result("销量观察", today, snippet="贵州茅台 600519 销量增长", url="https://example.com/sales"),
+        ]))
+
+        response = service.search_stock_news("600519", "贵州茅台")
+
+        self.assertEqual([item.url for item in response.results], ["https://example.com/sales"])
+
+    def test_generic_notice_matches_issuer_before_preferring_official_source(self) -> None:
+        title = "关于股票交易异常波动的公告"
+        today = datetime.now().date().isoformat()
+        media_url = "https://example.invalid/news"
+        official_url = "https://www.cninfo.com.cn/announcement"
+        for snippet, expected in (
+            ("万科Ａ 000002 发布公告。", media_url),
+            ("证券代码：000002。对比标的贵州茅台 600519。", media_url),
+            ("交易波动提示。", media_url),
+            ("证券代码：600519，贵州茅台。", official_url),
+            ("证券代码：６００５１９。", official_url),
+        ):
+            with self.subTest(snippet=snippet):
+                service, _ = self._create_service_with_mock_provider(response=_response([
+                    _result(title, today, snippet="贵州茅台 600519 发布公告。", url=media_url),
+                    _result(title, today, snippet=snippet, url=official_url),
+                ]))
+                news = service.search_stock_news("600519", "贵州茅台")
+                with patch("src.search_service.time.sleep"):
+                    intel = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=4)
+
+                self.assertEqual([item.url for item in news.results], [expected])
+                self.assertEqual([item.url for item in intel["announcements"].results], [expected])
+
+        service, _ = self._create_service_with_mock_provider(response=_response([
+            _result(title, today, snippet="万科Ａ发布公告。", url=official_url),
+            _result(title, today, snippet="股票代码：000002。与贵州茅台对比。", url=media_url),
+        ]))
+        self.assertEqual(service.search_stock_news("600519", "贵州茅台").results, [])
+
+    def test_industry_keeps_all_dated_editions_when_intermediate_copies_repeat(self) -> None:
+        today = datetime.now().date()
+        dates = [(today - timedelta(days=days)).isoformat() for days in (90, 30, 0)]
+        news = _response([
+            _result("贵州茅台白酒行业周报", dates[edition], url=f"https://example.com/report/{index}")
+            for index, edition in enumerate([0, *([1] * 12), 2])
+        ])
+        service, _ = self._create_service_with_mock_provider(response=news)
+        with patch("src.search_service.time.sleep"):
+            industry = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=6)["industry"]
+
+        self.assertEqual([item.published_date for item in industry.results], dates)
+
+    def test_comprehensive_intel_keeps_spaced_unicode_minus(self) -> None:
+        titles = ["贵州茅台 Q3净利同比5%", "贵州茅台 Q3净利同比− 5%", "贵州茅台 Q3净利同比−5%"]
+        today = datetime.now().date().isoformat()
+        news = _response([_result(title, today) for title in titles])
+        service, _ = self._create_service_with_mock_provider(response=news)
+        with patch("src.search_service.time.sleep"):
+            industry = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=6)["industry"]
+
+        self.assertEqual([item.title for item in industry.results], titles[:2])
+
+    def test_comprehensive_intel_logs_english_dimensions_while_preserving_report_labels(self) -> None:
+        today = datetime.now().date().isoformat()
+        news = _response([_result("Apple AAPL latest news", today, snippet="Apple AAPL earnings outlook")])
+        service, _ = self._create_service_with_mock_provider(response=news)
+
+        with (
+            self.assertLogs("src.search_service", level="INFO") as captured,
+            patch("src.search_service.time.sleep"),
+        ):
+            intel = service.search_comprehensive_intel("AAPL", "Apple", max_searches=2)
+
+        intel_messages = [
+            record.getMessage()
+            for record in captured.records
+            if "[IntelSearch]" in record.getMessage()
+        ]
+        self.assertTrue(any("latest news" in msg for msg in intel_messages))
+        self.assertTrue(any("analyst research" in msg for msg in intel_messages))
+        for msg in intel_messages:
+            self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in [IntelSearch] log: {msg}")
+
+        formatted = service.format_intel_report(intel, "Apple")
+        self.assertIn("📰 最新消息", formatted)
+        self.assertIn("📈 机构分析", formatted)
+
+    def test_bocha_error_paths_log_english_while_preserving_error_message(self) -> None:
+        provider = BochaSearchProvider(["dummy_key"])
+
+        http_403_response = SimpleNamespace(
+            status_code=403,
+            headers={"content-type": "application/json"},
+            text='{"message": "quota exceeded"}',
+            json=lambda: {"message": "quota exceeded"},
+        )
+        with (
+            patch("src.search_service._post_with_retry", return_value=http_403_response),
+            self.assertLogs("src.search_service", level="WARNING") as cap_403,
+        ):
+            resp_403 = provider.search("Apple AAPL news", max_results=3, days=3)
+
+        self.assertFalse(resp_403.success)
+        self.assertEqual(provider_failure_reason(resp_403.error_message), "额度已用尽")
+        for msg in (record.getMessage() for record in cap_403.records):
+            self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in Bocha 403 log: {msg}")
+        self.assertTrue(any("HTTP 403" in r.getMessage() for r in cap_403.records))
+
+        bad_json_response = SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            text="not-json",
+            json=MagicMock(side_effect=ValueError("Expecting value")),
+        )
+        with (
+            patch("src.search_service._post_with_retry", return_value=bad_json_response),
+            self.assertLogs("src.search_service", level="ERROR") as cap_json,
+        ):
+            resp_json = provider.search("Apple AAPL news", max_results=3, days=3)
+
+        self.assertFalse(resp_json.success)
+        self.assertTrue(resp_json.error_message.startswith("响应JSON解析失败:"))
+        for msg in (record.getMessage() for record in cap_json.records):
+            self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in Bocha JSON log: {msg}")
+        self.assertTrue(any("Response JSON parse failed" in r.getMessage() for r in cap_json.records))
+
+    def test_rank_news_response_logs_english_reasons_while_preserving_chinese_payload(self):
+        response = SearchResponse(
+            query="AAPL news",
+            provider="Tavily",
+            success=True,
+            results=[
+                SearchResult(
+                    title="AAPL reports earnings beat",
+                    snippet="Apple posted strong quarterly results.",
+                    url="https://example.com/aapl-earnings",
+                    source="reuters.com",
+                )
+            ],
+        )
+        with self.assertLogs("src.search_service", level="INFO") as captured:
+            ranked = SearchService._rank_news_response(
+                response,
+                stock_code="AAPL",
+                stock_name="苹果",
+                prefer_chinese=False,
+                max_results=5,
+                log_scope="AAPL",
+            )
+
+        self.assertEqual(len(ranked.results), 1)
+        self.assertIn("标题命中股票代码 AAPL", ranked.results[0].relevance_reasons or [])
+        log_messages = [record.getMessage() for record in captured.records]
+        self.assertTrue(any("[NewsRelevance]" in m for m in log_messages))
+        for msg in log_messages:
+            self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in NewsRelevance log: {msg}")
 
 
 if __name__ == "__main__":

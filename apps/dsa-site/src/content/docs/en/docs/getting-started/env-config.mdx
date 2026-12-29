@@ -1,0 +1,33 @@
+---
+title: "Minimal Environment Configuration"
+description: "You only need STOCK_LIST and one AI provider key to run DSA; add data and notification tokens incrementally."
+---
+
+DSA is designed to run out of the box with free market data providers (`AkShare`, `Baostock`, `YFinance`). You only need two essentials to generate your first analysis.
+
+## 1. Required Core
+
+| Variable | Description | Example |
+| --- | --- | --- |
+| `STOCK_LIST` | Comma-separated symbols across A-share, HK, US, JP, KR, TW, AU (ASX) | `600519,hk00700,AAPL,7203.T,005930.KS,2330.TW,BHP.AX` |
+| **One AI API Key** | Gemini, Anthropic, OpenAI-compatible, DeepSeek, or local Ollama | `GEMINI_API_KEY=...` or `OPENAI_API_KEY=...` |
+
+:::tip[Native Multi-Protocol Transport & Relay Model IDs]
+DSA's **native HTTPX transport** supports `openai_chat`, `openai_responses`, `anthropic` and `gemini`, plus Azure, Cohere, Vertex AI and Amazon Bedrock. It runs without the `litellm` SDK. Existing `LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS` and `LITELLM_CONFIG` YAML entries targeting supported protocols continue working without migration.
+
+- **Amazon Bedrock** — For direct Runtime or Mantle access, set `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK`. Install `botocore>=1.39` for IAM or streamed InvokeModel and Converse calls. To use IAM SigV4, omit the API key and set `BEDROCK_USE_AWS_CREDENTIALS=true`.
+- **Amazon SageMaker** — Direct `sagemaker/` requests return `unsupported_provider_requires_gateway`. Use an OpenAI-compatible gateway via `LLM_CHANNELS=custom`.
+- **Official DeepSeek API**: set `DEEPSEEK_API_KEY=...` to use `deepseek/deepseek-flash` by default (prefer `deepseek-flash`; legacy alias `deepseek/deepseek-v4-flash` is retained temporarily for compatibility—see the [DeepSeek API changelog](https://api-docs.deepseek.com/updates/)). To switch to Pro or configure multiple models, use channel mode (`LLM_CHANNELS=deepseek`, `LLM_DEEPSEEK_API_KEY=...`, and `LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro`) or set `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro` explicitly.
+- **OpenAI-Compatible Relays & Gateways**: set `OPENAI_BASE_URL` (usually ending with `/v1`), `OPENAI_API_KEY`, and `OPENAI_MODEL` using the raw upstream model ID directly — **no `openai/` prefix required**, even when the ID contains `/` (for example `OPENAI_MODEL=Qwen/Qwen3-32B` on SiliconFlow or `OPENAI_MODEL=anthropic/claude-sonnet-4-5` on OpenRouter; only IDs that literally start with `openai/` such as `openai/gpt-4o` need `openai/openai/gpt-4o`, and legacy `LITELLM_MODEL=openai/Qwen/Qwen3-32B` configs remain supported).
+
+See the [LLM Configuration Guide](/en/docs/configuration/llm-guide/), [Native HTTPX Transport](/en/docs/configuration/llm-native-transport/), and [LLM Providers Reference](/en/docs/configuration/llm-providers/) for multi-model routing details.
+:::
+
+## 2. Recommended Enhancements
+
+- **News Search**: `SERPAPI_API_KEYS`, `TAVILY_API_KEYS`, or `BRAVE_API_KEYS` to enrich earnings and catalyst context.
+- **Market Data Stability**: `TICKPLUS_API_KEY` / `TUSHARE_TOKEN` (A-shares), or `LONGBRIDGE_*` (HK/US).
+- **Notifications**: `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`, `DISCORD_WEBHOOK_URL`, `FEISHU_WEBHOOK_URL`, `WECHAT_WEBHOOK_URL`, or SMTP `EMAIL_SENDER` + `EMAIL_PASSWORD`.
+- **Report Language**: `REPORT_LANGUAGE` (`zh` default / `en` / `ko`) sets the default output language for reports and Agent Chat (Web UI language is toggled independently in-app).
+
+See [Notification Channels & Routing](/en/docs/configuration/notifications/) and the [Complete Configuration Guide](/en/docs/reference/full-guide/) for full variable coverage.

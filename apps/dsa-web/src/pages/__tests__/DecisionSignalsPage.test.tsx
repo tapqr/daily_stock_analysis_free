@@ -198,6 +198,48 @@ const outcomeStats: DecisionSignalOutcomeStatsResponse = {
   avgStockReturnPct: 2.5,
   unableReasons: { missing_anchor_price: 1 },
   breakdowns: {},
+  profileCalibration: {
+    minimumCompletedSampleSize: 30,
+    breakdowns: {
+      decisionProfile: [
+        {
+          dimensions: { decisionProfile: 'balanced' },
+          total: 2,
+          completed: 2,
+          unable: 0,
+          hit: 1,
+          miss: 1,
+          neutral: 0,
+          sampleSufficient: false,
+          hitRatePct: null,
+          avgStockReturnPct: null,
+          missRatePct: null,
+          unableRatePct: null,
+          maxAdverseExcursionPct: null,
+        },
+        {
+          dimensions: { decisionProfile: 'unknown' },
+          total: 1,
+          completed: 0,
+          unable: 1,
+          hit: 0,
+          miss: 0,
+          neutral: 0,
+          sampleSufficient: false,
+          hitRatePct: null,
+          avgStockReturnPct: null,
+          missRatePct: null,
+          unableRatePct: null,
+          maxAdverseExcursionPct: null,
+        },
+      ],
+      decisionProfileAction: [],
+      decisionProfileHorizon: [],
+      decisionProfileMarketPhase: [],
+      decisionProfileDataQualityLevel: [],
+      profileSource: [],
+    },
+  },
 };
 
 const outcomeList: DecisionSignalOutcomeListResponse = {
@@ -403,6 +445,21 @@ describe('DecisionSignalsPage', () => {
     expect(screen.getByText('放量下跌风险')).toBeInTheDocument();
     expect(screen.getByText(formattedCreatedAt)).toBeInTheDocument();
     expect(screen.getByText('当前统计为全局已复盘 outcome 口径，不等于当前可见信号数量，也不随当前股票过滤。')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '决策风格历史表现' })).toBeInTheDocument();
+    expect(decisionSignalsApi.getOutcomeStats).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the existing stats card usable when the backend omits profile calibration', async () => {
+    vi.mocked(decisionSignalsApi.getOutcomeStats).mockResolvedValueOnce({
+      ...outcomeStats,
+      profileCalibration: undefined,
+    });
+
+    renderPage();
+
+    expect(await screen.findByText('信号表现统计')).toBeInTheDocument();
+    expect(await screen.findByText('50%')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '决策风格历史表现' })).not.toBeInTheDocument();
   });
 
   it('shows a zero-sample outcome stats state instead of misleading zero metrics', async () => {
@@ -473,8 +530,8 @@ describe('DecisionSignalsPage', () => {
     expect(within(screen.getByLabelText('Phase')).getByRole('option', { name: 'Closing auction' })).toHaveValue('closing_auction');
     expect(within(screen.getByLabelText('Source')).getByRole('option', { name: 'Market review' })).toHaveValue('market_review');
     expect(screen.getByLabelText('Source report ID')).toBeInTheDocument();
+    expect(await screen.findByText('Horizon')).toBeInTheDocument();
     expect(screen.getAllByText('Japan').length).toBeGreaterThan(1);
-    expect(screen.getByText('Horizon')).toBeInTheDocument();
     expect(screen.getByText('10 days')).toBeInTheDocument();
     expect(screen.getByText('Plan quality: Partial')).toBeInTheDocument();
     expect(screen.getByText('Phase: Closing auction')).toBeInTheDocument();
@@ -697,6 +754,7 @@ describe('DecisionSignalsPage', () => {
   });
 
   it('reports an expired signal refresh separately and refreshes active views', async () => {
+    const recentCreatedAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     const refreshedItem = makeSignal({
       id: 90,
       decisionProfile: 'balanced',
@@ -704,6 +762,8 @@ describe('DecisionSignalsPage', () => {
       triggerSource: 'api',
       action: 'buy',
       status: 'active',
+      createdAt: recentCreatedAt,
+      updatedAt: recentCreatedAt,
       metadata: {
         decision_profile: 'balanced',
         profile_source: 'user_selected',
@@ -931,7 +991,7 @@ describe('DecisionSignalsPage', () => {
 
     renderPage();
     await screen.findByText('决策风格重评估预览');
-    fireEvent.click(screen.getByRole('button', { name: '查看 贵州茅台 AI 建议详情' }));
+    fireEvent.click(await screen.findByRole('button', { name: '查看 贵州茅台 AI 建议详情' }));
 
     await waitFor(() => {
       expect(screen.getAllByText('该信号不支持重评估').length).toBeGreaterThan(0);
@@ -1791,7 +1851,7 @@ describe('DecisionSignalsPage', () => {
         pageSize: 20,
       }));
     });
-    expect(screen.getByText('共 20 条信号')).toBeInTheDocument();
+    expect(await screen.findByText('共 20 条信号')).toBeInTheDocument();
     expect(screen.queryByText('暂无决策信号')).not.toBeInTheDocument();
   });
 

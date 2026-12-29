@@ -15,6 +15,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_VERSION,
     action_for_score,
+    extract_decision_guardrail_reason,
     score_action_conflicts_without_guardrail,
     score_band_metadata,
 )
@@ -50,8 +51,14 @@ def build_decision_signal_payload_from_report(
     query_source: str,
     report_type: str,
     profile_source: ProfileSource,
+    market_override: Optional[str] = None,
 ) -> Dict[str, Any] | None:
-    """Build a DecisionSignal payload from a completed stock analysis report."""
+    """Build a DecisionSignal payload from a completed stock analysis report.
+
+    ``market_override`` lets callers supply a target-derived market (e.g.
+    ``cn`` for index targets whose canonical code would otherwise resolve to
+    ``None`` via ``get_market_for_stock``).
+    """
 
     if result is None or not getattr(result, "success", True):
         return None
@@ -66,21 +73,13 @@ def build_decision_signal_payload_from_report(
     )
     raw_action = _raw_action_from_report(result)
     guardrail_reason = _extract_guardrail_reason(result, dashboard, score=score, raw_action=raw_action)
-    action_fields = build_action_fields(
-        operation_advice=getattr(result, "operation_advice", None),
-        explicit_action=getattr(result, "action", None),
-        report_type=report_type,
-        report_language=getattr(result, "report_language", None),
-        sentiment_score=score,
-        guardrail_reason=guardrail_reason,
-        align_with_score=True,
-    )
+    action_fields = resolve_decision_signal_action_fields(result, report_type=report_type)
     action = action_fields.get("action")
     if not action:
         return None
 
     raw_code = str(getattr(result, "code", "") or "").strip()
-    market = get_market_for_stock(normalize_stock_code(raw_code))
+    market = market_override or get_market_for_stock(normalize_stock_code(raw_code))
     if not market:
         logger.warning("Skip decision signal extraction: unrecognized market stock_code=%s", raw_code)
         return None
@@ -176,6 +175,36 @@ def build_decision_signal_payload_from_report(
     return {key: value for key, value in payload.items() if value not in (None, "", [], {})}
 
 
+def resolve_decision_signal_action_fields(
+    result: AnalysisResult,
+    *,
+    report_type: str,
+) -> Dict[str, Optional[str]]:
+    """Resolve the canonical public action shared by reports and DecisionSignal."""
+    dashboard = _as_mapping(getattr(result, "dashboard", None))
+    score_calibration = _as_mapping(dashboard.get("decision_score_calibration"))
+    score = _effective_signal_score(
+        _score_from_result(getattr(result, "sentiment_score", None)),
+        score_calibration,
+    )
+    raw_action = _raw_action_from_report(result)
+    guardrail_reason = _extract_guardrail_reason(
+        result,
+        dashboard,
+        score=score,
+        raw_action=raw_action,
+    )
+    return build_action_fields(
+        operation_advice=getattr(result, "operation_advice", None),
+        explicit_action=getattr(result, "action", None),
+        report_type=report_type,
+        report_language=getattr(result, "report_language", None),
+        sentiment_score=score,
+        guardrail_reason=guardrail_reason,
+        align_with_score=True,
+    )
+
+
 def extract_and_persist_from_analysis_result(
     result: AnalysisResult,
     *,
@@ -187,6 +216,7 @@ def extract_and_persist_from_analysis_result(
     report_type: str,
     profile_source: ProfileSource,
     service: Optional[DecisionSignalService] = None,
+    market_override: Optional[str] = None,
 ) -> Dict[str, Any] | None:
     """Best-effort extract and persist a DecisionSignal from an analysis result."""
 
@@ -200,6 +230,7 @@ def extract_and_persist_from_analysis_result(
             query_source=query_source,
             report_type=report_type,
             profile_source=profile_source,
+            market_override=market_override,
         )
         if payload is None:
             return None
@@ -253,10 +284,15 @@ def _first_text(*values: Any) -> Optional[str]:
 
 
 def _score_from_result(value: Any) -> Optional[int]:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
     return score if 0 <= score <= 100 else None
 
 
@@ -301,11 +337,14 @@ def _extract_guardrail_reason(
     score: Optional[int],
     raw_action: Optional[str],
 ) -> Optional[str]:
-    score_calibration = _as_mapping(dashboard.get("decision_score_calibration"))
-    reason = _first_text(
-        score_calibration.get("guardrail_reason"),
-        _as_mapping(dashboard.get("decision_stability")).get("reason"),
-        getattr(result, "guardrail_reason", None),
+    reason = extract_decision_guardrail_reason(
+        {
+            "guardrail_reason": getattr(result, "guardrail_reason", None),
+            "downgrade_reason": getattr(result, "downgrade_reason", None),
+            "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+            "dashboard": dashboard,
+            "metadata": getattr(result, "metadata", None),
+        }
     )
     if reason:
         return reason
@@ -431,14 +470,25 @@ def _extract_holding_state(portfolio_context: Optional[Mapping[str, Any]]) -> st
 
 
 def _risk_summary(result: AnalysisResult, dashboard: Mapping[str, Any]) -> Optional[Any]:
-    risks = []
-    risk_warning = getattr(result, "risk_warning", None)
-    if risk_warning:
-        risks.append(str(risk_warning))
+    def risk_key(text: str) -> str:
+        return text.strip().rstrip("。.!！").rstrip()
+
+    risks: list[str] = []
+    seen: set[str] = set()
+    items = [getattr(result, "risk_warning", None)]
     intelligence = _as_mapping(dashboard.get("intelligence"))
     risk_alerts = intelligence.get("risk_alerts")
     if isinstance(risk_alerts, list):
-        risks.extend(str(item) for item in risk_alerts if str(item or "").strip())
+        items.extend(risk_alerts)
+    for item in items:
+        text = str(item or "").strip()
+        if not text or risk_key(text) in seen:
+            continue
+        risks.append(text)
+        seen.add(risk_key(text))
+        # Skip exact copies of separately listed clauses, such as the price
+        # sanity alert prepended to risk_warning with a semicolon.
+        seen.update(risk_key(clause) for clause in text.replace("；", ";").split(";"))
     return risks[:5] or None
 
 

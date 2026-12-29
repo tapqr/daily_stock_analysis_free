@@ -6,15 +6,24 @@ Normalizes function-calling / tool-use across all providers into a unified
 interface consumed by the AgentExecutor, via LiteLLM.
 """
 
+import copy
 import json
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-import litellm
-from litellm import Router
+from src.llm.transport import (
+    NativeConfigError,
+    can_register_model,
+    create_router,
+    dispatch_completion,
+    get_model_cost,
+    register_model,
+    resolve_exception_types,
+)
 
 from src.config import (
     extra_litellm_params,
@@ -35,6 +44,7 @@ from src.agent.provider_trace import (
     trace_model_matches,
 )
 from src.llm.errors import call_litellm_with_param_recovery
+from src.core.stock_execution_context import raise_if_stock_cancelled
 from src.llm.backend_registry import (
     AUTO_AGENT_BACKEND_ID,
     GENERATION_ONLY_BACKEND_IDS,
@@ -42,7 +52,12 @@ from src.llm.backend_registry import (
     resolve_agent_generation_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
-from src.llm.generation_params import apply_litellm_generation_params, resolve_litellm_wire_model
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_anthropic_max_tokens_for_route,
+    resolve_litellm_wire_model,
+)
+from src.llm.native_resolve import resolve_target_wire_protocols
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -52,19 +67,12 @@ from src.llm.provider_cache import (
 )
 
 logger = logging.getLogger(__name__)
+Router = create_router
 
 
-def _resolve_litellm_exception(name: str) -> type[BaseException]:
-    """Return a catchable LiteLLM exception class even in stubbed test environments."""
-    exc = getattr(litellm, name, None)
-    if isinstance(exc, type) and issubclass(exc, BaseException):
-        return exc
-
-    class _FallbackLiteLLMError(Exception):
-        pass
-
-    _FallbackLiteLLMError.__name__ = f"Fallback{name}"
-    return _FallbackLiteLLMError
+def _resolve_litellm_exception(name: str) -> Tuple[type[BaseException], ...]:
+    """Return catchable native exception classes for the given error name."""
+    return resolve_exception_types(name)
 
 
 # ============================================================
@@ -90,8 +98,9 @@ class LLMResponse:
     provider_blocks: List[Dict[str, Any]] = field(default_factory=list)  # Opaque provider content blocks (e.g. Claude thinking/redacted_thinking)
     usage: Dict[str, Any] = field(default_factory=dict)       # token usage info
     provider: str = ""                     # which provider handled this call
-    model: str = ""                        # full model name used (e.g. gemini/gemini-2.0-flash), for report meta
+    model: str = ""                        # full model name used (e.g. gemini/gemini-4-hydrogen), for report meta
     raw: Any = None                        # raw provider response for debugging
+    finish_reason: Optional[str] = None    # normalized stop/finish reason (e.g. "stop", "tool_calls", "length")
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -102,9 +111,19 @@ _OPT_IN_THINKING_MODELS: Dict[str, dict] = {
     "deepseek-chat": {"thinking": {"type": "enabled"}},
 }
 
+# Reasoning models whose hidden reasoning can exhaust the whole completion
+# budget and return HTTP 200 with empty ``content``. Capping the effort keeps
+# the final answer inside ``max_tokens``.
+_REASONING_EFFORT_LOW_MODELS: Dict[str, dict] = {
+    "minimax-m3.1-flash": {"reasoning_effort": "low"},
+}
+
 # Custom model pricing for models not in LiteLLM's built-in price list.
-# Official MiniMax pricing: https://platform.minimax.io/docs/guides/pricing-paygo
-# - MiniMax-M3: $0.6/M input tokens, $2.4/M output tokens for prompts <=512K input
+# Official global USD pricing: https://platform.minimax.io/docs/pricing/overview
+# - MiniMax-M4: $0.80/M input, $3.10/M output, $0.05/M cache reads (1M context, 262K max output).
+# - MiniMax-M4-Highspeed: $1.60/M input, $6.20/M output, $0.10/M cache reads (1M context, 262K max output).
+# - MiniMax-M3.1-Flash: $0.15/M input, $0.60/M output, $0.015/M cache reads.
+# - MiniMax-M3: $0.3/M input tokens, $1.2/M output tokens for prompts <=512K input
 #   tokens. Officially supports up to 1M input tokens with a separate higher
 #   price tier for the >512K bucket; we conservatively register only the
 #   <=512K bucket here because the cost tracker carries a single per-token
@@ -116,6 +135,39 @@ _OPT_IN_THINKING_MODELS: Dict[str, dict] = {
 #   accurate cost. Still listed as a Legacy Model on the official pricing
 #   page; remove only after we have user-facing migration guidance.
 _CUSTOM_MODEL_PRICING: Dict[str, dict] = {
+    "MiniMax-M4": {
+        "supports_function_calling": True,
+        "supports_vision": True,
+        "supports_audio_input": False,
+        "supports_audio_output": False,
+        "context_window": 1000000,
+        "max_tokens": 262144,
+        "input_cost_per_token": 0.0000008,
+        "output_cost_per_token": 0.0000031,
+        "cache_read_input_token_cost": 0.00000005,
+    },
+    "MiniMax-M4-Highspeed": {
+        "supports_function_calling": True,
+        "supports_vision": True,
+        "supports_audio_input": False,
+        "supports_audio_output": False,
+        "context_window": 1000000,
+        "max_tokens": 262144,
+        "input_cost_per_token": 0.0000016,
+        "output_cost_per_token": 0.0000062,
+        "cache_read_input_token_cost": 0.0000001,
+    },
+    "MiniMax-M3.1-Flash": {
+        "supports_function_calling": True,
+        "supports_vision": True,
+        "supports_audio_input": False,
+        "supports_audio_output": False,
+        "context_window": 1000000,
+        "max_tokens": 524288,
+        "input_cost_per_token": 0.00000015,
+        "output_cost_per_token": 0.0000006,
+        "cache_read_input_token_cost": 0.000000015,
+    },
     "MiniMax-M3": {
         "supports_function_calling": True,
         "supports_vision": True,
@@ -126,8 +178,9 @@ _CUSTOM_MODEL_PRICING: Dict[str, dict] = {
         # changes above 512K; see comment block above.
         "context_window": 512000,
         "max_tokens": 128000,
-        "input_cost_per_token": 0.0000006,   # $0.6 / 1M tokens (<=512K input bucket)
-        "output_cost_per_token": 0.0000024,   # $2.4 / 1M tokens (<=512K input bucket)
+        "input_cost_per_token": 0.0000003,   # $0.3 / 1M tokens (<=512K input bucket)
+        "output_cost_per_token": 0.0000012,   # $1.2 / 1M tokens (<=512K input bucket)
+        "cache_read_input_token_cost": 0.00000006,
     },
     "MiniMax-M2.7": {
         "supports_function_calling": True,
@@ -195,7 +248,23 @@ def _object_to_dict(value: Any) -> Dict[str, Any]:
         except Exception:
             pass
     result: Dict[str, Any] = {}
-    for key in ("type", "text", "content", "thinking", "signature", "data"):
+    for key in (
+        "type",
+        "text",
+        "content",
+        "thinking",
+        "signature",
+        "data",
+        "thought",
+        "thoughtSignature",
+        "thought_signature",
+        "functionCall",
+        "encrypted_content",
+        "summary",
+        "id",
+        "name",
+        "input",
+    ):
         if hasattr(value, key):
             result[key] = getattr(value, key)
     return result
@@ -217,7 +286,11 @@ def _extract_provider_blocks(choice: Any) -> Tuple[List[Dict[str, Any]], Optiona
     for owner in (message, choice):
         if owner is None:
             continue
+        has_provider_blocks = isinstance(getattr(owner, "provider_blocks", None), list)
         for attr in ("content", "content_blocks", "provider_blocks", "thinking_blocks"):
+            if attr == "thinking_blocks" and has_provider_blocks:
+                # Avoid duplicating thinking blocks already preserved in ordered provider_blocks.
+                continue
             value = getattr(owner, attr, None)
             if isinstance(value, list):
                 block_sources.append(value)
@@ -289,11 +362,77 @@ def get_thinking_extra_body(model: str) -> Optional[dict]:
       Return None to avoid duplicate activation.
     - Opt-in models (_OPT_IN_THINKING_MODELS: deepseek-chat): Return the activation
       payload to explicitly enable thinking mode.
+    - Budget-capped reasoning models (_REASONING_EFFORT_LOW_MODELS: MiniMax-M3.1-Flash):
+      Return a low-effort payload so hidden reasoning cannot consume the whole
+      completion budget and leave an empty answer.
     - All other models: Return None (no thinking mode).
     """
     if _model_matches(model, _AUTO_THINKING_MODELS):
         return None
-    return _get_opt_in_payload(model, _OPT_IN_THINKING_MODELS)
+    return (
+        _get_opt_in_payload(model, _OPT_IN_THINKING_MODELS)
+        or _get_opt_in_payload(model, _REASONING_EFFORT_LOW_MODELS)
+    )
+
+
+def merge_thinking_extra_body(
+    params: Mapping[str, Any],
+    default_extra: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Merge default thinking/reasoning extra_body without overwriting explicit config.
+
+    Precedence: explicit deployment/request configuration (either inside
+    ``extra_body`` or as a matching top-level parameter such as
+    ``reasoning_effort`` or ``thinking``) always wins over defaults.
+    Returns ``None`` when there is nothing to set or when an existing non-dict
+    ``extra_body`` should be left untouched.
+    """
+    existing_extra = params.get("extra_body")
+    if existing_extra is not None and not isinstance(existing_extra, Mapping):
+        return None
+    merged: Dict[str, Any] = copy.deepcopy(dict(existing_extra)) if isinstance(existing_extra, Mapping) else {}
+    if not default_extra:
+        return merged if isinstance(existing_extra, Mapping) else None
+    added = False
+    for key, value in default_extra.items():
+        if key in merged or (key in params and params.get(key) is not None):
+            continue
+        merged[key] = copy.deepcopy(value)
+        added = True
+    if not added and not isinstance(existing_extra, Mapping):
+        return None
+    return merged
+
+
+def apply_thinking_extra_body_to_model_list(
+    model_list: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Return a copied Router model_list with per-deployment default extra_body merged."""
+    prepared: List[Dict[str, Any]] = []
+    for entry in model_list or []:
+        if not isinstance(entry, dict):
+            prepared.append(entry)
+            continue
+        raw_params = entry.get("litellm_params")
+        if not isinstance(raw_params, dict):
+            prepared.append(dict(entry))
+            continue
+        wire_model = str(raw_params.get("model") or entry.get("model_name") or "").strip()
+        model_short = wire_model.split("/")[-1] if "/" in wire_model else wire_model
+        default_extra = get_thinking_extra_body(model_short)
+        if not default_extra:
+            prepared.append(dict(entry))
+            continue
+        merged_extra = merge_thinking_extra_body(raw_params, default_extra)
+        if merged_extra is None:
+            prepared.append(dict(entry))
+            continue
+        new_params = dict(raw_params)
+        new_params["extra_body"] = merged_extra
+        new_entry = dict(entry)
+        new_entry["litellm_params"] = new_params
+        prepared.append(new_entry)
+    return prepared
 
 
 def resolve_fallback_litellm_wire_models(
@@ -345,6 +484,7 @@ class LLMToolAdapter:
         config = config or get_config()
         self._config = config
         self._router = None          # litellm Router (multi-key primary model)
+        self._router_has_merged_extra_body = False
         self._legacy_router_model_list: List[Dict[str, Any]] = []
         self._litellm_available = False
         self._backend_error: Optional[GenerationError] = None
@@ -361,14 +501,11 @@ class LLMToolAdapter:
         """
         for model_name, pricing in _CUSTOM_MODEL_PRICING.items():
             try:
-                litellm.register_model(
-                    {
-                        model_name: pricing
-                    }
-                )
+                register_model({model_name: pricing})
                 logger.debug(f"Registered custom pricing for {model_name}")
             except Exception as e:
                 logger.debug(f"Model {model_name} may already be registered or pricing error: {e}")
+
     def _has_channel_config(self) -> bool:
         """Check if multi-channel config (channels / YAML) is active."""
         return bool(self._config.llm_model_list) and not all(
@@ -378,6 +515,7 @@ class LLMToolAdapter:
     def _init_litellm(self) -> None:
         """Initialize litellm Router from channels / YAML / legacy keys."""
         config = self._config
+        self._router_has_merged_extra_body = False
         self._legacy_router_model_list = []
         try:
             self._generation_backend_id = resolve_agent_generation_backend_id(config)
@@ -474,17 +612,38 @@ class LLMToolAdapter:
                 )
                 logger.warning("Agent LLM: no Agent-safe channel deployments after Hermes filtering")
                 return
-            self._router = Router(
-                model_list=model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
+            prepared_model_list = apply_thinking_extra_body_to_model_list(model_list)
+            try:
+                self._router = create_router(
+                    prepared_model_list,
+                    routing_strategy="simple-shuffle",
+                    num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
+                )
+            except NativeConfigError as exc:
+                self._backend_error = GenerationError(
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
+                    stage="generation",
+                    retryable=False,
+                    fallbackable=False,
+                    backend=LITELLM_BACKEND_ID,
+                    provider=exc.llm_provider or "native",
+                    details={
+                        "reason": exc.error_code or "native_transport_unsupported",
+                        "message": str(exc),
+                        "primary_model": litellm_model,
+                    },
+                )
+                logger.error("Agent LLM: native transport rejected channel/YAML router config: %s", exc)
+                return
+            self._router_has_merged_extra_body = True
             unique_models = list(dict.fromkeys(
                 e['litellm_params']['model'] for e in model_list
             ))
             logger.info(
                 f"Agent LLM: Router initialized from channels/YAML — "
-                f"{len(model_list)} deployment(s), models: {unique_models}"
+                f"{len(prepared_model_list)} deployment(s), models: {unique_models}"
             )
             return
 
@@ -500,7 +659,7 @@ class LLMToolAdapter:
 
         if len(keys) > 1:
             ep = extra_litellm_params(litellm_model, config)
-            legacy_model_list = [
+            legacy_model_list = apply_thinking_extra_body_to_model_list([
                 {
                     "model_name": litellm_model,
                     "litellm_params": {
@@ -510,13 +669,33 @@ class LLMToolAdapter:
                     },
                 }
                 for k in keys
-            ]
+            ])
             self._legacy_router_model_list = legacy_model_list
-            self._router = Router(
-                model_list=legacy_model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
+            try:
+                self._router = create_router(
+                    legacy_model_list,
+                    routing_strategy="simple-shuffle",
+                    num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
+                )
+            except NativeConfigError as exc:
+                self._backend_error = GenerationError(
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
+                    stage="generation",
+                    retryable=False,
+                    fallbackable=False,
+                    backend=LITELLM_BACKEND_ID,
+                    provider=exc.llm_provider or "native",
+                    details={
+                        "reason": exc.error_code or "native_transport_unsupported",
+                        "message": str(exc),
+                        "primary_model": litellm_model,
+                    },
+                )
+                logger.error("Agent LLM: native transport rejected legacy router config: %s", exc)
+                return
+            self._router_has_merged_extra_body = True
             logger.info(
                 f"Agent LLM: Legacy Router initialized with {len(keys)} keys "
                 f"for {litellm_model}"
@@ -596,9 +775,13 @@ class LLMToolAdapter:
         """Shared completion path for both tool and text-only calls."""
         config = self._config
         if self._backend_error is not None:
+            detail_msg = ""
+            if isinstance(self._backend_error.details, dict):
+                detail_msg = str(self._backend_error.details.get("message") or "").strip()
             error_msg = (
-                "Agent generation backend configuration error: "
-                f"{self._backend_error.message}"
+                f"Agent generation backend configuration error: {detail_msg}"
+                if detail_msg
+                else f"Agent generation backend configuration error: {self._backend_error.message}"
             )
             logger.error(error_msg)
             return LLMResponse(content=error_msg, provider="error")
@@ -617,6 +800,7 @@ class LLMToolAdapter:
         last_error = None
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
+            raise_if_stock_cancelled()
             remaining_timeout = timeout
             if timeout is not None and timeout > 0:
                 remaining_timeout = max(0.0, float(timeout) - (time.time() - started_at))
@@ -635,6 +819,7 @@ class LLMToolAdapter:
                     timeout=remaining_timeout,
                 )
             except Exception as e:
+                raise_if_stock_cancelled()
                 if isinstance(e, _resolve_litellm_exception("RateLimitError")):
                     logger.warning("Agent LLM rate-limited on %s: %s", model, e)
                     last_error = e
@@ -701,9 +886,6 @@ class LLMToolAdapter:
         if timeout is not None:
             call_kwargs["timeout"] = timeout
 
-        if extra:
-            call_kwargs["extra_body"] = extra
-
         if tools:
             call_kwargs["tools"] = tools
 
@@ -719,11 +901,26 @@ class LLMToolAdapter:
         recovery_model_list = resolution.model_list or self._config.llm_model_list
         if self._router and model == agent_primary_model and not use_channel_router:
             recovery_model_list = self._legacy_router_model_list or self._config.llm_model_list
-        if not uses_router:
-            keys = get_api_keys_for_model(model, self._config)
-            if keys:
-                call_kwargs["api_key"] = keys[0]
-            call_kwargs.update(extra_litellm_params(model, self._config))
+        if uses_router and getattr(self, "_router_has_merged_extra_body", False):
+            recovery_model_list = apply_thinking_extra_body_to_model_list(recovery_model_list)
+        else:
+            if not uses_router:
+                keys = get_api_keys_for_model(model, self._config)
+                if keys:
+                    call_kwargs["api_key"] = keys[0]
+                call_kwargs.update(extra_litellm_params(model, self._config))
+            merged_extra = merge_thinking_extra_body(call_kwargs, extra)
+            if merged_extra is not None:
+                call_kwargs["extra_body"] = merged_extra
+        anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+            model,
+            self._config,
+            model_list=recovery_model_list,
+            call_kwargs=call_kwargs,
+            requested_max_tokens=max_tokens,
+        )
+        if anthropic_max_tokens is not None:
+            call_kwargs["max_tokens"] = anthropic_max_tokens
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             model,
@@ -754,7 +951,7 @@ class LLMToolAdapter:
         if use_channel_router and self._router and model in _router_model_names:
             # Channel / YAML path: Router manages all models in its model_list
             response = call_litellm_with_param_recovery(
-                lambda kwargs: self._router.completion(**kwargs),
+                lambda kwargs: dispatch_completion(router=self._router, config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -763,7 +960,7 @@ class LLMToolAdapter:
         elif self._router and model == agent_primary_model and not use_channel_router:
             # Legacy path: Router for primary model multi-key
             response = call_litellm_with_param_recovery(
-                lambda kwargs: self._router.completion(**kwargs),
+                lambda kwargs: dispatch_completion(router=self._router, config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -774,7 +971,7 @@ class LLMToolAdapter:
             # providers like groq/ or bedrock/ that are not in the Router
             # model_list even when channel mode is active)
             response = call_litellm_with_param_recovery(
-                lambda kwargs: litellm.completion(**kwargs),
+                lambda kwargs: dispatch_completion(config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -792,6 +989,190 @@ class LLMToolAdapter:
         """Return the raw configured temperature before per-model normalization."""
         return float(self._config.llm_temperature)
 
+    @staticmethod
+    def _normalize_nonfinite(value: Any) -> Any:
+        """Recursively convert non-finite floats (NaN / +/-Infinity) to None.
+
+        Dicts, lists and tuples are rebuilt without mutating the original
+        values; finite numbers, strings (including literal ``"NaN"``) and all
+        other types pass through unchanged.
+        """
+        if isinstance(value, float):
+            return None if math.isnan(value) or math.isinf(value) else value
+        if isinstance(value, dict):
+            return {key: LLMToolAdapter._normalize_nonfinite(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            normalized = [LLMToolAdapter._normalize_nonfinite(item) for item in value]
+            return tuple(normalized) if isinstance(value, tuple) else normalized
+        return value
+
+    @classmethod
+    def _nan_safe_dumps(cls, value: Any) -> str:
+        """Serialize to strict RFC 8259 JSON for the provider wire format.
+
+        Normalizes non-finite floats to ``null`` first, then dumps with
+        ``allow_nan=False`` so any unhandled non-finite numeric value fails
+        locally instead of emitting invalid JSON that LiteLLM rejects with
+        ``BadRequestError: "NaN" is not valid JSON``.
+        """
+        return json.dumps(cls._normalize_nonfinite(value), allow_nan=False)
+
+    @staticmethod
+    def _strip_opaque_content_blocks(content: Any, *, empty_as_none: bool = False) -> Any:
+        """Strip provider-opaque thinking/reasoning blocks from list content and join plain text."""
+        if content is None or isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return content
+        text_parts: List[str] = []
+        kept_structured: List[Any] = []
+        had_opaque = False
+        for part in content:
+            if isinstance(part, str):
+                if part:
+                    text_parts.append(part)
+                continue
+            if not isinstance(part, Mapping):
+                continue
+            ptype = str(part.get("type") or ("text" if "text" in part else "")).strip().lower()
+            if (
+                ptype in {"thinking", "redacted_thinking", "reasoning", "signature", "tool_use", "function_call"}
+                or part.get("thought") is True
+                or "functionCall" in part
+                or ("thoughtSignature" in part and "text" not in part)
+            ):
+                had_opaque = True
+                continue
+            if ptype in {"text", "output_text"} and set(part.keys()) <= {"type", "text", "thoughtSignature", "thought_signature"}:
+                txt = str(part.get("text") or "")
+                if txt:
+                    text_parts.append(txt)
+                if "thoughtSignature" in part or "thought_signature" in part:
+                    had_opaque = True
+            else:
+                cleaned_part = {
+                    k: v
+                    for k, v in part.items()
+                    if k not in {"thoughtSignature", "thought_signature"}
+                }
+                kept_structured.append(cleaned_part)
+        if kept_structured:
+            if text_parts:
+                return [{"type": "text", "text": "".join(text_parts)}, *kept_structured]
+            return kept_structured
+        joined = "".join(text_parts)
+        if joined:
+            return joined
+        if had_opaque or empty_as_none:
+            return None if empty_as_none else ""
+        return []
+
+    @classmethod
+    def _select_assistant_wire_content(
+        cls,
+        msg: Mapping[str, Any],
+        *,
+        trace_matches_target: bool,
+        target_model: Optional[str],
+        target_provider: str,
+        target_protocol: str = "",
+        target_protocols: Optional[Iterable[str]] = None,
+        has_tool_calls: bool,
+    ) -> Any:
+        """Select protocol-safe assistant content without leaking opaque thinking blocks across models."""
+        raw_content = msg.get("content")
+        if not trace_matches_target:
+            return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
+
+        norm_target_provider = str(target_provider or "").strip().lower()
+        norm_protocols = {
+            str(p or "").strip().lower()
+            for p in (target_protocols or ())
+            if str(p or "").strip()
+        }
+        norm_target_protocol = str(target_protocol or "").strip().lower()
+        if norm_target_protocol:
+            norm_protocols.add(norm_target_protocol)
+        is_anthropic_protocol = (
+            "anthropic" in norm_protocols
+            if norm_protocols
+            else norm_target_provider == "anthropic"
+        )
+        raw_pblocks = msg.get("provider_blocks")
+        if isinstance(raw_pblocks, list) and raw_pblocks:
+            if target_model is not None and not is_anthropic_protocol:
+                non_claude_blocks = [
+                    blk
+                    for blk in raw_pblocks
+                    if not (
+                        isinstance(blk, Mapping)
+                        and str(blk.get("type") or "").strip().lower()
+                        in {"thinking", "redacted_thinking", "signature"}
+                    )
+                ]
+                has_protocol_blocks = any(
+                    isinstance(blk, Mapping)
+                    and (
+                        str(blk.get("type") or "").strip().lower() in {"reasoning", "function_call"}
+                        or blk.get("thought") is True
+                        or "thoughtSignature" in blk
+                        or "thought_signature" in blk
+                        or "functionCall" in blk
+                    )
+                    for blk in non_claude_blocks
+                )
+                if has_protocol_blocks:
+                    return non_claude_blocks
+                if raw_content is not None and not isinstance(raw_content, list):
+                    return raw_content
+                return cls._strip_opaque_content_blocks(
+                    raw_content if raw_content is not None else non_claude_blocks,
+                    empty_as_none=has_tool_calls,
+                )
+            return raw_pblocks
+
+        if (
+            target_model is not None
+            and not is_anthropic_protocol
+            and isinstance(raw_content, list)
+        ):
+            return cls._strip_opaque_content_blocks(raw_content, empty_as_none=has_tool_calls)
+        return raw_content
+
+    def _format_wire_tool_call(
+        self,
+        tc: Mapping[str, Any],
+        *,
+        include_provider_fields: bool,
+    ) -> Dict[str, Any]:
+        """Serialize one tool call to OpenAI wire shape, optionally stripping opaque signatures."""
+        if "function" in tc and isinstance(tc["function"], Mapping):
+            fn_obj = tc["function"]
+            fn_name = str(fn_obj.get("name") or "")
+            raw_args = fn_obj.get("arguments", {})
+            args_str = raw_args if isinstance(raw_args, str) else self._nan_safe_dumps(raw_args)
+        else:
+            fn_name = str(tc["name"])
+            raw_args = tc.get("arguments", {})
+            args_str = self._nan_safe_dumps(raw_args)
+
+        tc_dict: Dict[str, Any] = {
+            "id": tc.get("id", str(uuid.uuid4())[:8]),
+            "type": "function",
+            "function": {
+                "name": fn_name,
+                "arguments": args_str,
+            },
+        }
+        if include_provider_fields:
+            provider_specific_fields = dict(tc.get("provider_specific_fields") or {})
+            sig = tc.get("thought_signature")
+            if sig is not None:
+                provider_specific_fields.setdefault("thought_signature", sig)
+            if provider_specific_fields:
+                tc_dict["provider_specific_fields"] = provider_specific_fields
+        return tc_dict
+
     def _convert_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -801,56 +1182,162 @@ class LLMToolAdapter:
         """Convert internal message format to OpenAI-compatible format for litellm."""
         openai_messages: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
-        for msg in messages:
+        target_protocols = self._target_protocols_for_target(target_model)
+        norm_target_provider = str(target_provider or "").strip().lower()
+        open_tool_call_ids: Optional[set[str]] = None
+
+        for idx, msg in enumerate(messages):
+            role = msg.get("role")
+            if role != "tool":
+                open_tool_call_ids = None
+
             trace_matches_target = _message_trace_matches_target(
                 msg,
                 target_model,
                 target_provider=target_provider,
             )
-            if not trace_matches_target:
-                continue
-            if msg["role"] == "tool":
+
+            if role == "tool":
+                if not trace_matches_target:
+                    continue
+                tc_id = str(msg.get("tool_call_id") or "")
+                if target_model is not None:
+                    if not open_tool_call_ids or tc_id not in open_tool_call_ids:
+                        continue
                 openai_messages.append({
                     "role": "tool",
-                    "tool_call_id": msg.get("tool_call_id", ""),
-                    "content": msg["content"] if isinstance(msg["content"], str) else json.dumps(msg["content"]),
+                    "tool_call_id": tc_id,
+                    "content": (
+                        msg["content"]
+                        if isinstance(msg["content"], str)
+                        else self._nan_safe_dumps(msg["content"])
+                    ),
                 })
-            elif msg["role"] == "assistant" and msg.get("tool_calls"):
-                openai_tc = []
-                for tc in msg["tool_calls"]:
-                    tc_dict: Dict[str, Any] = {
-                        "id": tc.get("id", str(uuid.uuid4())[:8]),
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": json.dumps(tc["arguments"]),
-                        },
+                continue
+
+            if role == "assistant" and msg.get("tool_calls"):
+                if trace_matches_target:
+                    openai_tc = [
+                        self._format_wire_tool_call(tc, include_provider_fields=True)
+                        for tc in msg["tool_calls"]
+                        if isinstance(tc, Mapping)
+                    ]
+                    open_tool_call_ids = {
+                        str(tc_item["id"])
+                        for tc_item in openai_tc
+                        if tc_item.get("id")
                     }
-                    provider_specific_fields = dict(tc.get("provider_specific_fields") or {})
-                    sig = tc.get("thought_signature")
-                    if sig is not None:
-                        provider_specific_fields.setdefault("thought_signature", sig)
-                    if provider_specific_fields:
-                        tc_dict["provider_specific_fields"] = provider_specific_fields
-                    openai_tc.append(tc_dict)
-                content = (
-                    msg.get("provider_blocks")
-                    if msg.get("provider_blocks")
-                    else msg.get("content")
+                    content = self._select_assistant_wire_content(
+                        msg,
+                        trace_matches_target=True,
+                        target_model=target_model,
+                        target_provider=target_provider,
+                        target_protocols=target_protocols,
+                        has_tool_calls=True,
+                    )
+                    openai_msg: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": openai_tc,
+                    }
+                    if msg.get("reasoning_content") is not None:
+                        openai_msg["reasoning_content"] = msg["reasoning_content"]
+                    openai_messages.append(openai_msg)
+                    continue
+
+                # Mid-run cross-model fallback: if subsequent role=="tool" messages are active
+                # for target_model and reference tool_calls from this assistant turn, preserve
+                # the neutral assistant(content, tool_calls) + tool(tool_call_id, content) pair
+                # while stripping provider-opaque artifacts. Cross-turn trace segments whose
+                # tool messages are also trace-scoped to another model have paired_tool_ids == set()
+                # and continue to be skipped cleanly.
+                paired_tool_ids: set[str] = set()
+                lookahead = idx + 1
+                while lookahead < len(messages) and messages[lookahead].get("role") == "tool":
+                    tool_msg = messages[lookahead]
+                    if _message_trace_matches_target(
+                        tool_msg,
+                        target_model,
+                        target_provider=target_provider,
+                    ):
+                        tid = str(tool_msg.get("tool_call_id") or "")
+                        if tid:
+                            paired_tool_ids.add(tid)
+                    lookahead += 1
+
+                matched_tcs = [
+                    tc
+                    for tc in msg["tool_calls"]
+                    if isinstance(tc, Mapping) and str(tc.get("id") or "") in paired_tool_ids
+                ]
+                if not matched_tcs:
+                    open_tool_call_ids = None
+                    continue
+
+                openai_tc = [
+                    self._format_wire_tool_call(tc, include_provider_fields=False)
+                    for tc in matched_tcs
+                ]
+                open_tool_call_ids = {
+                    str(tc_item["id"])
+                    for tc_item in openai_tc
+                    if tc_item.get("id")
+                }
+                neutral_content = self._select_assistant_wire_content(
+                    msg,
+                    trace_matches_target=False,
+                    target_model=target_model,
+                    target_provider=target_provider,
+                    target_protocols=target_protocols,
+                    has_tool_calls=True,
                 )
-                openai_msg: Dict[str, Any] = {
+                neutral_msg: Dict[str, Any] = {
                     "role": "assistant",
-                    "content": content,
+                    "content": neutral_content,
                     "tool_calls": openai_tc,
                 }
-                if msg.get("reasoning_content") is not None:
-                    openai_msg["reasoning_content"] = msg["reasoning_content"]
-                openai_messages.append(openai_msg)
-            else:
-                openai_messages.append({
-                    "role": msg["role"],
-                    "content": msg["content"],
-                })
+                trace_provider = str(msg.get(TRACE_PROVIDER_KEY) or "").strip().lower()
+                if (
+                    msg.get("reasoning_content") is not None
+                    and trace_provider == "deepseek"
+                    and norm_target_provider == "deepseek"
+                ):
+                    neutral_msg["reasoning_content"] = msg["reasoning_content"]
+                openai_messages.append(neutral_msg)
+                continue
+
+            if not trace_matches_target:
+                continue
+
+            converted_msg: Dict[str, Any] = {
+                "role": role,
+                "content": (
+                    self._select_assistant_wire_content(
+                        msg,
+                        trace_matches_target=True,
+                        target_model=target_model,
+                        target_provider=target_provider,
+                        target_protocols=target_protocols,
+                        has_tool_calls=False,
+                    )
+                    if role == "assistant"
+                    else msg["content"]
+                ),
+            }
+            if role == "assistant" and msg.get("reasoning_content") is not None:
+                rt_model = msg.get("_trace_reasoning_model")
+                rt_provider = str(msg.get("_trace_reasoning_provider") or "").strip().lower()
+                if rt_model and target_model is not None:
+                    if trace_model_matches(
+                        rt_provider,
+                        rt_model,
+                        target_model,
+                        current_provider=target_provider,
+                    ) or (rt_provider == "deepseek" and norm_target_provider == "deepseek"):
+                        converted_msg["reasoning_content"] = msg["reasoning_content"]
+                else:
+                    converted_msg["reasoning_content"] = msg["reasoning_content"]
+            openai_messages.append(converted_msg)
         return openai_messages
 
     def _trace_provider_for_target(self, target_model: Optional[str]) -> str:
@@ -864,6 +1351,17 @@ class LLMToolAdapter:
         )
         return resolved_provider_namespace(target_model, model_list)
 
+    def _target_protocols_for_target(self, target_model: Optional[str]) -> set[str]:
+        if not target_model:
+            return set()
+        resolution = getattr(self, "_route_resolution", None)
+        model_list = (
+            getattr(resolution, "model_list", None)
+            or getattr(getattr(self, "_config", None), "llm_model_list", [])
+            or []
+        )
+        return resolve_target_wire_protocols(target_model, model_list)
+
     def _parse_litellm_response(
         self,
         response: Any,
@@ -874,6 +1372,12 @@ class LLMToolAdapter:
     ) -> LLMResponse:
         """Parse litellm OpenAI-compatible response into LLMResponse."""
         choice = response.choices[0]
+        raw_finish_reason = getattr(choice, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
         tool_calls: List[ToolCall] = []
 
         provider_blocks, provider_text = _extract_provider_blocks(choice)
@@ -946,6 +1450,7 @@ class LLMToolAdapter:
             provider=provider_name,
             model=model,
             raw=response,
+            finish_reason=finish_reason,
         )
 
 
@@ -953,12 +1458,9 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
     """Register zero-cost pricing for unknown OpenAI-compatible models."""
     if not models:
         return
-    register = getattr(litellm, "register_model", None)
-    if not callable(register):
+    if not can_register_model():
         return
-    cost_map = getattr(litellm, "model_cost", {})
-    if not isinstance(cost_map, dict):
-        cost_map = {}
+    cost_map = get_model_cost()
     for model in models:
         provider, wire_model = _split_provider_model(str(model))
         if provider != "openai":
@@ -970,7 +1472,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
             if wire_model in cost_map:
                 continue
             try:
-                register({wire_model: dict(custom_pricing)})
+                register_model({wire_model: dict(custom_pricing)})
                 logger.debug("Registered custom pricing for %s", wire_model)
             except Exception as exc:
                 logger.debug(
@@ -983,7 +1485,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
         if wire_model in cost_map or wire_model in _FALLBACK_MODEL_PRICING_REGISTERED:
             continue
         try:
-            register({wire_model: dict(_FALLBACK_MODEL_PRICING)})
+            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)})
             _FALLBACK_MODEL_PRICING_REGISTERED.add(wire_model)
             logger.debug("Registered fallback pricing for %s", wire_model)
         except Exception as exc:

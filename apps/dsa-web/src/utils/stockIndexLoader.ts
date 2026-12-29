@@ -7,6 +7,11 @@
 import type { StockIndexData, StockIndexItem, StockIndexTuple } from '../types/stockIndex';
 import { INDEX_FIELD } from './stockIndexFields';
 
+const STOCK_INDEX_LOAD_TIMEOUT_MS = 10_000;
+
+let cachedLoadedResult: IndexLoadResult | null = null;
+let inFlightLoadPromise: Promise<IndexLoadResult> | null = null;
+
 export interface IndexLoadResult {
   /** Index data */
   data: StockIndexItem[];
@@ -19,14 +24,25 @@ export interface IndexLoadResult {
 }
 
 /**
- * Load stock index
- *
- * @returns Index load result
+ * Reset in-memory stock index cache (useful for tests or explicit reloads).
  */
-export async function loadStockIndex(): Promise<IndexLoadResult> {
+export function clearStockIndexCache(): void {
+  cachedLoadedResult = null;
+  inFlightLoadPromise = null;
+}
+
+async function fetchAndParseStockIndex(): Promise<IndexLoadResult> {
+  const abortController = new AbortController();
+  const timeoutId = globalThis.setTimeout(
+    () => abortController.abort(),
+    STOCK_INDEX_LOAD_TIMEOUT_MS,
+  );
   try {
     // Add time parameter to bypass cache (in case the backend doesn't handle ETag/Cache-Control)
-    const response = await fetch(`/stocks.index.json?_t=${Math.floor(Date.now() / 3600000)}`);
+    const response = await fetch(
+      `/stocks.index.json?_t=${Math.floor(Date.now() / 3600000)}`,
+      { signal: abortController.signal },
+    );
 
     if (!response.ok) {
       throw new Error(`Failed to load index: ${response.status} ${response.statusText}`);
@@ -39,8 +55,13 @@ export async function loadStockIndex(): Promise<IndexLoadResult> {
       ? unpackTuples(data as StockIndexTuple[])
       : data as StockIndexItem[];
 
+    // Registered index rows flow to autocomplete/search/group consumers. The
+    // per-consumer gates (popular keeps stock-only) are enforced by each
+    // consumer, not by a global filter here.
+    const visibleItems = items;
+
     return {
-      data: items,
+      data: visibleItems,
       loaded: true,
       fallback: false,
     };
@@ -52,6 +73,39 @@ export async function loadStockIndex(): Promise<IndexLoadResult> {
       error: error as Error,
       fallback: true,  // Load failed, fallback to old mode
     };
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Load stock index with module-level caching and concurrent request deduplication.
+ * Failed loads are not cached so subsequent mounts can recover.
+ *
+ * @returns Index load result
+ */
+export async function loadStockIndex(options: { forceRefresh?: boolean } = {}): Promise<IndexLoadResult> {
+  if (!options.forceRefresh) {
+    if (cachedLoadedResult) {
+      return cachedLoadedResult;
+    }
+    if (inFlightLoadPromise) {
+      return inFlightLoadPromise;
+    }
+  }
+
+  const loadPromise = fetchAndParseStockIndex();
+  inFlightLoadPromise = loadPromise;
+  try {
+    const result = await loadPromise;
+    if (result.loaded && !result.fallback) {
+      cachedLoadedResult = result;
+    }
+    return result;
+  } finally {
+    if (inFlightLoadPromise === loadPromise) {
+      inFlightLoadPromise = null;
+    }
   }
 }
 

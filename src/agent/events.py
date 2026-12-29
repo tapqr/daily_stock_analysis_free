@@ -28,10 +28,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
             except Exception:
                 raw_value = None
 
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             continue
 
         if isinstance(raw_value, str):
@@ -99,11 +100,49 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
                 continue
 
         try:
-            return float(raw_value)
+            value = float(raw_value)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(value):
+            return value
 
     return None
+
+
+# volume_spike baseline: mean volume of the sessions before the latest bar.
+VOLUME_SPIKE_LOOKBACK_SESSIONS = 20
+
+
+def measure_volume_spike(df: Any) -> Tuple[Optional[float], Optional[float]]:
+    """Return ``(latest_volume, average_volume)`` for a ``volume_spike`` rule.
+
+    Pass the daily frame in date order to preserve missing-volume markers.
+    The latest bar is
+    compared with the mean of the ``VOLUME_SPIKE_LOOKBACK_SESSIONS`` bars
+    before it ("近 20 日均量"); the latest bar is not part of its own baseline.
+    A shorter history is usable if complete. Missing values in the selected
+    window invalidate the baseline instead of silently shortening it.
+
+    Every volume_spike entry point (``EventMonitor`` and ``AlertService``)
+    must use this helper so the same rule gives the same result.
+
+    Unavailable measurements are returned as None.
+    """
+    from data_provider.base import effective_volume_series
+
+    volumes = effective_volume_series(df.tail(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1))
+    if volumes.empty:
+        return None, None
+    latest_volume = float(volumes.iloc[-1])
+    if not math.isfinite(latest_volume):
+        return None, None
+    prior_volumes = volumes.iloc[:-1]
+    if prior_volumes.empty:
+        return latest_volume, None
+    average_volume = float(prior_volumes.mean(skipna=False))
+    if not math.isfinite(average_volume) or average_volume <= 0:
+        return latest_volume, None
+    return latest_volume, average_volume
 
 
 @dataclass
@@ -339,7 +378,7 @@ class EventMonitor:
                 from data_provider import DataFetcherManager
 
                 fm = DataFetcherManager()
-                return fm.get_daily_data(rule.stock_code, days=20)
+                return fm.get_daily_data(rule.stock_code, days=VOLUME_SPIKE_LOOKBACK_SESSIONS)
 
             result = await asyncio.to_thread(_fetch_daily_data)
             # get_daily_data returns (df, source) tuple or None
@@ -349,10 +388,9 @@ class EventMonitor:
             if df is None or df.empty:
                 return None
 
-            avg_vol = df["volume"].mean()
-            latest_vol = df["volume"].iloc[-1]
+            latest_vol, avg_vol = measure_volume_spike(df)
 
-            if avg_vol > 0 and latest_vol > avg_vol * rule.multiplier:
+            if latest_vol is not None and avg_vol is not None and latest_vol > avg_vol * rule.multiplier:
                 return TriggeredAlert(
                     rule=rule,
                     current_value=latest_vol,
@@ -460,6 +498,20 @@ def parse_event_alert_rules(raw_rules: Any) -> List[Dict[str, Any]]:
     return parsed
 
 
+def _positive_finite_rule_number(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: {value}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {field_name}: {value}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
+    if number <= 0:
+        raise ValueError(f"{field_name} must be > 0")
+    return number
+
+
 def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
     """Validate one serialized EventMonitor rule."""
     if not isinstance(rule, dict):
@@ -495,29 +547,14 @@ def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
         direction = str(rule.get("direction", "above")).lower()
         if direction not in {"above", "below"}:
             raise ValueError(f"invalid direction: {direction}")
-        try:
-            price = float(rule.get("price"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid price: {rule.get('price')}") from exc
-        if price <= 0:
-            raise ValueError("price must be > 0")
+        _positive_finite_rule_number(rule.get("price"), "price")
     elif alert_type == AlertType.PRICE_CHANGE_PERCENT:
         direction = str(rule.get("direction", "up")).lower()
         if direction not in {"up", "down"}:
             raise ValueError(f"invalid direction: {direction}")
-        try:
-            change_pct = float(rule.get("change_pct"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid change_pct: {rule.get('change_pct')}") from exc
-        if change_pct <= 0:
-            raise ValueError("change_pct must be > 0")
+        _positive_finite_rule_number(rule.get("change_pct"), "change_pct")
     elif alert_type == AlertType.VOLUME_SPIKE:
-        try:
-            multiplier = float(rule.get("multiplier", 2.0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid multiplier: {rule.get('multiplier')}") from exc
-        if multiplier <= 0:
-            raise ValueError("multiplier must be > 0")
+        _positive_finite_rule_number(rule.get("multiplier", 2.0), "multiplier")
 
 
 def build_event_monitor_from_config(config=None, notifier=None) -> Optional[EventMonitor]:

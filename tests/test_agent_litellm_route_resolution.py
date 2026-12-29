@@ -6,9 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.litellm_route_resolution import resolve_agent_litellm_route
@@ -176,14 +173,14 @@ def test_agent_resolver_preserves_direct_model_without_preflight_credentials() -
         _config(
             agent_litellm_model="gpt-4o-mini",
             litellm_model="gemini/gemini-2.5-flash",
-            litellm_fallback_models=["anthropic/claude-3-5-sonnet-20241022"],
+            litellm_fallback_models=["anthropic/claude-sonnet-4-6"],
         )
     )
 
     assert resolution.available
     assert resolution.models_to_try == [
         "openai/gpt-4o-mini",
-        "anthropic/claude-3-5-sonnet-20241022",
+        "anthropic/claude-sonnet-4-6",
     ]
 
 
@@ -300,3 +297,90 @@ def test_call_completion_does_not_overwrite_adapter_route_resolution() -> None:
 
     assert response.provider == "error"
     assert adapter._route_resolution is original_resolution
+
+
+def test_can_auto_enable_agent_requires_nonblank_extra_header_api_key() -> None:
+    from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+
+    header_entry = {
+        "model_name": "openai/gateway-model",
+        "litellm_params": {
+            "model": "openai/gpt-4o-mini",
+            "api_base": "https://gateway.example.com/v1",
+            "extra_headers": {"api-key": "os.environ/UNSET_GATEWAY_KEY"},
+        },
+    }
+    config = _config(
+        litellm_model="openai/gateway-model",
+        llm_model_list=[header_entry],
+    )
+
+    assert can_auto_enable_agent_for_config(config, env={}) is False
+    assert (
+        can_auto_enable_agent_for_config(
+            config,
+            env={"UNSET_GATEWAY_KEY": "   "},
+        )
+        is False
+    )
+    assert (
+        can_auto_enable_agent_for_config(
+            config,
+            env={"UNSET_GATEWAY_KEY": "sk-gateway-ready"},
+        )
+        is True
+    )
+
+
+def test_can_auto_enable_agent_requires_nonblank_extra_header_authorization() -> None:
+    from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+
+    header_entry = {
+        "model_name": "openai/auth-header-model",
+        "litellm_params": {
+            "model": "openai/gpt-4o-mini",
+            "api_base": "https://gateway.example.com/v1",
+            "extra_headers": {"Authorization": "os.environ/UNSET_AUTH_HEADER"},
+        },
+    }
+    config = _config(
+        litellm_model="openai/auth-header-model",
+        llm_model_list=[header_entry],
+    )
+
+    assert can_auto_enable_agent_for_config(config, env={}) is False
+    assert (
+        can_auto_enable_agent_for_config(
+            config,
+            env={"UNSET_AUTH_HEADER": "   "},
+        )
+        is False
+    )
+    assert (
+        can_auto_enable_agent_for_config(
+            config,
+            env={"UNSET_AUTH_HEADER": "Bearer sk-gateway-token"},
+        )
+        is True
+    )
+
+
+def test_can_auto_enable_agent_rejects_removed_channel_alias_despite_legacy_key() -> None:
+    from src.agent.litellm_route_resolution import can_auto_enable_agent_for_config
+
+    config = _config(
+        litellm_model="openai/gpt-primary",
+        agent_litellm_model="openai/removed-channel-alias",
+        litellm_fallback_models=[],
+        llm_model_list=[_remote_deployment("openai/gpt-primary")],
+        openai_api_keys=["sk-leftover-legacy-key"],
+        openai_api_key="sk-leftover-legacy-key",
+    )
+
+    assert (
+        can_auto_enable_agent_for_config(
+            config,
+            env={"OPENAI_API_KEY": "sk-leftover-legacy-key"},
+        )
+        is False
+    )

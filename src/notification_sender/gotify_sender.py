@@ -11,6 +11,8 @@ from urllib.parse import urlparse, urlunparse
 import requests
 
 from src.config import Config
+from src.formatters import markdown_tables_to_key_value_rows, strip_hidden_markdown_metadata
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -22,7 +24,11 @@ def resolve_gotify_message_endpoint(gotify_url: Optional[str]) -> Optional[str]:
     if not raw_url:
         return None
 
-    parsed = urlparse(raw_url)
+    try:
+        parsed = urlparse(raw_url)
+        _ = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
     if parsed.query or parsed.fragment:
@@ -66,17 +72,19 @@ class GotifySender:
     ) -> bool:
         """Publish a notification to Gotify using JSON and header auth."""
         if not self._is_gotify_configured():
-            logger.warning("Gotify 配置不完整，跳过推送")
+            logger.warning("Gotify configuration incomplete, skipping notification")
             return False
 
         endpoint = self._resolve_gotify_endpoint()
         if not endpoint:
-            logger.error("GOTIFY_URL 必须是 Gotify server base URL，不包含 /message")
+            logger.error("GOTIFY_URL must be the Gotify server base URL without /message")
             return False
 
         if title is None:
             date_str = datetime.now().strftime("%Y-%m-%d")
             title = f"📈 股票分析报告 - {date_str}"
+        sanitized_content = strip_hidden_markdown_metadata(content).strip()
+        formatted_content = markdown_tables_to_key_value_rows(sanitized_content, bullet="•")
 
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -85,7 +93,7 @@ class GotifySender:
         }
         payload = {
             "title": title,
-            "message": content,
+            "message": formatted_content,
             "extras": {
                 "client::display": {
                     "contentType": "text/markdown",
@@ -102,20 +110,29 @@ class GotifySender:
                 verify=self._webhook_verify_ssl,
             )
             if 200 <= response.status_code < 300:
-                logger.info("Gotify 消息发送成功")
+                logger.info("Gotify message sent successfully")
                 return True
 
-            logger.error("Gotify 请求失败: HTTP %s", response.status_code)
-            logger.debug("Gotify 响应内容: %s", response.text)
+            logger.error("Gotify request failed: HTTP %s", response.status_code)
+            logger.debug(
+                "Gotify response body: %s",
+                sanitize_webhook_log_text(
+                    endpoint,
+                    response.text,
+                    response=response,
+                    extra_secrets=(self._gotify_token,),
+                    max_len=300,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
-            logger.error("发送 Gotify 消息失败: 请求超时")
+            logger.error("Failed to send Gotify message: request timed out")
             return False
         except requests.exceptions.RequestException as exc:
-            logger.error("发送 Gotify 消息失败: 网络请求异常")
-            logger.debug("Gotify 请求异常类型: %s", type(exc).__name__)
+            logger.error("Failed to send Gotify message: network request error")
+            logger.debug("Gotify request exception type: %s", type(exc).__name__)
             return False
         except Exception as exc:
-            logger.error("发送 Gotify 消息失败: 未知异常")
-            logger.debug("Gotify 未知异常类型: %s", type(exc).__name__)
+            logger.error("Failed to send Gotify message: unknown error")
+            logger.debug("Gotify unknown exception type: %s", type(exc).__name__)
             return False

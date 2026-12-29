@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ParsedApiError } from '../../api/error';
 import { getParsedApiError } from '../../api/error';
 import { ApiErrorAlert, Card } from '../common';
@@ -16,16 +16,16 @@ interface ReportNewsProps {
 
 const NEWS_SOURCE_TEXT = {
   zh: {
-    sourceLabel: '相关资讯/后续检索',
-    sourceHint: '来源：报告页补充资讯；是否用于分析以输入数据块为准。',
+    sourceLabel: '参考阅读',
+    sourceHint: '这里也可能包含分析后补查或历史匹配的资讯。本次分析收到了哪些数据，请看下方运行状态。',
   },
   en: {
-    sourceLabel: 'Related news / follow-up retrieval',
-    sourceHint: 'Source: supplemental report-page news; analysis input is shown in Input Blocks.',
+    sourceLabel: 'Further reading',
+    sourceHint: 'This list may include later searches or historical matches. See Run Status for analysis inputs.',
   },
   ko: {
-    sourceLabel: '관련 뉴스 / 후속 검색',
-    sourceHint: '출처: 리포트 페이지 보충 뉴스이며, 분석 사용 여부는 입력 데이터 블록 기준입니다.',
+    sourceLabel: '참고 자료',
+    sourceHint: '분석 후 검색 결과나 과거 뉴스가 포함될 수 있습니다. 분석 입력은 실행 상태에서 확인하세요.',
   },
 } as const;
 
@@ -39,29 +39,42 @@ export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, lan
   const [isLoading, setIsLoading] = useState(false);
   const [items, setItems] = useState<NewsIntelItem[]>([]);
   const [error, setError] = useState<ParsedApiError | null>(null);
+  const requestIdRef = useRef(0);
 
   const fetchNews = useCallback(async () => {
     if (!recordId) return;
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
     setIsLoading(true);
     setError(null);
 
     try {
       const response = await historyApi.getNews(recordId, limit);
+      if (requestIdRef.current !== requestId) return;
       setItems(response.items || []);
     } catch (err) {
+      if (requestIdRef.current !== requestId) return;
       setError(getParsedApiError(err));
     } finally {
-      setIsLoading(false);
+      if (requestIdRef.current === requestId) {
+        setIsLoading(false);
+      }
     }
   }, [recordId, limit]);
 
   useEffect(() => {
+    requestIdRef.current += 1;
     setItems([]);
     setError(null);
+    setIsLoading(false);
 
     if (recordId) {
-      fetchNews();
+      void fetchNews();
     }
+
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [recordId, fetchNews]);
 
   if (!recordId) {
