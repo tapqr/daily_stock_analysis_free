@@ -31,16 +31,7 @@ sudo systemctl enable --now docker
 sudo docker version
 ```
 
-**国内服务器**通常连不上 Docker Hub，还需要配置镜像加速。加速地址以云厂商控制台给出的为准，例如阿里云在「容器镜像服务 → 镜像加速器」，腾讯云服务器可用 `https://mirror.ccs.tencentyun.com`。
-
-如果 `/etc/docker/daemon.json` 已经存在，请手动合并，不要直接覆盖：
-
-```bash
-sudo tee /etc/docker/daemon.json <<'EOF'
-{ "registry-mirrors": ["https://换成你的加速地址"] }
-EOF
-sudo systemctl restart docker
-```
+**国内服务器**通常连不上 Docker Hub。这里不用额外设置，第 4 步会改用国内镜像。
 
 ## 2. 下载代码
 
@@ -89,15 +80,32 @@ grep '^ADMIN_AUTH_ENABLED=' data/runtime.env
 sudo docker build -f docker/Dockerfile -t dsa:local .
 ```
 
-国内服务器先生成一份使用国内软件源的 Dockerfile，再构建：
+国内服务器先生成一份使用国内镜像和软件源的 Dockerfile，再构建。这份文件不需要访问 Docker Hub，但有一个 Python 依赖只能从 GitHub 下载，服务器仍要能访问 GitHub：
 
 ```bash
-sed -e 's#^RUN apt-get update#RUN sed -i "s@deb.debian.org@mirrors.aliyun.com@g" /etc/apt/sources.list.d/debian.sources \&\& apt-get update#' \
+sed -e '/^# syntax=/d' \
+    -e 's#^FROM \(node\|python\):#FROM docker.m.daocloud.io/library/\1:#' \
+    -e 's#^RUN apt-get update#RUN sed -i "s@deb.debian.org@mirrors.aliyun.com@g" /etc/apt/sources.list.d/debian.sources \&\& apt-get update#' \
     -e 's#npm ci$#npm ci --registry=https://registry.npmmirror.com#' \
     -e 's#pip install -r#pip install -i https://mirrors.aliyun.com/pypi/simple/ -r#' \
     docker/Dockerfile > docker/Dockerfile.cn
 sudo docker build -f docker/Dockerfile.cn -t dsa:local .
 ```
+
+这里的基础镜像来自第三方加速站 DaoCloud。如果它不可用，把命令里的 `docker.m.daocloud.io` 换成你的云厂商提供的地址，再重新执行。
+
+**服务器需要通过代理访问外网时**，构建命令要单独带上代理。`/etc/docker/daemon.json` 里的代理只用于拉取镜像，不会传给构建过程中的 `pip`、`npm`：
+
+```bash
+PROXY=http://代理IP:端口
+sudo docker build \
+  --build-arg HTTP_PROXY=$PROXY \
+  --build-arg HTTPS_PROXY=$PROXY \
+  --build-arg NO_PROXY=mirrors.aliyun.com,pypi.tuna.tsinghua.edu.cn,npmmirror.com \
+  -f docker/Dockerfile.cn -t dsa:local .
+```
+
+`NO_PROXY` 里的国内软件源会直连，不走代理；换成其他源时，把它的域名也加进去。代理参数不能省略，因为有一个 Python 依赖只能从 GitHub 下载。代理地址不能写 `127.0.0.1`，在构建过程中它指的不是服务器本身。这些参数只在构建时有效，不会保存到镜像里。
 
 构建要下载几百 MB 的依赖，耗时主要取决于网速。中断后重新执行同一条命令，已完成的步骤会直接复用。
 
@@ -143,6 +151,17 @@ curl -f http://127.0.0.1:8000/api/health
 ```
 
 > `127.0.0.1:8000:8000` 里的 `127.0.0.1` 不要去掉。Docker 开放的端口会绕过 `ufw`，去掉后 8000 端口可能直接暴露到公网。
+
+**运行时也需要代理时**（例如使用 Gemini、Yahoo Finance），在 `data/runtime.env` 里改好前三行，再新增最后一行，然后重启容器。`daemon.json` 和构建时的代理对运行中的程序都不起作用：
+
+```env
+USE_PROXY=true
+PROXY_HOST=代理IP
+PROXY_PORT=代理端口
+NO_PROXY=gtimg.cn,aicubes.cn,deepseek.com
+```
+
+东方财富、新浪、Tushare 等国内行情源会自动直连。腾讯行情、同花顺和 DeepSeek 不在自动直连的范围内，所以要写进 `NO_PROXY`。
 
 ## 6. 设置管理员密码
 
@@ -245,7 +264,7 @@ sudo docker tag dsa:local dsa:prev          # 保留旧镜像，方便回退
 sudo docker build -f docker/Dockerfile -t dsa:local . && ~/dsa-start.sh
 ```
 
-国内服务器先重新执行第 4 步的 `sed` 命令，再把这里的 `docker/Dockerfile` 换成 `docker/Dockerfile.cn`。
+国内服务器先重新执行第 4 步的 `sed` 命令，再把这里的 `docker/Dockerfile` 换成 `docker/Dockerfile.cn`；构建时用了代理的，同样带上第 4 步的 `--build-arg` 参数。
 
 新版本有问题时，换回旧镜像：
 
@@ -277,7 +296,9 @@ sudo tar xzf ~/dsa-backup-日期.tar.gz -C ~/dsa-deploy
 
 | 现象 | 处理 |
 | --- | --- |
-| 拉取 `python`、`node` 镜像超时 | 第 1 步的镜像加速没有生效，用 `sudo docker info` 查看 `Registry Mirrors` |
+| 构建时卡在 `docker.io/...`，提示 `context deadline exceeded` | 连不上 Docker Hub，改用第 4 步的国内服务器命令 |
+| 安装 Python 依赖时，下载 `github.com` 上的文件报 `403` 或超时 | 构建过程访问不了 GitHub，按第 4 步带上代理参数 |
+| 构建时从 `docker.m.daocloud.io` 下载失败 | 稍后重试，或按第 4 步换一个镜像地址 |
 | 构建时提示 `Killed` 或 `exit code 137` | 内存不足，增加 swap，或在其他机器上构建 |
 | 容器反复重启 | 用 `sudo docker logs --tail 50 dsa` 看最后的报错 |
 | Nginx 返回 `502` | 容器没有启动好，先执行第 5 步的健康检查 |
