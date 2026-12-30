@@ -2891,8 +2891,8 @@ const HomePage: React.FC = () => {
       data-testid="home-dashboard"
       className="flex h-[calc(100vh-5rem)] w-full flex-col overflow-hidden md:flex-row sm:h-[calc(100vh-5.5rem)] lg:h-[calc(100vh-2rem)]"
     >
-      <div className="flex-1 flex flex-col min-h-0 min-w-0 max-w-full lg:max-w-6xl mx-auto w-full">
-        <header className="relative z-30 flex min-w-0 flex-shrink-0 items-center overflow-visible px-3 py-3 md:px-4 md:py-4">
+      <div className="flex-1 flex flex-col min-h-0 min-w-0 w-full max-w-full">
+        <header className="relative z-30 flex min-w-0 flex-shrink-0 items-center overflow-visible pb-3">
           <div className="flex min-w-0 flex-1 flex-col gap-2.5 md:flex-row md:items-center">
             <div className="flex min-w-0 flex-1 items-center gap-2.5">
               <button
@@ -3007,7 +3007,7 @@ const HomePage: React.FC = () => {
         </header>
 
         {localizedInputError || (localizedDuplicateError && duplicateBannerVisible) ? (
-          <div className="px-3 pb-2 md:px-4">
+          <div className="pb-3">
             {localizedInputError ? (
               <InlineAlert
                 variant="danger"
@@ -3038,7 +3038,7 @@ const HomePage: React.FC = () => {
         ) : null}
 
         {setupNeedsAction ? (
-          <div className="px-3 pb-2 md:px-4">
+          <div className="pb-3">
             <InlineAlert
               variant="warning"
               title={t('home.setupIncomplete')}
@@ -3063,7 +3063,7 @@ const HomePage: React.FC = () => {
         ) : null}
 
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <div className="hidden min-h-0 w-64 shrink-0 flex-col overflow-hidden pl-4 pb-4 md:flex lg:w-72">
+          <div className="hidden min-h-0 w-64 shrink-0 flex-col overflow-hidden md:flex lg:w-72 2xl:w-[26rem]">
             {sidebarContent}
           </div>
 
@@ -3082,7 +3082,7 @@ const HomePage: React.FC = () => {
           <section
             ref={dashboardScrollRef}
             data-testid="home-dashboard-scroll"
-            className="flex-1 min-w-0 min-h-0 overflow-x-auto overflow-y-auto px-3 pb-4 md:px-6 touch-pan-y"
+            className="flex-1 min-w-0 min-h-0 overflow-x-auto overflow-y-auto pb-4 md:pl-4 md:pr-1 touch-pan-y"
           >
             {deepLinkFallbackNotice ? (
               <div className="mb-3" data-testid="deep-link-fallback-notice">
@@ -3147,7 +3147,7 @@ const HomePage: React.FC = () => {
                 <DashboardStateBlock title={t('home.loadingReport')} loading />
               </div>
             ) : !marketReviewReport && selectedReport ? (
-              <div className={isHistoryTrendOpen ? 'max-w-6xl space-y-4 pb-8' : 'max-w-4xl space-y-4 pb-8'}>
+              <div className="space-y-4 pb-8">
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {!isMarketReviewHistoryReport ? (
                     <>
@@ -3191,7 +3191,7 @@ const HomePage: React.FC = () => {
                     variant="home-action-ai"
                     size="sm"
                     disabled={selectedReport.meta.id === undefined || isHistoryTrendUnavailable}
-                    className={isHistoryTrendOpen ? 'border-primary/70 bg-primary/15 text-primary shadow-glow-cyan' : undefined}
+                    className={isHistoryTrendOpen ? 'border-primary/70 bg-primary/15 text-primary' : undefined}
                     onClick={() => {
                       if (isHistoryTrendOpen) {
                         closeHistoryTrend();
@@ -3248,7 +3248,7 @@ const HomePage: React.FC = () => {
                 )}
               </div>
             ) : !marketReviewReport && showSamplePreview ? (
-              <div className="max-w-4xl space-y-4 pb-8">
+              <div className="space-y-4 pb-8">
                 <InlineAlert
                   variant="info"
                   title={t('home.sampleBannerTitle')}

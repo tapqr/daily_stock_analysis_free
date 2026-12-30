@@ -14,6 +14,7 @@ import { ThemeToggle } from '../theme/ThemeToggle';
 type SidebarNavProps = {
   collapsed?: boolean;
   onNavigate?: () => void;
+  onOpenPalette?: () => void;
   variant?: 'default' | 'rail';
 };
 
@@ -31,6 +32,8 @@ type NavGroup = {
   labelKey: UiTextKey;
   items: NavItem[];
 };
+
+const PALETTE_SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 
 const NAV_GROUPS: NavGroup[] = [
   {
@@ -64,7 +67,7 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
-export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNavigate, variant = 'default' }) => {
+export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNavigate, onOpenPalette, variant = 'default' }) => {
   const { authEnabled, logout } = useAuth();
   const location = useLocation();
   const { t } = useUiLanguage();
@@ -72,44 +75,47 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const isRail = variant === 'rail';
   const itemBaseClass = cn(
-    'group relative flex h-[var(--nav-item-height)] w-full items-center overflow-hidden rounded-2xl border border-transparent text-sm leading-none text-secondary-text transition-all',
-    isRail
-      ? 'justify-center gap-2.5 px-2'
-      : collapsed
-        ? 'justify-center px-0'
-        : 'gap-3 px-[var(--nav-item-padding-x)]'
+    'group relative flex h-[var(--nav-item-height)] w-full items-center overflow-hidden rounded-lg text-sm leading-none text-secondary-text transition-colors',
+    collapsed ? 'justify-center px-0' : 'gap-3 px-[var(--nav-item-padding-x)]'
   );
   const itemInteractiveClass = cn(
     itemBaseClass,
     'hover:bg-[var(--nav-hover-bg)] hover:text-foreground'
   );
-  const itemActiveClass = 'border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] font-medium text-[hsl(var(--primary))]';
+  const itemActiveClass = 'bg-[var(--nav-active-bg)] font-medium text-foreground';
   const itemIconClass = cn(isRail ? 'h-[18px] w-[18px]' : 'h-5 w-5', 'shrink-0');
-  const itemLabelClass = cn('truncate', isRail ? 'text-center' : '');
+  const itemLabelClass = 'truncate';
 
   return (
-    <div className={cn('flex min-h-0 w-full flex-col', isRail ? '' : 'h-full')}>
+    <div className={'flex h-full min-h-0 w-full flex-col'}>
       <div
         className={cn(
-          'flex shrink-0 items-center',
-          isRail ? 'mb-5 justify-center gap-2 pt-1' : 'mb-4 gap-2 px-1',
-          collapsed || isRail ? 'justify-center' : ''
+          'mb-3 flex h-8 shrink-0 items-center gap-2.5 px-2',
+          collapsed ? 'justify-center' : ''
         )}
       >
-        <div
-          className={cn(
-            'flex items-center justify-center bg-primary-gradient text-[hsl(var(--primary-foreground))] shadow-[0_12px_28px_var(--nav-brand-shadow)]',
-            isRail ? 'h-9 w-9 rounded-[1rem]' : 'h-10 w-10 rounded-2xl'
-          )}
-        >
-          <BarChart3 className={cn(isRail ? 'h-[19px] w-[19px]' : 'h-5 w-5')} />
+        <div className="flex h-7 w-7 items-center justify-center rounded bg-primary text-primary-foreground">
+          <BarChart3 className="h-4 w-4" />
         </div>
         {!collapsed ? (
-          <p className={cn('min-w-0 truncate font-semibold text-foreground', isRail ? 'text-[0.95rem] leading-none' : 'text-sm')}>DSA</p>
+          <p className="min-w-0 truncate text-base font-semibold leading-none text-foreground">DSA</p>
         ) : null}
       </div>
 
-      <nav className={cn('flex flex-col gap-1.5', isRail ? 'min-h-0 overflow-y-auto' : 'flex-1')} aria-label={t('layout.mainNav')}>
+      {onOpenPalette ? (
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          aria-label={t('palette.open')}
+          className="mb-3 flex h-9 w-full shrink-0 items-center gap-2 rounded-lg border border-border px-2.5 text-sm text-secondary-text transition-colors hover:bg-hover hover:text-foreground"
+        >
+          <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('palette.triggerLabel')}</span>
+          <kbd className="ml-auto shrink-0 font-sans text-[11px] text-muted-text">{PALETTE_SHORTCUT}</kbd>
+        </button>
+      ) : null}
+
+      <nav className={cn('flex flex-col gap-0.5', isRail ? 'min-h-0 flex-1 overflow-y-auto' : 'flex-1')} aria-label={t('layout.mainNav')}>
         {NAV_GROUPS.map((group, groupIndex) => (
           <React.Fragment key={group.key}>
             {!collapsed && !isRail ? (
@@ -122,7 +128,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
                 {t(group.labelKey)}
               </p>
             ) : groupIndex > 0 ? (
-              <div className="my-1 border-t border-border/40" aria-hidden="true" />
+              <div className="my-1.5 shrink-0 border-t border-border" aria-hidden="true" />
             ) : null}
             {group.items.map(({ key, labelKey, to, icon: Icon, exact, badge }) => {
               const label = t(labelKey);
@@ -150,7 +156,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
                           tone="info"
                           data-testid="chat-completion-badge"
                           className={cn(
-                            'absolute right-3 border-2 border-background shadow-[0_0_10px_var(--nav-indicator-shadow)]',
+                            'absolute right-3 border-2 border-background',
                             collapsed ? 'right-2 top-2' : ''
                           )}
                           aria-label={t('layout.newChatMessage')}
@@ -166,7 +172,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
 
       </nav>
 
-      <div className="mt-1.5 flex shrink-0 flex-col gap-1.5">
+      <div className="mt-1.5 flex shrink-0 flex-col gap-0.5">
         <ThemeToggle
           variant={isRail ? 'rail' : 'nav'}
           collapsed={collapsed}
@@ -181,7 +187,6 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
           collapsed={collapsed}
           wrapperClassName="w-full"
           triggerClassName={itemInteractiveClass}
-          triggerActiveClassName={itemActiveClass}
           iconClassName={itemIconClass}
           labelClassName={itemLabelClass}
         />
@@ -194,7 +199,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
           className={cn(
             itemInteractiveClass,
             'shrink-0',
-            isRail ? 'mt-1.5' : 'mt-5'
+            isRail ? 'mt-0.5' : 'mt-5'
           )}
         >
           <LogOut className={itemIconClass} />

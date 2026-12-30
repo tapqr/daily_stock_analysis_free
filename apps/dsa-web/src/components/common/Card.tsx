@@ -13,7 +13,7 @@ interface CardProps {
 }
 
 /**
- * Card component with terminal-inspired variants and optional hover styling.
+ * Flat bordered card with an optional hover border.
  */
 export const Card: React.FC<CardProps> = ({
   title,
