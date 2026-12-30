@@ -27,7 +27,7 @@ import type { UiTextKey, UiTextParams } from '../../i18n/uiText';
 import { isWatchlistRowPendingAnalysis } from './watchlistRowState';
 
 export type HomeWorkspaceTab = 'watchlist' | 'today' | 'history';
-export type WatchlistAnalyzeMode = 'all' | 'pending';
+export type WatchlistAnalyzeMode = 'all' | 'pending' | { code: string };
 
 export interface HomeWatchlistRow {
   code: string;
@@ -245,11 +245,13 @@ const WatchlistSignalCell: React.FC<{ signal: WatchlistSignal }> = ({ signal }) 
 
 const WatchlistRowItem: React.FC<{
   row: HomeWatchlistRow;
+  onAnalyze: (code: string) => void;
   onRemove: (code: string) => Promise<void>;
   onOpenDetail: (row: HomeWatchlistRow) => void;
+  analyzeDisabled: boolean;
   disabled: boolean;
   selected: boolean;
-}> = ({ row, onRemove, onOpenDetail, disabled, selected }) => {
+}> = ({ row, onAnalyze, onRemove, onOpenDetail, analyzeDisabled, disabled, selected }) => {
   const { t } = useUiLanguage();
   const signalDescriptionId = useId();
   const taskLabel = getTaskStatusLabel(row.activeTask, t);
@@ -352,6 +354,17 @@ const WatchlistRowItem: React.FC<{
       </button>
       <div className="flex shrink-0 items-start gap-1.5">
         <ScoreBadge item={item} />
+        <Button
+          type="button"
+          variant="ghost"
+          size="xsm"
+          className="h-7 w-7 px-0"
+          disabled={analyzeDisabled || Boolean(row.activeTask)}
+          aria-label={t('watchlist.analyzeOneAria', { name: stockName ?? row.code })}
+          onClick={() => onAnalyze(row.code)}
+        >
+          <Play className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+        </Button>
         <Button
           type="button"
           variant="ghost"
@@ -681,6 +694,8 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
                 <WatchlistRowItem
                   key={row.code}
                   row={row}
+                  onAnalyze={(code) => void onAnalyzeWatchlist({ code })}
+                  analyzeDisabled={watchlistLoading || isBatchAnalyzing}
                   onRemove={async (code) => {
                     setWorkspaceNotice(null);
                     await onRemoveFromWatchlist(code);

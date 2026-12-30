@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import WatchlistPage from '../WatchlistPage';
 
@@ -24,9 +25,18 @@ vi.mock('../../hooks/useStockIndex', () => ({
   useStockIndex: () => ({ index: stockIndex, loading: false, error: null, fallback: false, loaded: true }),
 }));
 
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{JSON.stringify([location.pathname, location.state])}</output>;
+}
+
+function renderInRouter() {
+  render(<MemoryRouter initialEntries={['/watchlist']}><WatchlistPage /><LocationProbe /></MemoryRouter>);
+}
+
 async function renderPage(codes: string[]) {
   getWatchlist.mockResolvedValue(codes);
-  render(<WatchlistPage />);
+  renderInRouter();
   await waitFor(() => expect(screen.getByLabelText('添加自选股')).toBeEnabled());
 }
 
@@ -72,6 +82,16 @@ describe('WatchlistPage', () => {
     expect(saveWatchlist).not.toHaveBeenCalled();
   });
 
+  it('hands a single stock to the home page for analysis', async () => {
+    await renderPage(['600519', 'ZZZZ']);
+    fireEvent.click(screen.getByRole('button', { name: '分析 贵州茅台' }));
+    expect(JSON.parse(screen.getByTestId('location').textContent ?? '')).toEqual([
+      '/',
+      { stockCode: '600519', stockName: '贵州茅台', autoAnalyze: true },
+    ]);
+    expect(saveWatchlist).not.toHaveBeenCalled();
+  });
+
   it('reorders and removes single rows', async () => {
     await renderPage(['600519', 'AAPL', '00700']);
     fireEvent.click(screen.getByRole('button', { name: '置顶 腾讯控股' }));
@@ -104,7 +124,7 @@ describe('WatchlistPage', () => {
 
   it('blocks editing when the list cannot be loaded', async () => {
     getWatchlist.mockRejectedValueOnce(new Error('offline'));
-    render(<WatchlistPage />);
+    renderInRouter();
     expect(await screen.findByText('自选股加载失败，请重试。')).toBeInTheDocument();
     expect(screen.queryByText('还没有自选股')).not.toBeInTheDocument();
     expect(screen.getByLabelText('添加自选股')).toBeDisabled();

@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, ArrowUpToLine, Plus, RefreshCw, Star, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpToLine, Play, Plus, RefreshCw, Star, Trash2 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { getParsedApiError } from '../api/error';
 import {
   AppPage,
@@ -40,6 +41,7 @@ function toStoredCode(item: StockIndexItem): string {
 
 const WatchlistPage: React.FC = () => {
   const { language, t } = useUiLanguage();
+  const navigate = useNavigate();
   const { index } = useStockIndex();
   const getCodeKey = useCallback(
     (code: string) => resolveRegisteredIndexCanonical(index, code) ?? toAssetAwareCodeKey(code),
@@ -144,6 +146,11 @@ const WatchlistPage: React.FC = () => {
     }
   };
 
+  /** The home page starts the analysis and shows its progress and report. */
+  const handleAnalyze = (code: string, stockName?: string) => {
+    navigate('/', { state: { stockCode: code, stockName, autoAnalyze: true } });
+  };
+
   const toggle = (code: string) => {
     setSelected((previous) => {
       const next = new Set(previous);
@@ -242,8 +249,22 @@ const WatchlistPage: React.FC = () => {
                     </p>
                     <p className="truncate font-mono text-xs text-secondary-text">{code}</p>
                   </div>
-                  {item ? <MarketBadge market={item.assetType === 'index' ? 'INDEX' : item.market} language={language} /> : null}
+                  {item ? (
+                    <span className="hidden sm:inline-flex">
+                      <MarketBadge market={item.assetType === 'index' ? 'INDEX' : item.market} language={language} />
+                    </span>
+                  ) : null}
                   <div className="flex shrink-0 items-center">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={t('watchlist.analyzeOneAria', { name })}
+                      disabled={isBusy}
+                      onClick={() => handleAnalyze(code, item?.nameZh)}
+                    >
+                      <Play className="h-4 w-4 text-primary" />
+                      <span className="hidden sm:inline">{t('home.analyze')}</span>
+                    </Button>
                     <Button
                       variant="ghost"
                       size="sm"

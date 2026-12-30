@@ -642,9 +642,9 @@ describe('HomePage', () => {
     }
   });
 
-  it('names a newly added watchlist stock from the stock index before its first report', async () => {
+  it('names a newly added watchlist stock from the stock index and analyzes it alone', async () => {
     stockIndexItems = [{ canonicalCode: '002555.SZ', displayCode: '002555', nameZh: '三七互娱', market: 'CN', active: true, assetType: 'stock' }];
-    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['002555']);
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['002555', '600519']);
     vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
     vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
 
@@ -659,6 +659,12 @@ describe('HomePage', () => {
     const row = within(await screen.findByTestId('watchlist-row-002555'));
     expect(row.getByText('三七互娱')).toBeInTheDocument();
     expect(row.getAllByText('002555')).toHaveLength(1);
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({ taskId: 'task-1', status: 'pending', message: '分析任务已加入队列: 002555' });
+    fireEvent.click(row.getByRole('button', { name: '分析 三七互娱' }));
+    expect(await screen.findByText('已提交 1 个任务，0 个正在运行')).toBeInTheDocument();
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledTimes(1);
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({ stockCodes: ['002555'] }));
   });
 
   it('treats timezone-less stock-bar timestamps as Shanghai local time for watchlist pending state', async () => {

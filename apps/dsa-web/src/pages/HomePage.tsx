@@ -2620,7 +2620,9 @@ const HomePage: React.FC = () => {
       return;
     }
 
-    const sourceCodes = mode === 'pending' ? pendingWatchlistCodes : watchlistState.watchlistCodes;
+    const sourceCodes = typeof mode === 'object'
+      ? [mode.code]
+      : mode === 'pending' ? pendingWatchlistCodes : watchlistState.watchlistCodes;
     const seen = new Set<string>();
     const targetCodes = sourceCodes.filter((code) => {
       const key = getWatchlistCodeKey(code);
