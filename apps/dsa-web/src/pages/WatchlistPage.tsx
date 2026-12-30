@@ -21,6 +21,7 @@ import { useStockIndex } from '../hooks/useStockIndex';
 import { useWatchlist } from '../hooks/useWatchlist';
 import type { StockIndexItem } from '../types/stockIndex';
 import {
+  buildStockIndexByKey,
   resolveRegisteredIndexCanonical,
   resolveStockNameFromIndex,
   toAssetAwareCodeKey,
@@ -58,13 +59,7 @@ const WatchlistPage: React.FC = () => {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
 
-  const itemByKey = useMemo(() => {
-    const items = new Map<string, StockIndexItem>();
-    for (const item of index) {
-      items.set(toAssetAwareCodeKey(item.canonicalCode, item.assetType === 'index' ? 'index' : 'stock'), item);
-    }
-    return items;
-  }, [index]);
+  const itemByKey = useMemo(() => buildStockIndexByKey(index), [index]);
 
   const rows = useMemo(
     () => codes.map((code) => ({ code, item: itemByKey.get(getCodeKey(code)) })),

@@ -40,6 +40,8 @@ export interface HomeWatchlistRow {
    * always selects its own alias-form row and never a same-code stock row.
    */
   identityKey?: string;
+  /** Name from the stock index; the report name is only used when this is missing. */
+  indexName?: string;
   latestItem?: StockBarItem;
   analyzedToday: boolean;
   isTodayStatusLoading?: boolean;
@@ -254,7 +256,7 @@ const WatchlistRowItem: React.FC<{
   const isLatestDetailLoading = Boolean(row.isTodayStatusLoading);
   const isLatestDetailUnavailable = !isLatestDetailLoading && Boolean(row.isTodayStatusUnknown);
   const item = isLatestDetailLoading || isLatestDetailUnavailable ? undefined : row.latestItem;
-  const stockName = row.latestItem?.stockName || row.code;
+  const stockName = [row.indexName, row.latestItem?.stockName].find((name) => name && name !== row.code);
   const canOpenDetail = typeof item?.id === 'number';
   const signals = buildWatchlistRowSignals({
     row,
@@ -299,7 +301,7 @@ const WatchlistRowItem: React.FC<{
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-sm font-semibold text-foreground">
-              {truncateStockName(stockName)}
+              {stockName ? truncateStockName(stockName) : row.code}
             </span>
             {row.isTodayStatusLoading ? (
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-text" aria-label={t('watchlist.todayStatusLoading')} />
@@ -312,10 +314,10 @@ const WatchlistRowItem: React.FC<{
             )}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-2">
-            <span className="font-mono text-[11px] text-secondary-text">{row.code}</span>
+            {stockName ? <span className="font-mono text-[11px] text-secondary-text">{row.code}</span> : null}
             {item?.lastAnalysisTime ? (
               <>
-                <span className="h-1 w-1 rounded-full bg-subtle-hover" />
+                {stockName ? <span className="h-1 w-1 rounded-full bg-subtle-hover" /> : null}
                 <span className="text-[11px] text-muted-text">{formatDateTime(item.lastAnalysisTime)}</span>
               </>
             ) : null}

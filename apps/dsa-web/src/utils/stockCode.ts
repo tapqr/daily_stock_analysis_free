@@ -1,3 +1,5 @@
+import type { StockIndexItem } from '../types/stockIndex';
+
 /**
  * Normalize stock code by stripping exchange prefixes/suffixes.
  *
@@ -339,6 +341,14 @@ export function toAssetAwareCodeKey(
     return foldIndexKey(trimmed);
   }
   return stockCodeMatchKey(trimmed);
+}
+
+/** Index items by asset-aware key, so an index never shares an entry with a same-digit stock. */
+export function buildStockIndexByKey(index: readonly StockIndexItem[]): Map<string, StockIndexItem> {
+  return new Map(index.map((item) => [
+    toAssetAwareCodeKey(item.canonicalCode, item.assetType === 'index' ? 'index' : 'stock'),
+    item,
+  ]));
 }
 
 /**

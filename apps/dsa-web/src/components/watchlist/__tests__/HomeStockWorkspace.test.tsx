@@ -232,6 +232,34 @@ describe('HomeStockWorkspace', () => {
     );
   });
 
+  it('names rows from the stock index first and never repeats the code', () => {
+    renderWorkspace({
+      watchlistRows: [
+        { code: '002555', indexName: '三七互娱', analyzedToday: false },
+        { code: 'ZZZZ', analyzedToday: false },
+        {
+          code: '600519',
+          indexName: '贵州茅台',
+          latestItem: { id: 1, stockCode: '600519', stockName: '报告里的名称', analysisCount: 1 },
+          analyzedToday: true,
+        },
+        {
+          code: 'NEWCO',
+          latestItem: { id: 2, stockCode: 'NEWCO', stockName: '未收录公司', analysisCount: 1 },
+          analyzedToday: true,
+        },
+      ],
+    });
+
+    const named = within(screen.getByTestId('watchlist-row-002555'));
+    expect(named.getByText('三七互娱')).toBeInTheDocument();
+    expect(named.getAllByText('002555')).toHaveLength(1);
+    expect(within(screen.getByTestId('watchlist-row-ZZZZ')).getAllByText('ZZZZ')).toHaveLength(1);
+    expect(within(screen.getByTestId('watchlist-row-600519')).getByText('贵州茅台')).toBeInTheDocument();
+    expect(screen.queryByText('报告里的名称')).not.toBeInTheDocument();
+    expect(within(screen.getByTestId('watchlist-row-NEWCO')).getByText('未收录公司')).toBeInTheDocument();
+  });
+
   it('shows an explicit notice when a watchlist row has no detail yet', async () => {
     const { onHistoryItemClick } = renderWorkspace({
       watchlistRows: [{

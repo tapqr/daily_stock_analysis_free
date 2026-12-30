@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Router } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
@@ -640,6 +640,25 @@ describe('HomePage', () => {
     } finally {
       delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     }
+  });
+
+  it('names a newly added watchlist stock from the stock index before its first report', async () => {
+    stockIndexItems = [{ canonicalCode: '002555.SZ', displayCode: '002555', nameZh: '三七互娱', market: 'CN', active: true, assetType: 'stock' }];
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['002555']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+
+    const row = within(await screen.findByTestId('watchlist-row-002555'));
+    expect(row.getByText('三七互娱')).toBeInTheDocument();
+    expect(row.getAllByText('002555')).toHaveLength(1);
   });
 
   it('treats timezone-less stock-bar timestamps as Shanghai local time for watchlist pending state', async () => {

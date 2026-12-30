@@ -62,6 +62,7 @@ import {
   FALLBACK_REGISTERED_INDICES,
   FALLBACK_UNAMBIGUOUS_BARE_JPKR_CODES,
   normalizeStockCode,
+  buildStockIndexByKey,
   resolveRegisteredIndexCanonical,
   resolveStockNameFromIndex,
   resolveUnambiguousBareJpKrStockCode,
@@ -581,6 +582,8 @@ const HomePage: React.FC = () => {
     },
     [stockIndexItems],
   );
+
+  const stockIndexItemByKey = useMemo(() => buildStockIndexByKey(stockIndexItems), [stockIndexItems]);
 
   const getWatchlistCodeKey = useCallback(
     (code: string | null | undefined): string => getWatchlistCodeIdentity(code).key,
@@ -2532,6 +2535,7 @@ const HomePage: React.FC = () => {
         // canonical selected report against an alias-form raw watchlist row
         // (e.g. `000016.SH` -> identityKey `sh000016`) without re-parsing.
         identityKey: identity.key,
+        indexName: stockIndexItemByKey.get(key)?.nameZh,
         latestItem,
         analyzedToday: !isTodayStatusLoading && !isTodayStatusUnknown && getShanghaiDateKey(latestItem?.lastAnalysisTime) === todayDateKey,
         isTodayStatusLoading,
@@ -2547,6 +2551,7 @@ const HomePage: React.FC = () => {
     stockBarRefreshFailed,
     getWatchlistCodeIdentity,
     stockBarItemByCode,
+    stockIndexItemByKey,
     todayDateKey,
     watchlistHistoryItemsByCode,
     watchlistHistoryLookupState,
