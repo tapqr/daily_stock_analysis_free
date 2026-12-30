@@ -55,7 +55,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
 
   await page.goto('/');
   const toggle = page.getByRole('button', { name: 'Levels Chart' });
-  const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+  const card = page.locator('.terminal-card').filter({ has: page.getByTestId('price-level-overview') }).last();
   await expect(toggle).toHaveAttribute('aria-expanded', 'false', { timeout: 15000 });
   expect(historyRequests).toBe(0);
   const request = page.waitForRequest('**/api/v1/stocks/EXAMPLE/history?*');
@@ -232,7 +232,7 @@ test('saved report fetches price levels on demand and recovers from empty and fa
   await page.setViewportSize({ width: 900, height: 900 });
   await expect(assertLabelsClear).toPass({ timeout: 2500 });
   await expect(assertDetailLines).toPass({ timeout: 2500 });
-  await page.setViewportSize({ width: 390, height: 900 });
+  await page.setViewportSize({ width: 320, height: 900 });
   const key = card.getByTestId('price-detail-legend');
   await expect(key.locator('li')).toHaveCount(5);
   await expect(key.getByText('Close 85.85', { exact: true })).toBeVisible();
@@ -305,7 +305,7 @@ for (const language of ['en', 'ko'] as const) {
     });
     await page.goto('/');
     const toggle = page.getByRole('button', { name: korean ? '가격대 차트' : 'Levels Chart' });
-    const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+    const card = page.locator('.terminal-card').filter({ has: page.getByTestId('price-level-overview') }).last();
     await toggle.click();
     await card.getByRole('button', { name: korean ? '전체' : 'All', exact: true }).click();
     const detail = card.getByTestId('price-level-detail');
@@ -437,7 +437,7 @@ for (const sample of clusteredPrices) {
     await page.setViewportSize({ width: 1600, height: 1000 });
     await page.goto('/');
     const toggle = page.getByRole('button', { name: 'Levels Chart' });
-    const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+    const card = page.locator('.terminal-card').filter({ has: page.getByTestId('price-level-overview') }).last();
     await toggle.click();
     await card.getByRole('button', { name: 'All', exact: true }).click();
     const detail = card.getByTestId('price-level-detail');
@@ -497,7 +497,7 @@ for (const sample of clusteredPrices) {
       await expectEachStrokeVisible(overview, 2);
       await page.mouse.move(0, 0);
       await overview.screenshot({ path: testInfo.outputPath('overview-exact-prices.png'), animations: 'disabled' });
-      await page.setViewportSize({ width: 390, height: 900 });
+      await page.setViewportSize({ width: 320, height: 900 });
       await expect(overview.getByTestId(`level-label-${Number(sample.buy)}`)).toHaveCount(0);
       await expect(card.getByText('Ideal Buy:', { exact: true }).locator('..').locator('strong')).toHaveText(String(Number(sample.buy)));
       await expect(card.getByText('Stop Loss:', { exact: true }).locator('..').locator('strong')).toHaveText(String(Number(sample.stop)));
@@ -569,7 +569,7 @@ test('focus preserves selected overlay paths and recovers across window and rang
   });
   await page.goto('/');
   const toggle = page.getByRole('button', { name: 'Levels Chart' });
-  const card = page.locator('.terminal-card').filter({ has: toggle }).last();
+  const card = page.locator('.terminal-card').filter({ has: page.getByTestId('price-level-overview') }).last();
   await toggle.click();
   const overview = card.getByTestId('price-level-overview');
   const ma60 = card.getByRole('button', { name: 'MA60', exact: true });

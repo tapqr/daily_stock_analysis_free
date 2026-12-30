@@ -253,7 +253,7 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string; la
         </span>
       </div>
       {phaseText ? (
-        <div className="mt-3 border-t border-white/10 pt-2 text-xs text-muted-text">
+        <div className="mt-3 border-t border-border pt-2 text-xs text-muted-text">
           {formatUiText(text.phaseDistribution, { text: phaseText })}
         </div>
       ) : null}
@@ -782,7 +782,7 @@ const BacktestPage: React.FC = () => {
       </header>
 
       {/* Main content */}
-      <main className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-3 lg:flex-row">
+      <main className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden pt-3 lg:flex-row">
         {/* Left sidebar - Performance */}
         <div className="flex max-h-[38vh] flex-col gap-3 overflow-y-auto lg:max-h-none lg:w-60 lg:flex-shrink-0">
           {isLoadingPerf ? (
@@ -847,7 +847,7 @@ const BacktestPage: React.FC = () => {
                 </div>
                 <span className="backtest-table-scroll-hint">{text.scrollHint}</span>
               </div>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-surface-elevated/35 px-3 py-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-elevated/35 px-3 py-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-1 text-[11px] text-muted-text">{qt.outcomeFilterLabel}:</span>
                   {(
@@ -866,7 +866,7 @@ const BacktestPage: React.FC = () => {
                       className={`rounded-lg border px-2 py-1 text-xs transition-colors ${
                         outcomeFilter === key
                           ? 'border-primary/50 bg-primary/15 text-primary font-medium'
-                          : 'border-white/10 bg-transparent text-secondary-text hover:border-white/25'
+                          : 'border-border bg-transparent text-secondary-text hover:border-primary/40'
                       }`}
                     >
                       {label}
@@ -892,7 +892,7 @@ const BacktestPage: React.FC = () => {
                 </div>
               </div>
               {filteredSortedResults.length === 0 ? (
-                <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/15 bg-surface-elevated/30 py-10 text-xs text-muted-text">
+                <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface-elevated/30 py-10 text-xs text-muted-text">
                   <span>{qt.noFilteredRows}</span>
                   <button
                     type="button"
@@ -960,7 +960,7 @@ const BacktestPage: React.FC = () => {
                                     onClick={() => toggleRowExpand(row.analysisHistoryId)}
                                     aria-expanded={isExpanded}
                                     aria-label={isExpanded ? qt.collapseDetailAria : qt.expandDetailAria}
-                                    className="rounded-md p-1 text-muted-text transition-colors hover:bg-white/10 hover:text-foreground"
+                                    className="rounded-md p-1 text-muted-text transition-colors hover:bg-hover hover:text-foreground"
                                   >
                                     {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                                   </button>
@@ -1017,7 +1017,7 @@ const BacktestPage: React.FC = () => {
                             </tr>
                             {isExpanded && (
                               <tr className="bg-surface-elevated/45">
-                                <td colSpan={8} className="border-b border-white/10 px-4 py-3 text-xs">
+                                <td colSpan={8} className="border-b border-border px-4 py-3 text-xs">
                                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-semibold text-foreground">{qt.replayTitle}</span>
                                     <a

@@ -140,7 +140,7 @@ const EquityCurveChart: React.FC<{
   const fillColor = chartData.isPositive ? 'hsl(var(--color-success) / 0.12)' : 'hsl(var(--color-danger) / 0.12)';
 
   return (
-    <div className="rounded-xl border border-white/10 bg-surface-elevated/40 p-2.5">
+    <div className="rounded-xl border border-border bg-surface-elevated/40 p-2.5">
       <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
         <span className="flex items-center gap-1.5 font-medium text-secondary-text">
           <TrendingUp className="h-3.5 w-3.5 text-primary" />
@@ -247,7 +247,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
         : '--';
 
   return (
-    <Card variant="gradient" padding="sm" className="mb-3 border border-white/10">
+    <Card variant="gradient" padding="sm" className="mb-3 border border-border">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Activity className="h-4 w-4 text-primary" />
@@ -282,7 +282,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
             <>
               <p className="text-xs text-secondary-text">{sampleMethodNote}</p>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.cumulativeReturn}</div>
                   <div
                     className={`mt-0.5 font-mono text-sm font-semibold ${
@@ -297,14 +297,14 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.profitFactor}</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-primary">
                     {profitFactorDisplay}
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.expectancyPerTrade}</div>
                   <div
                     className={`mt-0.5 font-mono text-sm font-semibold ${
@@ -319,14 +319,14 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.sharpeAndSortino}</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-foreground">
                     {fmtRatio(quant.sharpeRatio)} / {fmtRatio(quant.sortinoRatio)}
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.maxDrawdownAndCalmar}</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-danger">
                     {fmtUnsignedPct(quant.maxDrawdownPct)}
@@ -335,7 +335,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/10 bg-surface-elevated/45 px-3 py-2">
+                <div className="rounded-xl border border-border bg-surface-elevated/45 px-3 py-2">
                   <div className="text-[11px] text-muted-text">{qt.payoffRatio}</div>
                   <div className="mt-0.5 font-mono text-sm font-semibold text-foreground">
                     {fmtRatio(quant.payoffRatio)}
@@ -350,7 +350,7 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
                   </div>
                 )}
 
-                <div className={`${hasRenderableCurve ? 'lg:col-span-5' : 'lg:col-span-12'} flex flex-col justify-between gap-2 rounded-xl border border-white/10 bg-surface-elevated/40 p-2.5 text-xs`}>
+                <div className={`${hasRenderableCurve ? 'lg:col-span-5' : 'lg:col-span-12'} flex flex-col justify-between gap-2 rounded-xl border border-border bg-surface-elevated/40 p-2.5 text-xs`}>
                   <div className="grid grid-cols-3 gap-2">
                     <div>
                       <div className="text-[11px] text-muted-text">{qt.avgWinLoss}</div>
@@ -380,13 +380,13 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
                   </div>
 
                   {exitEntries.length > 0 && (
-                    <div className="border-t border-white/10 pt-2">
+                    <div className="border-t border-border pt-2">
                       <div className="mb-1 text-[11px] text-muted-text">{qt.exitBreakdownTitle}</div>
                       <div className="flex flex-wrap gap-1.5">
                         {exitEntries.map(([reason, count]) => (
                           <span
                             key={reason}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-background/40 px-2 py-0.5 text-[11px] text-secondary-text"
+                            className="inline-flex items-center gap-1 rounded-lg border border-border bg-background/40 px-2 py-0.5 text-[11px] text-secondary-text"
                           >
                             <span>{qt.exitReasons[reason] ?? reason}</span>
                             <span className="font-mono font-semibold text-foreground">{count}</span>
@@ -399,20 +399,20 @@ export const BacktestQuantInsights: React.FC<BacktestQuantInsightsProps> = ({
               </div>
             </>
           ) : (
-            <div className="flex items-center gap-2 rounded-xl border border-dashed border-white/15 bg-surface-elevated/30 px-3 py-2 text-xs text-muted-text">
+            <div className="flex items-center gap-2 rounded-xl border border-dashed border-border bg-surface-elevated/30 px-3 py-2 text-xs text-muted-text">
               <ShieldAlert className="h-4 w-4 flex-shrink-0 text-warning" />
               <span>{qt.legacyMetricsHint}</span>
             </div>
           )}
 
           {adviceRows.length > 0 && (
-            <div className="rounded-xl border border-white/10 bg-surface-elevated/35 p-2.5">
+            <div className="rounded-xl border border-border bg-surface-elevated/35 p-2.5">
               <div className="mb-2 text-[11px] font-medium text-muted-text">{qt.adviceBreakdownTitle}</div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
                 {adviceRows.map((row) => (
                   <div
                     key={row.advice}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-background/35 px-2.5 py-1.5 text-xs"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background/35 px-2.5 py-1.5 text-xs"
                   >
                     <span className="truncate font-medium text-foreground">
                       {qt.adviceLabels[row.advice] ?? row.advice}

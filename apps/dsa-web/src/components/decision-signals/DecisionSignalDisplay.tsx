@@ -496,8 +496,8 @@ export const PortfolioSignalSummary: React.FC<PortfolioSignalSummaryProps> = ({ 
   }
   const actionLabel = getActionLabel(item, t);
   return (
-    <div className="min-w-[11rem] max-w-[18rem] text-left">
-      <div className="flex flex-wrap items-center justify-end gap-1.5">
+    <div className="min-w-[11rem] max-w-[24rem] text-left">
+      <div className="flex flex-wrap items-center gap-1.5">
         <Badge variant={getActionVariant(item)}>{actionLabel}</Badge>
         {item.horizon ? <span className="text-[11px] text-secondary-text">{getDecisionSignalHorizonLabel(item.horizon, t)}</span> : null}
       </div>

@@ -232,11 +232,11 @@ const WatchlistPage: React.FC = () => {
               </Button>
             ) : null}
           </div>
-          <ul className="divide-y divide-border/50">
+          <ul className="gap-x-8 px-4 2xl:columns-2 min-[137.5rem]:columns-3">
             {rows.map(({ code, item }, position) => {
               const name = item?.nameZh ?? code;
               return (
-                <li key={code} className="flex items-center gap-3 px-4 py-2.5">
+                <li key={code} className="flex break-inside-avoid items-center gap-3 border-b border-border/50 py-2">
                   <Checkbox
                     aria-label={t('watchlistPage.selectAria', { name })}
                     checked={selected.has(code)}

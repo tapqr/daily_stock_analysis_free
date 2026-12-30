@@ -96,19 +96,24 @@ const DataCenterPage: React.FC = () => {
 
   return (
     <AppPage className="space-y-5">
-      <PageHeader eyebrow="Data Center" title={t('dataCenter.title')} description={t('dataCenter.description')} />
-
-      <div className="flex justify-end gap-2">
-        <Link
-          to="/settings"
-          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-transparent px-3 text-sm font-medium text-secondary-text transition-all hover:bg-hover hover:text-foreground"
-        >
-          <Settings2 className="h-4 w-4" />{t('dataCenter.openSettings')}
-        </Link>
-        <Button size="sm" variant="secondary" isLoading={loading} loadingText={t('dataCenter.refreshing')} onClick={() => void load()}>
-          <RefreshCw className="h-4 w-4" />{t('dataCenter.refresh')}
-        </Button>
-      </div>
+      <PageHeader
+        eyebrow="Data Center"
+        title={t('dataCenter.title')}
+        description={t('dataCenter.description')}
+        actions={(
+          <>
+            <Link
+              to="/settings"
+              className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-transparent px-3 text-sm font-medium text-secondary-text transition-all hover:bg-hover hover:text-foreground"
+            >
+              <Settings2 className="h-4 w-4" />{t('dataCenter.openSettings')}
+            </Link>
+            <Button size="sm" variant="secondary" isLoading={loading} loadingText={t('dataCenter.refreshing')} onClick={() => void load()}>
+              <RefreshCw className="h-4 w-4" />{t('dataCenter.refresh')}
+            </Button>
+          </>
+        )}
+      />
 
       {error ? (
         <InlineAlert
@@ -138,7 +143,7 @@ const DataCenterPage: React.FC = () => {
           </div>
 
           <Card title={t('dataCenter.providers')} subtitle={formatDateTime(overview.asOf)} variant="bordered" padding="md">
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 min-[137.5rem]:grid-cols-6">
               {overview.providers.map((provider) => (
                 <div key={provider.name} className="rounded-xl border border-border/70 bg-surface/60 p-3">
                   <div className="flex items-start justify-between gap-3">
@@ -158,52 +163,54 @@ const DataCenterPage: React.FC = () => {
             </div>
           </Card>
 
-          <Card title={t('dataCenter.datasetQuality')} subtitle="Quality" variant="bordered" padding="md">
-            {overview.datasets.length === 0 ? (
-              <EmptyState title={t('dataCenter.noDatasetQuality')} />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] text-left text-sm">
-                  <thead className="border-b border-border/60 text-xs uppercase text-muted-text">
-                    <tr>
-                      <th className="px-3 py-2 font-medium">{t('dataCenter.dataset')}</th>
-                      <th className="px-3 py-2 font-medium">{t('dataCenter.status')}</th>
-                      <th className="px-3 py-2 font-medium">{t('dataCenter.source')}</th>
-                      <th className="px-3 py-2 font-medium">{t('dataCenter.lastSuccess')}</th>
-                      <th className="px-3 py-2 font-medium">{t('dataCenter.notes')}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/40">
-                    {overview.datasets.map((dataset) => (
-                      <tr key={dataset.dataset}>
-                        <td className="px-3 py-3 font-mono text-foreground">{dataset.dataset}</td>
-                        <td className="px-3 py-3"><Badge variant={statusVariant(dataset.status)}>{dataset.status}</Badge></td>
-                        <td className="px-3 py-3 text-secondary-text">{formatDatasetSources(dataset)}</td>
-                        <td className="px-3 py-3 text-secondary-text">{dataset.lastSuccess ? formatDateTime(dataset.lastSuccess) : '--'}</td>
-                        <td className="px-3 py-3 text-secondary-text">{[dataset.lastError, ...dataset.warnings].filter(Boolean).join(' · ') || '--'}</td>
+          <div className="grid grid-cols-1 items-start gap-5 2xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+            <Card title={t('dataCenter.datasetQuality')} subtitle="Quality" variant="bordered" padding="md">
+              {overview.datasets.length === 0 ? (
+                <EmptyState title={t('dataCenter.noDatasetQuality')} />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[720px] text-left text-sm">
+                    <thead className="border-b border-border/60 text-xs uppercase text-muted-text">
+                      <tr>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">{t('dataCenter.dataset')}</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">{t('dataCenter.status')}</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">{t('dataCenter.source')}</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">{t('dataCenter.lastSuccess')}</th>
+                        <th className="whitespace-nowrap px-3 py-2 font-medium">{t('dataCenter.notes')}</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Card>
+                    </thead>
+                    <tbody className="divide-y divide-border/40">
+                      {overview.datasets.map((dataset) => (
+                        <tr key={dataset.dataset}>
+                          <td className="px-3 py-3 font-mono text-foreground">{dataset.dataset}</td>
+                          <td className="px-3 py-3"><Badge variant={statusVariant(dataset.status)}>{dataset.status}</Badge></td>
+                          <td className="px-3 py-3 text-secondary-text">{formatDatasetSources(dataset)}</td>
+                          <td className="px-3 py-3 text-secondary-text">{dataset.lastSuccess ? formatDateTime(dataset.lastSuccess) : '--'}</td>
+                          <td className="px-3 py-3 text-secondary-text">{[dataset.lastError, ...dataset.warnings].filter(Boolean).join(' · ') || '--'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
 
-          <Card title={t('dataCenter.priorities')} subtitle="Routing" variant="bordered" padding="md">
-            {overview.priorities.length === 0 ? (
-              <EmptyState icon={<TriangleAlert className="h-6 w-6" />} title={t('dataCenter.noPriorities')} />
-            ) : (
-              <div className="grid gap-3 md:grid-cols-2">
-                {overview.priorities.map((priority) => (
-                  <div key={priority.scenario} className="rounded-xl border border-border/70 bg-surface/60 p-3">
-                    <div className="font-mono text-sm font-semibold text-foreground">{priority.scenario}</div>
-                    <div className="mt-2 text-sm text-secondary-text">{priority.providers.join(' → ') || '--'}</div>
-                    <div className="mt-1 text-xs text-muted-text">{priority.source}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Card>
+            <Card title={t('dataCenter.priorities')} subtitle="Routing" variant="bordered" padding="md">
+              {overview.priorities.length === 0 ? (
+                <EmptyState icon={<TriangleAlert className="h-6 w-6" />} title={t('dataCenter.noPriorities')} />
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-1">
+                  {overview.priorities.map((priority) => (
+                    <div key={priority.scenario} className="rounded-xl border border-border/70 bg-surface/60 p-3">
+                      <div className="font-mono text-sm font-semibold text-foreground">{priority.scenario}</div>
+                      <div className="mt-2 text-sm text-secondary-text">{priority.providers.join(' → ') || '--'}</div>
+                      <div className="mt-1 text-xs text-muted-text">{priority.source}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          </div>
         </>
       ) : null}
     </AppPage>

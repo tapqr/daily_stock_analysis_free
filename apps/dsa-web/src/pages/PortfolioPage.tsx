@@ -1,7 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Layers3, ShieldCheck } from 'lucide-react';
-import { Pie, PieChart, ResponsiveContainer, Tooltip, Legend, Cell } from 'recharts';
 import { decisionSignalsApi } from '../api/decisionSignals';
 import { portfolioApi } from '../api/portfolio';
 import type { ParsedApiError } from '../api/error';
@@ -77,7 +76,6 @@ import type {
   StoredPortfolioCostMethodSnapshot,
 } from '../utils/portfolioPreferences';
 
-const PIE_COLORS = ['#00d4ff', '#00ff88', '#ffaa00', '#ff7a45', '#7f8cff', '#ff4466'];
 const UNCLASSIFIED_SECTOR = 'UNCLASSIFIED';
 const DEFAULT_PAGE_SIZE = 20;
 const PORTFOLIO_SIGNAL_LOOKUP_CONCURRENCY = 6;
@@ -1568,7 +1566,7 @@ const PortfolioPage: React.FC = () => {
     }
   };
 
-  const sectorPieData = useMemo(() => {
+  const sectorRows = useMemo(() => {
     if (!riskAvailability.sectorConcentration) return [];
     return getClassifiedSectorRows(risk)
       .slice(0, 6)
@@ -1579,7 +1577,7 @@ const PortfolioPage: React.FC = () => {
       .filter((item) => item.value > 0);
   }, [risk, riskAvailability.sectorConcentration]);
 
-  const positionFallbackPieData = useMemo(() => {
+  const positionFallbackRows = useMemo(() => {
     if (!riskAvailability.concentration) {
       return [];
     }
@@ -1592,8 +1590,8 @@ const PortfolioPage: React.FC = () => {
       .filter((item) => item.value > 0);
   }, [risk, riskAvailability.concentration]);
 
-  const concentrationPieData = sectorPieData.length > 0 ? sectorPieData : positionFallbackPieData;
-  const concentrationMode = sectorPieData.length > 0 ? 'sector' : 'position';
+  const concentrationRows = sectorRows.length > 0 ? sectorRows : positionFallbackRows;
+  const concentrationMode = sectorRows.length > 0 ? 'sector' : 'position';
 
   const handleTradeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2169,8 +2167,8 @@ const PortfolioPage: React.FC = () => {
           </p>
         </div>
         {hasAccounts ? (
-          <div className="rounded-xl border border-white/10 bg-white/[0.02] p-3">
-            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_220px_280px] gap-2 items-end">
+          <div className="rounded-lg border border-border bg-card p-3">
+            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_220px_auto] gap-2 items-end">
               <div>
                 <p className="text-xs text-secondary mb-1">{text.accountView}</p>
                 <select
@@ -2200,7 +2198,7 @@ const PortfolioPage: React.FC = () => {
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  className="btn-secondary text-sm flex-1"
+                  className="btn-secondary whitespace-nowrap text-sm flex-1"
                   onClick={() => {
                     setShowCreateAccount((prev) => !prev);
                     setAccountCreateError(null);
@@ -2213,7 +2211,7 @@ const PortfolioPage: React.FC = () => {
                   type="button"
                   onClick={() => void handleRefresh()}
                   disabled={isLoading || fxRefreshing}
-                  className="btn-secondary text-sm flex-1"
+                  className="btn-secondary whitespace-nowrap text-sm flex-1"
                 >
                   {isLoading ? text.refreshing : text.refreshData}
                 </button>
@@ -2221,7 +2219,7 @@ const PortfolioPage: React.FC = () => {
                   type="button"
                   onClick={openAccountDeleteDialog}
                   disabled={!canDeleteSelectedAccount}
-                  className="btn-secondary text-sm flex-1 border-red-400/40 text-red-100 hover:bg-red-500/15 disabled:border-white/10 disabled:text-secondary"
+                  className="btn-secondary whitespace-nowrap text-sm flex-1 border-danger/40 text-danger hover:bg-danger/10 disabled:border-border disabled:text-secondary"
                 >
                   {accountDeleteLoading ? text.deletingAccount : text.deleteAccount}
                 </button>
@@ -2333,9 +2331,9 @@ const PortfolioPage: React.FC = () => {
               message={accountCreateSuccess}
             />
           ) : null}
-          <form className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2" onSubmit={handleCreateAccount}>
+          <form className="mt-3 grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-[2fr_1fr_1fr_1fr_auto] gap-2" onSubmit={handleCreateAccount}>
             <input
-              className={`${PORTFOLIO_INPUT_CLASS} md:col-span-2`}
+              className={`${PORTFOLIO_INPUT_CLASS} md:col-span-2 2xl:col-span-1`}
               placeholder={text.accountNamePlaceholder}
               value={accountForm.name}
               onChange={(e) => setAccountForm((prev) => ({ ...prev, name: e.target.value }))}
@@ -2430,6 +2428,144 @@ const PortfolioPage: React.FC = () => {
         </Card>
       </section>
 
+      <section className="grid grid-cols-1 2xl:grid-cols-3 gap-3">
+        <Card className="2xl:col-span-2" padding="md">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold text-foreground">{text.positionsTitle}</h2>
+            <span className="text-xs text-secondary">{formatUiText(text.countItems, { count: positionCount })}</span>
+          </div>
+          {portfolioSignalsWarning ? (
+            <InlineAlert
+              variant="warning"
+              title={t('decisionSignals.portfolioWarningTitle')}
+              message={portfolioSignalsWarning}
+              className="mb-3 rounded-xl px-3 py-2 text-xs shadow-none"
+            />
+          ) : null}
+          {snapshot === null ? (
+            <EmptyState
+              title={isLoading || (!accountSelectionReady && accountsLoading) ? text.refreshing : riskDashboardText.snapshotUnavailable}
+              description={riskDashboardText.snapshotUnavailableDescription}
+              className="border-none bg-transparent px-4 py-8 shadow-none"
+            />
+          ) : positionRows.length === 0 ? (
+            <EmptyState
+              title={text.noPositionsTitle}
+              description={text.noPositionsDescription}
+              className="border-none bg-transparent px-4 py-8 shadow-none"
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-[860px] w-full whitespace-nowrap text-sm">
+                <thead className="text-xs text-secondary border-b border-border">
+                  <tr>
+                    <th className="text-left py-2 pr-2">{text.account}</th>
+                    <th className="text-left py-2 pr-2">{text.code}</th>
+                    <th className="text-right py-2 pr-2">{text.quantity}</th>
+                    <th className="text-right py-2 pr-2">{text.avgCost}</th>
+                    <th className="text-right py-2 pr-2">{text.lastPrice}</th>
+                    <th className="text-right py-2 pr-2">{text.marketValue}</th>
+                    <th className="text-right py-2 pr-3">{text.unrealizedPnl}</th>
+                    <th className="text-right py-2 pr-3">{text.returnPct}</th>
+                    <th className="min-w-[9rem] py-2 pl-4 pr-3 text-left">{t('decisionSignals.portfolioColumn')}</th>
+                    <th className="w-20 text-right py-2">{text.action}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {positionRows.map((row) => {
+                    const rowKey = `${row.accountId}-${row.symbol}-${row.market}`;
+                    const analyzing = Boolean(analyzingPositionKeys[rowKey]);
+                    const signal = signalByPositionKey.get(rowKey);
+                    return (
+                    <tr key={rowKey} className="border-b border-border/50">
+                      <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
+                      <td className="py-2 pr-2 font-mono text-foreground">{row.symbol}</td>
+                      <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
+                      <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>
+                      <td className="py-2 pr-2 text-right">
+                        <div>{formatPositionPrice(row)}</div>
+                        <div className={`text-[11px] ${hasPositionPrice(row) ? 'text-secondary' : 'text-warning'}`}>
+                          {getPositionPriceLabel(row)}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-2 text-right">{formatPositionMoney(row.marketValueBase, row)}</td>
+                      <td
+                        className={`py-2 pr-3 text-right ${
+                          hasPositionPrice(row)
+                            ? getPnlToneClass(row.unrealizedPnlBase)
+                            : 'text-secondary'
+                        }`}
+                      >
+                        {formatPositionMoney(row.unrealizedPnlBase, row)}
+                      </td>
+                      <td
+                        className={`py-2 pr-3 text-right ${
+                          hasPositionPrice(row) && row.unrealizedPnlPct !== null && row.unrealizedPnlPct !== undefined
+                            ? getPnlToneClass(row.unrealizedPnlPct)
+                            : 'text-secondary'
+                        }`}
+                      >
+                        {formatSignedPct(row.unrealizedPnlPct)}
+                      </td>
+                      <td className="whitespace-normal py-2 pl-4 pr-3">
+                        <PortfolioSignalSummary item={signal} loading={portfolioSignalsLoading} />
+                      </td>
+                      <td className="py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void handleAnalyzePosition(row)}
+                          disabled={analyzing}
+                          className="btn-secondary px-2 py-1 text-xs disabled:cursor-wait disabled:opacity-60"
+                        >
+                          {analyzing ? text.submitting : text.analyze}
+                        </button>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+
+        <Card padding="md">
+          <h2 className="text-sm font-semibold text-foreground mb-3">
+            {concentrationMode === 'sector' ? text.sectorConcentration : text.positionConcentrationFallback}
+          </h2>
+          {concentrationRows.length > 0 ? (
+            <ul className="space-y-3">
+              {concentrationRows.map((row) => (
+                <li key={row.name}>
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <span className="truncate font-medium text-foreground">{row.name}</span>
+                    <span className="tabular-nums text-secondary">{formatPct(row.value)}</span>
+                  </div>
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-border/60">
+                    <div
+                      data-testid="portfolio-concentration-bar"
+                      className="h-full rounded-full bg-cyan"
+                      style={{ width: `${Math.min(100, row.value)}%` }}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <EmptyState
+              title={text.noConcentrationTitle}
+              description={text.noConcentrationDescription}
+              className="border-none bg-transparent px-4 py-10 shadow-none"
+            />
+          )}
+          <div className="mt-3 text-xs text-secondary space-y-1">
+            <div>{text.displayScope}: {concentrationMode === 'sector' ? text.sectorDimension : text.positionDimensionFallback}</div>
+            <div>{text.sectorAlert}: {riskAvailability.sectorConcentration ? (risk?.sectorConcentration?.alert ? text.yes : text.no) : riskDashboardText.unavailable}</div>
+            <div>{text.topWeight}: {formatPct(concentrationTopWeight)}</div>
+          </div>
+        </Card>
+      </section>
+
       <section>
         <Card padding="md">
           <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -2474,140 +2610,6 @@ const PortfolioPage: React.FC = () => {
                 positionLabel={riskDashboardText.positions}
               />
             </div>
-          </div>
-        </Card>
-      </section>
-
-      <section className="grid grid-cols-1 xl:grid-cols-3 gap-3">
-        <Card className="xl:col-span-2" padding="md">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-foreground">{text.positionsTitle}</h2>
-            <span className="text-xs text-secondary">{formatUiText(text.countItems, { count: positionCount })}</span>
-          </div>
-          {portfolioSignalsWarning ? (
-            <InlineAlert
-              variant="warning"
-              title={t('decisionSignals.portfolioWarningTitle')}
-              message={portfolioSignalsWarning}
-              className="mb-3 rounded-xl px-3 py-2 text-xs shadow-none"
-            />
-          ) : null}
-          {snapshot === null ? (
-            <EmptyState
-              title={isLoading || (!accountSelectionReady && accountsLoading) ? text.refreshing : riskDashboardText.snapshotUnavailable}
-              description={riskDashboardText.snapshotUnavailableDescription}
-              className="border-none bg-transparent px-4 py-8 shadow-none"
-            />
-          ) : positionRows.length === 0 ? (
-            <EmptyState
-              title={text.noPositionsTitle}
-              description={text.noPositionsDescription}
-              className="border-none bg-transparent px-4 py-8 shadow-none"
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-[860px] w-full text-sm">
-                <thead className="text-xs text-secondary border-b border-white/10">
-                  <tr>
-                    <th className="text-left py-2 pr-2">{text.account}</th>
-                    <th className="text-left py-2 pr-2">{text.code}</th>
-                    <th className="text-right py-2 pr-2">{text.quantity}</th>
-                    <th className="text-right py-2 pr-2">{text.avgCost}</th>
-                    <th className="text-right py-2 pr-2">{text.lastPrice}</th>
-                    <th className="text-right py-2 pr-2">{text.marketValue}</th>
-                    <th className="text-right py-2 pr-3">{text.unrealizedPnl}</th>
-                    <th className="text-right py-2 pr-3">{text.returnPct}</th>
-                    <th className="min-w-[9rem] text-right py-2 pr-3">{t('decisionSignals.portfolioColumn')}</th>
-                    <th className="w-20 text-right py-2">{text.action}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {positionRows.map((row) => {
-                    const rowKey = `${row.accountId}-${row.symbol}-${row.market}`;
-                    const analyzing = Boolean(analyzingPositionKeys[rowKey]);
-                    const signal = signalByPositionKey.get(rowKey);
-                    return (
-                    <tr key={rowKey} className="border-b border-white/5">
-                      <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
-                      <td className="py-2 pr-2 font-mono text-foreground">{row.symbol}</td>
-                      <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
-                      <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>
-                      <td className="py-2 pr-2 text-right">
-                        <div>{formatPositionPrice(row)}</div>
-                        <div className={`text-[11px] ${hasPositionPrice(row) ? 'text-secondary' : 'text-warning'}`}>
-                          {getPositionPriceLabel(row)}
-                        </div>
-                      </td>
-                      <td className="py-2 pr-2 text-right">{formatPositionMoney(row.marketValueBase, row)}</td>
-                      <td
-                        className={`py-2 pr-3 text-right ${
-                          hasPositionPrice(row)
-                            ? getPnlToneClass(row.unrealizedPnlBase)
-                            : 'text-secondary'
-                        }`}
-                      >
-                        {formatPositionMoney(row.unrealizedPnlBase, row)}
-                      </td>
-                      <td
-                        className={`py-2 pr-3 text-right ${
-                          hasPositionPrice(row) && row.unrealizedPnlPct !== null && row.unrealizedPnlPct !== undefined
-                            ? getPnlToneClass(row.unrealizedPnlPct)
-                            : 'text-secondary'
-                        }`}
-                      >
-                        {formatSignedPct(row.unrealizedPnlPct)}
-                      </td>
-                      <td className="py-2 pr-3 text-right align-top">
-                        <PortfolioSignalSummary item={signal} loading={portfolioSignalsLoading} />
-                      </td>
-                      <td className="py-2 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void handleAnalyzePosition(row)}
-                          disabled={analyzing}
-                          className="btn-secondary px-2 py-1 text-xs disabled:cursor-wait disabled:opacity-60"
-                        >
-                          {analyzing ? text.submitting : text.analyze}
-                        </button>
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
-
-        <Card padding="md">
-          <h2 className="text-sm font-semibold text-foreground mb-3">
-            {concentrationMode === 'sector' ? text.sectorConcentration : text.positionConcentrationFallback}
-          </h2>
-          {concentrationPieData.length > 0 ? (
-            <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie data={concentrationPieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={90}>
-                    {concentrationPieData.map((entry, index) => (
-                      <Cell key={`cell-${entry.name}`} fill={PIE_COLORS[index % PIE_COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
-                  <Legend />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <EmptyState
-              title={text.noConcentrationTitle}
-              description={text.noConcentrationDescription}
-              className="border-none bg-transparent px-4 py-10 shadow-none"
-            />
-          )}
-          <div className="mt-3 text-xs text-secondary space-y-1">
-            <div>{text.displayScope}: {concentrationMode === 'sector' ? text.sectorDimension : text.positionDimensionFallback}</div>
-            <div>{text.sectorAlert}: {riskAvailability.sectorConcentration ? (risk?.sectorConcentration?.alert ? text.yes : text.no) : riskDashboardText.unavailable}</div>
-            <div>{text.topWeight}: {formatPct(concentrationTopWeight)}</div>
           </div>
         </Card>
       </section>
@@ -2862,7 +2864,7 @@ const PortfolioPage: React.FC = () => {
             <div className="text-[11px] text-secondary">
               {writeBlocked ? '删除修正仅在单账户视图可用。请先选择具体账户后再删除错误流水。' : '如有错误流水，可直接删除后重新录入。'}
             </div>
-            <div className="max-h-64 overflow-auto rounded-lg border border-white/10 p-2">
+            <div className="max-h-64 overflow-auto rounded-lg border border-border p-2">
               {!accountSelectionReady ? (
                 accountsLoading ? (
                   <EmptyState
@@ -2888,7 +2890,7 @@ const PortfolioPage: React.FC = () => {
               ) : (
                 <>
                   {eventType === 'trade' && tradeEvents.map((item) => (
-                    <div key={`t-${item.id}`} className="flex items-start justify-between gap-3 border-b border-white/5 py-2 text-xs text-secondary">
+                    <div key={`t-${item.id}`} className="flex items-start justify-between gap-3 border-b border-border/50 py-2 text-xs text-secondary">
                       <div className="min-w-0">
                         {item.tradeDate} {formatSideLabel(item.side)} {item.symbol} 数量={item.quantity} 价格={item.price}
                       </div>
@@ -2908,7 +2910,7 @@ const PortfolioPage: React.FC = () => {
                     </div>
                   ))}
                   {eventType === 'cash' && cashEvents.map((item) => (
-                    <div key={`c-${item.id}`} className="flex items-start justify-between gap-3 border-b border-white/5 py-2 text-xs text-secondary">
+                    <div key={`c-${item.id}`} className="flex items-start justify-between gap-3 border-b border-border/50 py-2 text-xs text-secondary">
                       <div className="min-w-0">
                         {item.eventDate} {formatCashDirectionLabel(item.direction)} {item.amount} {item.currency}
                       </div>
@@ -2928,7 +2930,7 @@ const PortfolioPage: React.FC = () => {
                     </div>
                   ))}
                   {eventType === 'corporate' && corporateEvents.map((item) => (
-                    <div key={`ca-${item.id}`} className="flex items-start justify-between gap-3 border-b border-white/5 py-2 text-xs text-secondary">
+                    <div key={`ca-${item.id}`} className="flex items-start justify-between gap-3 border-b border-border/50 py-2 text-xs text-secondary">
                       <div className="min-w-0">
                         {item.effectiveDate} {formatCorporateActionLabel(item.actionType)} {item.symbol}
                       </div>

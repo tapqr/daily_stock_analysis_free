@@ -104,7 +104,7 @@ test('short desktop rail keeps settings and controls reachable', async ({ page }
     if (path.endsWith('/data/overview')) return route.fulfill({ json: overview });
     return route.fulfill({ json: { items: [], total: 0 } });
   });
-  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.setViewportSize({ width: 1280, height: 560 });
   await page.goto('/data');
   const rail = page.getByRole('complementary', { name: '桌面侧边导航' });
   await expect(rail.getByRole('link', { name: '选股', exact: true })).toBeVisible();
@@ -124,7 +124,7 @@ test('short desktop rail keeps settings and controls reachable', async ({ page }
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await expect(page.getByRole('heading', { name: '退出登录', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.scrollY)).toBe(pageScroll);
-  const screenshot = testInfo.outputPath('data-center-short-desktop-1280x720.png');
+  const screenshot = testInfo.outputPath('data-center-short-desktop-1280x560.png');
   await page.screenshot({ path: screenshot, animations: 'disabled' });
   await testInfo.attach('short-desktop-controls', { path: screenshot, contentType: 'image/png' });
 });

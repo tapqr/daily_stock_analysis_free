@@ -564,7 +564,7 @@ const AlertsPage: React.FC = () => {
         />
       ) : null}
 
-      <div className="grid items-stretch gap-5 xl:grid-cols-[380px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-stretch gap-5 xl:grid-cols-[380px_minmax(0,1fr)]">
         <AlertRuleForm onSubmit={handleCreateRule} isSubmitting={createLoading} />
         <div className="flex h-full min-h-0 flex-col gap-4">
           <AlertRuleList
@@ -600,48 +600,54 @@ const AlertsPage: React.FC = () => {
         </div>
       </div>
 
-      {triggersError ? <ApiErrorAlert error={triggersError} onDismiss={() => setTriggersError(null)} /> : null}
-      <AlertTriggerHistory triggers={triggers} isLoading={triggersLoading} />
+      <div className="grid grid-cols-1 items-start gap-5 2xl:grid-cols-2">
+        <div className="min-w-0 space-y-5">
+          {triggersError ? <ApiErrorAlert error={triggersError} onDismiss={() => setTriggersError(null)} /> : null}
+          <AlertTriggerHistory triggers={triggers} isLoading={triggersLoading} />
 
-      {notificationsError ? <ApiErrorAlert error={notificationsError} onDismiss={() => setNotificationsError(null)} /> : null}
-      <Card title="通知尝试记录" subtitle="通知结果" variant="bordered" padding="md">
-        {notificationsLoading ? <Loading label="正在加载通知尝试记录" /> : null}
-        {!notificationsLoading && notifications.length === 0 ? (
-          <EmptyState
-            icon={<BellRing className="h-6 w-6" />}
-            title="暂无通知尝试记录"
-            description="当前没有可展示的通知尝试明细；告警触发仍会按已配置通知渠道发送。"
-          />
-        ) : null}
-        {!notificationsLoading && notifications.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-left text-sm">
-              <thead className="border-b border-border/60 text-xs uppercase text-muted-text">
-                <tr>
-                  <th className="px-3 py-2 font-medium">渠道</th>
-                  <th className="px-3 py-2 font-medium">状态</th>
-                  <th className="px-3 py-2 font-medium">错误码</th>
-                  <th className="px-3 py-2 font-medium">耗时</th>
-                  <th className="px-3 py-2 font-medium">时间</th>
-                  <th className="px-3 py-2 font-medium">诊断</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/40">
-                {notifications.map((notification) => (
-                  <tr key={notification.id}>
-                    <td className="px-3 py-3">{formatNotificationChannel(notification.channel)}</td>
-                    <td className="px-3 py-3">{formatNotificationStatus(notification)}</td>
-                    <td className="px-3 py-3">{notification.errorCode ?? '--'}</td>
-                    <td className="px-3 py-3">{notification.latencyMs == null ? '--' : `${notification.latencyMs}ms`}</td>
-                    <td className="px-3 py-3">{formatDateTime(notification.createdAt)}</td>
-                    <td className="px-3 py-3">{notification.diagnostics ?? '--'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
-      </Card>
+        </div>
+        <div className="min-w-0 space-y-5">
+          {notificationsError ? <ApiErrorAlert error={notificationsError} onDismiss={() => setNotificationsError(null)} /> : null}
+          <Card title="通知尝试记录" subtitle="通知结果" variant="bordered" padding="md">
+            {notificationsLoading ? <Loading label="正在加载通知尝试记录" /> : null}
+            {!notificationsLoading && notifications.length === 0 ? (
+              <EmptyState
+                icon={<BellRing className="h-6 w-6" />}
+                title="暂无通知尝试记录"
+                description="当前没有可展示的通知尝试明细；告警触发仍会按已配置通知渠道发送。"
+              />
+            ) : null}
+            {!notificationsLoading && notifications.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left text-sm">
+                  <thead className="border-b border-border/60 text-xs uppercase text-muted-text">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">渠道</th>
+                      <th className="px-3 py-2 font-medium">状态</th>
+                      <th className="px-3 py-2 font-medium">错误码</th>
+                      <th className="px-3 py-2 font-medium">耗时</th>
+                      <th className="px-3 py-2 font-medium">时间</th>
+                      <th className="px-3 py-2 font-medium">诊断</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/40">
+                    {notifications.map((notification) => (
+                      <tr key={notification.id}>
+                        <td className="px-3 py-3">{formatNotificationChannel(notification.channel)}</td>
+                        <td className="px-3 py-3">{formatNotificationStatus(notification)}</td>
+                        <td className="px-3 py-3">{notification.errorCode ?? '--'}</td>
+                        <td className="px-3 py-3">{notification.latencyMs == null ? '--' : `${notification.latencyMs}ms`}</td>
+                        <td className="px-3 py-3">{formatDateTime(notification.createdAt)}</td>
+                        <td className="px-3 py-3">{notification.diagnostics ?? '--'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </Card>
+        </div>
+      </div>
     </AppPage>
   );
 };

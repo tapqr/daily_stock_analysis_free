@@ -94,7 +94,7 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
       await expect(dashboard.getByText('Top1: 600519')).toBeVisible();
       await expect(dashboard.getByText('Top1: 白酒')).toBeVisible();
       await expect(dashboard.getByText('100.00%')).toHaveCount(4);
-      await expect(page.locator('.recharts-pie-sector')).toHaveCount(1);
+      await expect(page.getByTestId('portfolio-concentration-bar')).toHaveCount(1);
       await expect(page.getByText('暂无集中度数据', { exact: true })).toHaveCount(0);
     }
     if (state === 'complete') {
@@ -114,24 +114,20 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
     for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      // Screenshot animations:disabled does not stop Recharts' JavaScript animation.
-      // Assert every expected sector has its final arc (outerRadius=90, no inner
-      // radius/padding), including the position fallback in invalid-sector.
+      // Includes the position fallback in invalid-sector.
       const weights = state === 'rounded-tail' ? [100]
         : state === 'complete' || state === 'invalid-sector' ? [60, 40] : [];
-      const sectors = page.locator('.recharts-pie-sector path');
-      await expect(sectors).toHaveCount(weights.length);
+      const bars = page.getByTestId('portfolio-concentration-bar');
+      await expect(bars).toHaveCount(weights.length);
       for (const [index, weight] of weights.entries()) {
-        const expectedLength = 180 + 90 * Math.PI * 2 * weight / 100;
-        await expect.poll(async () => Math.abs(
-          await sectors.nth(index).evaluate((path) => (path as SVGPathElement).getTotalLength())
-          - expectedLength,
-        )).toBeLessThan(0.5);
+        await expect.poll(() => bars.nth(index).evaluate((bar) => Math.round(
+          bar.getBoundingClientRect().width / bar.parentElement!.getBoundingClientRect().width * 100,
+        ))).toBe(weight);
       }
       const screenshot = testInfo.outputPath(`portfolio-${state}-${viewport.width}.png`);
       await dashboard.screenshot({ path: screenshot, animations: 'disabled' });
       await testInfo.attach(`${state}-${viewport.width}`, { path: screenshot, contentType: 'image/png' });
-      if (state === 'snapshot-error' || state === 'rounded-tail') {
+      if (state === 'complete' || state === 'snapshot-error' || state === 'rounded-tail') {
         const fullPage = testInfo.outputPath(`portfolio-full-${state}-${viewport.width}.png`);
         await page.evaluate(() => window.scrollTo(0, 0));
         await page.screenshot({ path: fullPage, fullPage: true, animations: 'disabled' });

@@ -1274,7 +1274,7 @@ const DecisionSignalsPage: React.FC = () => {
         </Card>
 
         <Card padding="md">
-          <form className="grid gap-3 md:grid-cols-3 xl:grid-cols-7" onSubmit={handleApplyFilters}>
+          <form className="grid gap-3 md:grid-cols-4 2xl:grid-cols-8" onSubmit={handleApplyFilters}>
             <select
               className="input-surface input-focus-glow h-11 rounded-xl border bg-transparent px-3 text-sm"
               value={filters.market}
@@ -1359,86 +1359,123 @@ const DecisionSignalsPage: React.FC = () => {
           </Card>
         ) : null}
 
-        <Card title={t('decisionSignals.statsTitle')} subtitle={t('decisionSignals.statsDescription')} padding="md">
-          <p className="mb-3 text-sm text-secondary-text">{t('decisionSignals.statsGlobalScope')}</p>
-          {statsError ? (
-            <ApiErrorAlert
-              error={{ ...statsError, title: t('decisionSignals.statsErrorTitle') }}
-              actionLabel={t('common.retry')}
-              onAction={() => void loadOutcomeStats()}
-            />
-          ) : statsLoading ? (
-            <p className="text-sm text-secondary-text">{t('common.loading')}...</p>
-          ) : outcomeStats && outcomeStats.total > 0 ? (
-            <div>
-              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-                <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
-                  <p className="text-xs text-secondary-text">{t('decisionSignals.statsTotal')}</p>
-                  <p className="mt-1 text-2xl font-semibold text-foreground">{outcomeStats.total}</p>
-                </div>
-                <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
-                  <p className="text-xs text-secondary-text">{t('decisionSignals.statsHitRate')}</p>
-                  <p className="mt-1 text-2xl font-semibold text-success">{formatStatPercent(outcomeStats.hitRatePct)}</p>
-                </div>
-                <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
-                  <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.hit')}</p>
-                  <p className="mt-1 text-2xl font-semibold text-success">{outcomeStats.hit}</p>
-                </div>
-                <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
-                  <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.miss')}</p>
-                  <p className="mt-1 text-2xl font-semibold text-danger">{outcomeStats.miss}</p>
-                </div>
-                <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
-                  <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.unable')}</p>
-                  <p className="mt-1 text-2xl font-semibold text-warning">{outcomeStats.unable}</p>
-                </div>
-              </div>
-              {outcomeStats.profileCalibration ? (
-                <DecisionSignalProfileCalibration calibration={outcomeStats.profileCalibration} />
-              ) : null}
-            </div>
-          ) : (
-            <EmptyState
-              className="border-none bg-transparent py-6 shadow-none"
-              title={t('decisionSignals.noReviewedStatsTitle')}
-              description={t('decisionSignals.noReviewedStatsDescription')}
-              icon={<BarChart3 className="h-6 w-6" />}
-            />
-          )}
-        </Card>
+        {error ? (
+          <ApiErrorAlert
+            error={{ ...error, title: t('decisionSignals.errorTitle') }}
+            actionLabel={t('common.retry')}
+            onAction={() => void loadSignals()}
+          />
+        ) : null}
 
-        <Card title={t('decisionSignals.latestTitle')} subtitle={t('decisionSignals.latestDescription')} padding="md">
-          {!activeStockContext ? (
-            <EmptyState
-              className="border-none bg-transparent py-6 shadow-none"
-              title={t('decisionSignals.stockContextGuideTitle')}
-              description={t('decisionSignals.stockContextGuideDescription')}
-              icon={<Activity className="h-6 w-6" />}
-            />
-          ) : null}
-          {latestError ? <ApiErrorAlert className="mt-3" error={latestError} /> : null}
-          {latestSearched && !latestLoading && !latestError && latestItems.length === 0 ? (
-            <EmptyState
-              className="mt-4 border-none bg-transparent py-6 shadow-none"
-              title={t('decisionSignals.noLatestTitle')}
-              description={t('decisionSignals.noLatestDescription')}
-              icon={<Activity className="h-6 w-6" />}
-            />
-          ) : null}
-          {latestLoading ? <p className="mt-3 text-sm text-secondary-text">{t('common.loading')}...</p> : null}
-          {latestItems.length > 0 ? (
-            <div className="mt-4 grid gap-3 lg:grid-cols-2">
-              {latestItems.map((item) => (
-                <DecisionSignalCard
-                  key={item.id}
-                  item={item}
-                  onSelect={(selectedItem) => setSelected({ source: 'latest', item: selectedItem })}
-                  selected={selected?.item.id === item.id}
-                />
-              ))}
-            </div>
-          ) : null}
-        </Card>
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-secondary-text">{t('decisionSignals.total', { total })}</p>
+          {loading ? <span className="text-xs text-secondary-text">{t('common.loading')}...</span> : null}
+        </div>
+
+        {!loading && items.length === 0 ? (
+          <EmptyState
+            title={t('decisionSignals.emptyTitle')}
+            description={t('decisionSignals.emptyDescription')}
+            icon={<Activity className="h-7 w-7" />}
+          />
+        ) : (
+          <div className="grid gap-3 xl:grid-cols-2 min-[137.5rem]:grid-cols-3">
+            {items.map((item) => (
+              <DecisionSignalCard
+                key={item.id}
+                item={item}
+                onSelect={(selectedItem) => setSelected({ source: 'list', item: selectedItem })}
+                selected={selected?.item.id === item.id}
+              />
+            ))}
+          </div>
+        )}
+
+        <Pagination currentPage={page} totalPages={totalPages} onPageChange={setPage} />
+
+        <div className="grid grid-cols-1 gap-5 2xl:grid-cols-2">
+          <Card title={t('decisionSignals.statsTitle')} subtitle={t('decisionSignals.statsDescription')} padding="md">
+            <p className="mb-3 text-sm text-secondary-text">{t('decisionSignals.statsGlobalScope')}</p>
+            {statsError ? (
+              <ApiErrorAlert
+                error={{ ...statsError, title: t('decisionSignals.statsErrorTitle') }}
+                actionLabel={t('common.retry')}
+                onAction={() => void loadOutcomeStats()}
+              />
+            ) : statsLoading ? (
+              <p className="text-sm text-secondary-text">{t('common.loading')}...</p>
+            ) : outcomeStats && outcomeStats.total > 0 ? (
+              <div>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                  <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
+                    <p className="text-xs text-secondary-text">{t('decisionSignals.statsTotal')}</p>
+                    <p className="mt-1 text-2xl font-semibold text-foreground">{outcomeStats.total}</p>
+                  </div>
+                  <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
+                    <p className="text-xs text-secondary-text">{t('decisionSignals.statsHitRate')}</p>
+                    <p className="mt-1 text-2xl font-semibold text-success">{formatStatPercent(outcomeStats.hitRatePct)}</p>
+                  </div>
+                  <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
+                    <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.hit')}</p>
+                    <p className="mt-1 text-2xl font-semibold text-success">{outcomeStats.hit}</p>
+                  </div>
+                  <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
+                    <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.miss')}</p>
+                    <p className="mt-1 text-2xl font-semibold text-danger">{outcomeStats.miss}</p>
+                  </div>
+                  <div className="rounded-xl border border-border/60 bg-elevated/40 px-3 py-3">
+                    <p className="text-xs text-secondary-text">{t('decisionSignals.outcome.unable')}</p>
+                    <p className="mt-1 text-2xl font-semibold text-warning">{outcomeStats.unable}</p>
+                  </div>
+                </div>
+                {outcomeStats.profileCalibration ? (
+                  <DecisionSignalProfileCalibration calibration={outcomeStats.profileCalibration} />
+                ) : null}
+              </div>
+            ) : (
+              <EmptyState
+                className="border-none bg-transparent py-6 shadow-none"
+                title={t('decisionSignals.noReviewedStatsTitle')}
+                description={t('decisionSignals.noReviewedStatsDescription')}
+                icon={<BarChart3 className="h-6 w-6" />}
+              />
+            )}
+          </Card>
+
+          <Card title={t('decisionSignals.latestTitle')} subtitle={t('decisionSignals.latestDescription')} padding="md">
+            {!activeStockContext ? (
+              <EmptyState
+                className="border-none bg-transparent py-6 shadow-none"
+                title={t('decisionSignals.stockContextGuideTitle')}
+                description={t('decisionSignals.stockContextGuideDescription')}
+                icon={<Activity className="h-6 w-6" />}
+              />
+            ) : null}
+            {latestError ? <ApiErrorAlert className="mt-3" error={latestError} /> : null}
+            {latestSearched && !latestLoading && !latestError && latestItems.length === 0 ? (
+              <EmptyState
+                className="mt-4 border-none bg-transparent py-6 shadow-none"
+                title={t('decisionSignals.noLatestTitle')}
+                description={t('decisionSignals.noLatestDescription')}
+                icon={<Activity className="h-6 w-6" />}
+              />
+            ) : null}
+            {latestLoading ? <p className="mt-3 text-sm text-secondary-text">{t('common.loading')}...</p> : null}
+            {latestItems.length > 0 ? (
+              <div className="mt-4 grid gap-3 lg:grid-cols-2 2xl:grid-cols-1 min-[137.5rem]:grid-cols-2">
+                {latestItems.map((item) => (
+                  <DecisionSignalCard
+                    key={item.id}
+                    item={item}
+                    onSelect={(selectedItem) => setSelected({ source: 'latest', item: selectedItem })}
+                    selected={selected?.item.id === item.id}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </Card>
+
+        </div>
 
         <Card title={t('decisionSignals.timelineTitle')} subtitle={t('decisionSignals.timelineDescription')} padding="md">
           <form className="grid gap-3 md:grid-cols-5" onSubmit={handleTimelineSearch}>
@@ -1522,40 +1559,6 @@ const DecisionSignalsPage: React.FC = () => {
             )}
           </div>
         </Card>
-
-        {error ? (
-          <ApiErrorAlert
-            error={{ ...error, title: t('decisionSignals.errorTitle') }}
-            actionLabel={t('common.retry')}
-            onAction={() => void loadSignals()}
-          />
-        ) : null}
-
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-sm text-secondary-text">{t('decisionSignals.total', { total })}</p>
-          {loading ? <span className="text-xs text-secondary-text">{t('common.loading')}...</span> : null}
-        </div>
-
-        {!loading && items.length === 0 ? (
-          <EmptyState
-            title={t('decisionSignals.emptyTitle')}
-            description={t('decisionSignals.emptyDescription')}
-            icon={<Activity className="h-7 w-7" />}
-          />
-        ) : (
-          <div className="grid gap-3 xl:grid-cols-2">
-            {items.map((item) => (
-              <DecisionSignalCard
-                key={item.id}
-                item={item}
-                onSelect={(selectedItem) => setSelected({ source: 'list', item: selectedItem })}
-                selected={selected?.item.id === item.id}
-              />
-            ))}
-          </div>
-        )}
-
-        <Pagination currentPage={page} totalPages={totalPages} onPageChange={setPage} />
       </div>
 
       <Drawer
