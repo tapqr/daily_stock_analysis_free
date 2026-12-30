@@ -140,19 +140,19 @@ export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, lan
       )}
 
       {!isLoading && !error && items.length > 0 && (
-        <div className="space-y-3 text-left">
+        <div className="divide-y divide-border text-left">
           {items.map((item, index) => (
             <div
               key={`${item.title}-${index}`}
-              className="home-subpanel home-news-item group p-4"
+              className="py-3 first:pt-0 last:pb-0"
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex-1 min-w-0 text-left">
-                  <p className="home-news-title text-sm font-medium leading-6 text-foreground text-left">
+                  <p className="text-sm font-medium leading-6 text-foreground">
                     {item.title}
                   </p>
                   {item.snippet && (
-                    <p className="home-news-snippet mt-2 text-sm leading-6 text-secondary-text text-left overflow-hidden [display:-webkit-box] [-webkit-line-clamp:3] [-webkit-box-orient:vertical]">
+                    <p className="mt-1 line-clamp-2 text-sm leading-6 text-secondary-text">
                       {item.snippet}
                     </p>
                   )}

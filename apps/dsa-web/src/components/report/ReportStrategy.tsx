@@ -1,5 +1,6 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type React from 'react';
+import { createPortal } from 'react-dom';
 import { LineChart } from 'lucide-react';
 import { stocksApi, type StockHistoryResponse, type StockKLineItem } from '../../api/stocks';
 import type { ReportLanguage, ReportStrategy as ReportStrategyType } from '../../types/analysis';
@@ -40,6 +41,8 @@ interface ReportStrategyProps {
   currentPrice?: number;
   historical?: boolean;
   reportDate?: string;
+  /** Renders the opened chart here instead of inside the panel, so a narrow side column can use the main column. */
+  chartContainer?: HTMLElement | null;
 }
 
 interface ChartState {
@@ -53,12 +56,6 @@ interface ChartState {
   failed: boolean;
 }
 
-interface StrategyItemProps {
-  label: string;
-  value?: string;
-  tone: string;
-}
-
 const EMPTY_STRATEGY_TOKENS = new Set(['', '-', '—', 'N/A', 'n/a', 'None', 'null']);
 const ECHOED_SNIPER_LABEL_PREFIX_RE = /^(?:理想买入点|理想买入价|次优买入点|第二买入价|止损位|止损价|目标位|止盈位|止盈价|Ideal\s+Entry|Ideal\s+Buy|Secondary\s+Entry|Secondary\s+Buy|Stop\s*Loss|Take\s*Profit|Target(?:\s+Price)?|이상적\s*매수가?|2차\s*매수가?|손절가?|목표가?|익절가?)\s*[:：]\s*/iu;
 const PRICE_CURRENCY_PREFIX_RE_SRC = '[¥$₩]?\\s*';
@@ -67,6 +64,7 @@ const PRICE_UNIT_RE_SRC = '(?:元|美元|美金|港元|港币|港幣|日元|新�
 const SINGLE_PRICE_RE_SRC = `${PRICE_CURRENCY_PREFIX_RE_SRC}${PRICE_NUMBER_RE_SRC}(?:\\s*${PRICE_UNIT_RE_SRC})?`;
 const PRICE_RANGE_SEP_RE_SRC = '\\s*[-–—~～/]\\s*';
 const PRICE_EXPR_RE_SRC = `${SINGLE_PRICE_RE_SRC}(?:${PRICE_RANGE_SEP_RE_SRC}${SINGLE_PRICE_RE_SRC})?`;
+const SINGLE_PRICE_RE = new RegExp(`^${SINGLE_PRICE_RE_SRC}$`, 'iu');
 const PURE_PRICE_INNER_RE = new RegExp(`^${PRICE_EXPR_RE_SRC}$`, 'iu');
 const LEADING_PRICE_RE = new RegExp(`^(${PRICE_EXPR_RE_SRC})`, 'iu');
 const TRAILING_NOTE_DELIMITER_RE = /^\s*[，,;；—–]\s*(.+)$/u;
@@ -141,38 +139,45 @@ function splitStrategyValue(value?: string, label = ''): { primary: string; note
   return { primary: cleaned, note: null };
 }
 
-const StrategyItem: React.FC<StrategyItemProps> = ({
+/** Distance from the report price in percent; null unless the level is one plain price. */
+function getLevelDistance(primary: string, currentPrice?: number): number | null {
+  if (!currentPrice || currentPrice <= 0 || !SINGLE_PRICE_RE.test(primary)) {
+    return null;
+  }
+  const level = Number(primary.replace(/[^\d.]/g, ''));
+  return Number.isFinite(level) && level > 0 ? ((level - currentPrice) / currentPrice) * 100 : null;
+}
+
+const LEVEL_CELL = 'border-b border-border py-2 align-top group-last:border-b-0';
+
+const StrategyRow: React.FC<{ label: string; value?: string; currentPrice?: number }> = ({
   label,
   value,
-  tone,
+  currentPrice,
 }) => {
   const { primary, note } = splitStrategyValue(value, label);
+  const distance = getLevelDistance(primary, currentPrice);
   return (
-    <div className="home-subpanel home-strategy-card p-3" style={{ ['--home-strategy-tone' as string]: `var(${tone})` }}>
-      <div className="flex min-w-0 flex-col">
-        <span className="home-strategy-label mb-0.5 text-xs">{label}</span>
-        <span
-          className="home-strategy-value break-words text-lg font-bold font-mono leading-snug"
-          style={!primary ? { color: 'var(--text-muted-text)' } : undefined}
-        >
+    <tr className="group">
+      <th scope="row" className={`${LEVEL_CELL} pl-2 pr-3 text-left font-normal text-secondary-text`}>{label}</th>
+      <td className={`${LEVEL_CELL} pr-3 text-right`}>
+        <span className={`home-strategy-value break-words text-base font-semibold ${primary ? 'text-foreground' : 'text-muted-text'}`}>
           {primary || '—'}
         </span>
-        {note ? (
-          <span className="mt-1 break-words text-xs leading-relaxed text-muted-text">
-            {note}
-          </span>
-        ) : null}
-      </div>
-      <div
-        className="absolute bottom-0 left-0 right-0 h-0.5"
-        style={{ background: `linear-gradient(90deg, transparent, var(${tone}), transparent)` }}
-      />
-    </div>
+        {note ? <span className="mt-0.5 block break-words text-xs leading-relaxed text-muted-text">{note}</span> : null}
+      </td>
+      <td
+        className={`${LEVEL_CELL} whitespace-nowrap pr-2 text-right`}
+        style={distance ? { color: distance > 0 ? 'var(--home-price-up)' : 'var(--home-price-down)' } : undefined}
+      >
+        {distance === null ? null : `${distance > 0 ? '+' : ''}${distance.toFixed(2)}%`}
+      </td>
+    </tr>
   );
 };
 
 /**
- * 策略点位区组件 - 终端风格
+ * 策略点位区组件
  */
 export const ReportStrategy: React.FC<ReportStrategyProps> = ({
   strategy,
@@ -182,6 +187,7 @@ export const ReportStrategy: React.FC<ReportStrategyProps> = ({
   currentPrice,
   historical = false,
   reportDate,
+  chartContainer,
 }) => {
   const symbol = stockCode?.trim();
   const reportKey = `${recordId ?? 0}:${symbol?.toUpperCase() ?? ''}`;
@@ -270,34 +276,36 @@ export const ReportStrategy: React.FC<ReportStrategyProps> = ({
     void fetchChartBars();
   };
 
-  const strategyItems = [
-    {
-      label: text.idealBuy,
-      value: strategy.idealBuy,
-      tone: '--home-strategy-buy',
-    },
-    {
-      label: text.secondaryBuy,
-      value: strategy.secondaryBuy,
-      tone: '--home-strategy-secondary',
-    },
-    {
-      label: text.stopLoss,
-      value: strategy.stopLoss,
-      tone: '--home-strategy-stop',
-    },
-    {
-      label: text.takeProfit,
-      value: strategy.takeProfit,
-      tone: '--home-strategy-take',
-    },
-  ];
+  const chart = showChart && (chartBars || chartFailed) ? (
+    <ChartErrorBoundary
+      key={reportKey}
+      fallback={(
+        <div role="alert" className="mb-3 rounded-xl border border-border/60 bg-background/40 px-3 py-4 text-center text-xs text-muted-text">
+          {text.priceLevelsChart.failed}
+        </div>
+      )}
+    >
+      <Suspense fallback={<p role="status" className="mb-3 text-xs text-muted-text">{text.priceLevelsChart.loading}</p>}>
+        <ReportPriceLevelsChart
+          bars={chartBars ?? []}
+          failed={chartFailed}
+          ohlcSynthesized={chartOhlcSynthesized}
+          priceAdjustment={chartPriceAdjustment}
+          strategy={strategy}
+          language={reportLanguage}
+          reportCurrentPrice={currentPrice}
+          historical={historical}
+          reportDate={reportDate}
+          onRetry={() => void fetchChartBars()}
+        />
+      </Suspense>
+    </ChartErrorBoundary>
+  ) : null;
 
   return (
-    <Card variant="bordered" padding="md" className="home-panel-card">
+    <Card variant="bordered" padding="sm" className="home-panel-card">
       <DashboardPanelHeader
-        eyebrow={text.strategyPoints}
-        title={text.sniperLevels}
+        title={text.strategyPoints}
         actions={canShowChart ? (
           <button
             type="button"
@@ -316,36 +324,31 @@ export const ReportStrategy: React.FC<ReportStrategyProps> = ({
         ) : undefined}
         className="mb-3"
       />
-      {showChart && (chartBars || chartFailed) ? (
-        <ChartErrorBoundary
-          key={reportKey}
-          fallback={(
-            <div role="alert" className="mb-3 rounded-xl border border-border/60 bg-background/40 px-3 py-4 text-center text-xs text-muted-text">
-              {text.priceLevelsChart.failed}
-            </div>
-          )}
-        >
-          <Suspense fallback={<p role="status" className="mb-3 text-xs text-muted-text">{text.priceLevelsChart.loading}</p>}>
-            <ReportPriceLevelsChart
-              bars={chartBars ?? []}
-              failed={chartFailed}
-              ohlcSynthesized={chartOhlcSynthesized}
-              priceAdjustment={chartPriceAdjustment}
-              strategy={strategy}
-              language={reportLanguage}
-              reportCurrentPrice={currentPrice}
-              historical={historical}
-              reportDate={reportDate}
-              onRetry={() => void fetchChartBars()}
-            />
-          </Suspense>
-        </ChartErrorBoundary>
-      ) : null}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {strategyItems.map((item) => (
-          <StrategyItem key={item.label} {...item} />
-        ))}
-      </div>
+      {chart && chartContainer ? createPortal(<Card variant="bordered" padding="sm" className="home-panel-card">{chart}</Card>, chartContainer) : chart}
+      <table className="w-full border-separate border-spacing-0 text-sm">
+        <thead>
+          <tr className="text-xs text-muted-text">
+            <th scope="col" className="border-b border-border pb-1.5 pl-2 pr-3 text-left font-normal">{text.levelName}</th>
+            <th scope="col" className="border-b border-border pb-1.5 pr-3 text-right font-normal">{text.levelPrice}</th>
+            <th scope="col" className="whitespace-nowrap border-b border-border pb-1.5 pr-2 text-right font-normal">
+              {currentPrice ? text.levelDistance : null}
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <StrategyRow label={text.takeProfit} value={strategy.takeProfit} currentPrice={currentPrice} />
+          {currentPrice ? (
+            <tr className="bg-accent">
+              <th scope="row" className="border-b border-border py-2 pl-2 pr-3 text-left font-semibold text-foreground">{text.levelCurrent}</th>
+              <td className="border-b border-border py-2 pr-3 text-right text-base font-semibold text-foreground">{currentPrice.toFixed(2)}</td>
+              <td className="border-b border-border" />
+            </tr>
+          ) : null}
+          <StrategyRow label={text.idealBuy} value={strategy.idealBuy} currentPrice={currentPrice} />
+          <StrategyRow label={text.secondaryBuy} value={strategy.secondaryBuy} currentPrice={currentPrice} />
+          <StrategyRow label={text.stopLoss} value={strategy.stopLoss} currentPrice={currentPrice} />
+        </tbody>
+      </table>
     </Card>
   );
 };

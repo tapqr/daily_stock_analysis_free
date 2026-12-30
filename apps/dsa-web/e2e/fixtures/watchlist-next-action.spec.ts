@@ -49,7 +49,7 @@ test('watchlist signals stay readable and accessible at sidebar widths', async (
     for (const code of ['600519', '00700', 'AAPL']) {
       const row = page.getByTestId(`watchlist-row-${code}`);
       await expect(row).toBeVisible();
-      await expect(row.getByText('下一步', { exact: true })).toBeVisible();
+      await expect(row.getByText(/^(打开最新报告|运行今日分析|等待任务完成)$/)).toBeVisible();
       expect(await row.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

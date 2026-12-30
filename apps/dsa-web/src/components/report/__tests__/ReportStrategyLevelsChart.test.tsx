@@ -347,7 +347,7 @@ describe('ReportStrategy Levels Chart', () => {
     const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
       (node) => node.textContent,
     );
-    expect(values).toEqual(['23.30元', '22.80元', '—', '28.50元']);
+    expect(values).toEqual(['28.50元', '23.30元', '22.80元', '—']);
     expect(screen.getByText('回踩MA5支撑')).toBeInTheDocument();
     expect(screen.getByText('MA10 pullback')).toBeInTheDocument();
     expect(screen.getByText('跌破前高反抽')).toBeInTheDocument();
@@ -372,7 +372,7 @@ describe('ReportStrategy Levels Chart', () => {
     const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
       (node) => node.textContent,
     );
-    expect(values).toEqual(['1，480元', '1，480元', '23.30–24.10元', '23.30–24.10元']);
+    expect(values).toEqual(['23.30–24.10元', '1，480元', '1，480元', '23.30–24.10元']);
     expect(screen.getByText('回踩MA5支撑')).toBeInTheDocument();
     expect(screen.getByText('突破前高')).toBeInTheDocument();
     expect(screen.queryByText('480元')).not.toBeInTheDocument();
@@ -397,7 +397,7 @@ describe('ReportStrategy Levels Chart', () => {
     const values = Array.from(container.querySelectorAll('.home-strategy-value')).map(
       (node) => node.textContent,
     );
-    expect(values).toEqual(['23.30—24.10元', '150.5,160港元', '23.30元–24.10元', '1,480.50–1,520.00元']);
+    expect(values).toEqual(['1,480.50–1,520.00元', '23.30—24.10元', '150.5,160港元', '23.30元–24.10元']);
     expect(screen.getByText('分批止盈')).toBeInTheDocument();
     expect(screen.queryByText('160港元')).not.toBeInTheDocument();
   });

@@ -169,9 +169,6 @@ describe('HomeStockWorkspace', () => {
     expect(analyzedRow.getByText('打开最新报告')).toBeInTheDocument();
     const analyzedButton = analyzedRow.getByRole('button', { name: '打开 600519 最新分析详情' });
     expect(analyzedButton).toHaveAccessibleDescription('变化：今日已更新；状态：已完成；下一步：打开最新报告');
-    const signalGrid = analyzedRow.getByText('变化').parentElement?.parentElement;
-    expect(signalGrid).toHaveClass('grid-cols-1');
-    expect(signalGrid).not.toHaveClass('sm:grid-cols-3');
 
     const staleRow = within(screen.getByTestId('watchlist-row-00700'));
     expect(staleRow.getByText('有历史报告')).toBeInTheDocument();
@@ -183,7 +180,7 @@ describe('HomeStockWorkspace', () => {
 
     const taskRow = within(screen.getByTestId('watchlist-row-AAPL'));
     expect(taskRow.getByText('等待首次分析')).toBeInTheDocument();
-    expect(taskRow.getAllByText('任务分析中')).toHaveLength(2);
+    expect(taskRow.getByText('任务分析中')).toBeInTheDocument();
     expect(taskRow.getByText('等待任务完成')).toBeInTheDocument();
     expect(taskRow.getByRole('button', { name: '暂无 AAPL 的分析详情，可先分析' })).toHaveAccessibleDescription(
       '变化：等待首次分析；状态：任务分析中；下一步：等待任务完成',

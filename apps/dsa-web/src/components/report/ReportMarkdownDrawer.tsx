@@ -2,6 +2,7 @@ import type React from 'react';
 import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReportLanguage } from '../../types/analysis';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import { Card } from '../common/Card';
 import { Drawer } from '../common/Drawer';
 
 interface ReportMarkdownDrawerProps {
@@ -62,8 +63,8 @@ const ReportMarkdownLoadingState: React.FC<{ message: string }> = ({ message }) 
 
 const ReportMarkdownChunkErrorState: React.FC<{
   message: string;
-  dismissText: string;
-  onRequestClose: () => void;
+  dismissText?: string;
+  onRequestClose?: () => void;
 }> = ({ message, dismissText, onRequestClose }) => (
   <div className="flex h-64 flex-col items-center justify-center">
     <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-danger/10">
@@ -72,13 +73,15 @@ const ReportMarkdownChunkErrorState: React.FC<{
       </svg>
     </div>
     <p className="text-sm text-danger">{message}</p>
-    <button
-      type="button"
-      onClick={onRequestClose}
-      className="home-surface-button mt-4 rounded-lg px-4 py-2 text-sm text-secondary-text"
-    >
-      {dismissText}
-    </button>
+    {onRequestClose ? (
+      <button
+        type="button"
+        onClick={onRequestClose}
+        className="home-surface-button mt-4 rounded-lg px-4 py-2 text-sm text-secondary-text"
+      >
+        {dismissText}
+      </button>
+    ) : null}
   </div>
 );
 
@@ -150,5 +153,30 @@ export const ReportMarkdownDrawer: React.FC<ReportMarkdownDrawerProps> = ({
         </Suspense>
       </ReportMarkdownDrawerErrorBoundary>
     </Drawer>
+  );
+};
+
+/** The same full report, laid out in the page for wide screens. */
+export const ReportMarkdownInline: React.FC<Omit<ReportMarkdownDrawerProps, 'onClose'>> = ({
+  reportLanguage = 'zh',
+  ...panelProps
+}) => {
+  const text = getReportText(normalizeReportLanguage(reportLanguage));
+  const LazyReportMarkdownPanel = useMemo(
+    () => lazy(() => import('./ReportMarkdownPanel').then((m) => ({ default: m.ReportMarkdownPanel }))),
+    [],
+  );
+
+  return (
+    <Card variant="bordered" padding="md" className="home-panel-card">
+      <ReportMarkdownDrawerErrorBoundary
+        resetKey={panelProps.recordId}
+        fallback={<ReportMarkdownChunkErrorState message={text.loadReportFailed} />}
+      >
+        <Suspense fallback={<ReportMarkdownLoadingState message={text.loadingReport} />}>
+          <LazyReportMarkdownPanel {...panelProps} reportLanguage={reportLanguage} />
+        </Suspense>
+      </ReportMarkdownDrawerErrorBoundary>
+    </Card>
   );
 };

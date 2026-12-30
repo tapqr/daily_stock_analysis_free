@@ -14,7 +14,7 @@ describe('ReportNews', () => {
     vi.clearAllMocks();
   });
 
-  it('renders news items and refreshes with preserved subpanel styling', async () => {
+  it('renders news items and refreshes in a panel', async () => {
     vi.mocked(historyApi.getNews).mockResolvedValue({
       total: 1,
       items: [
@@ -33,7 +33,6 @@ describe('ReportNews', () => {
     expect(screen.getByText('参考阅读')).toBeVisible();
     expect(screen.getByText('这里也可能包含分析后补查或历史匹配的资讯。本次分析收到了哪些数据，请看下方运行状态。')).toBeVisible();
     expect(container.querySelector('.home-panel-card')).toBeTruthy();
-    expect(container.querySelector('.home-subpanel')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '刷新' }));
 

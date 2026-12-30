@@ -73,18 +73,6 @@
   --warning: var(--color-warning);
   --danger: var(--color-danger);
 
-  /* Sentiment indicator colors (Fear & Greed Index) - Adjustable via CSS */
-  --sentiment-greed: var(--color-cyan);
-  --sentiment-neutral: var(--color-purple);
-  --sentiment-fear: var(--color-danger);
-
-  /* Sentiment indicator glow effect - Intensity adjustable via CSS */
-  --glow-spread: 0px;
-  --glow-intensity: 0;
-  --sentiment-greed-glow: hsl(var(--sentiment-greed) / var(--glow-intensity));
-  --sentiment-neutral-glow: hsl(var(--sentiment-neutral) / var(--glow-intensity));
-  --sentiment-fear-glow: hsl(var(--sentiment-fear) / var(--glow-intensity));
-
   --bg-base: hsl(var(--background));
   --bg-card: hsl(var(--card));
   --bg-elevated: hsl(var(--elevated));
@@ -161,10 +149,6 @@
   --home-title-accent: hsl(var(--secondary-text));
   --home-price-up: hsl(1 64% 47%);
   --home-price-down: hsl(152 74% 26%);
-  --home-strategy-buy: var(--home-price-down);
-  --home-strategy-secondary: hsl(var(--primary));
-  --home-strategy-stop: hsl(var(--destructive));
-  --home-strategy-take: hsl(38 100% 52%);
   --home-panel-border: hsl(var(--border));
   --home-panel-border-hover: hsl(var(--primary) / 0.5);
   --home-panel-border-selected: hsl(var(--primary) / 0.6);
@@ -341,18 +325,6 @@
   --warning: var(--color-warning);
   --danger: var(--color-danger);
 
-  /* Sentiment indicator colors (Dark theme) - Adjustable via CSS */
-  --sentiment-greed: var(--color-cyan);
-  --sentiment-neutral: var(--color-purple);
-  --sentiment-fear: var(--color-danger);
-
-  /* Sentiment indicator glow effect (Dark theme) - Stronger glow */
-  --glow-spread: 0px;
-  --glow-intensity: 0;
-  --sentiment-greed-glow: hsl(var(--sentiment-greed) / var(--glow-intensity));
-  --sentiment-neutral-glow: hsl(var(--sentiment-neutral) / var(--glow-intensity));
-  --sentiment-fear-glow: hsl(var(--sentiment-fear) / var(--glow-intensity));
-
   --bg-base: hsl(var(--background));
   --bg-card: hsl(var(--card));
   --bg-elevated: hsl(var(--elevated));
@@ -424,10 +396,6 @@
   --home-title-accent: hsl(var(--secondary-text));
   --home-price-up: hsl(3 100% 73%);
   --home-price-down: hsl(151 50% 53%);
-  --home-strategy-buy: var(--home-price-down);
-  --home-strategy-secondary: hsl(var(--primary));
-  --home-strategy-stop: hsl(var(--destructive));
-  --home-strategy-take: hsl(38 100% 58%);
   --home-panel-border: hsl(var(--border));
   --home-panel-border-hover: hsl(var(--primary) / 0.5);
   --home-panel-border-selected: hsl(var(--primary) / 0.6);
@@ -576,115 +544,6 @@
     color: transparent;
   }
 }
-/* ============ Circular Gauge ============ */
-.gauge-ring {
-  transform: translateZ(0);
-}
-
-.gauge-track {
-  stroke: hsl(var(--border));
-  fill: none;
-}
-
-.gauge-progress {
-  fill: none;
-  stroke-linecap: round;
-  transition: stroke-dashoffset 0.8s ease-out;
-}
-
-.gauge-glow {
-  filter: blur(6px);
-  opacity: 0.6;
-}
-
-/* ============ Sentiment-based Gauge Colors ============ */
-/* Data attribute selectors for theme-aware sentiment colors */
-
-/* Greed sentiment (score >= 60) */
-[data-sentiment="greed"] {
-  --current-sentiment: var(--sentiment-greed);
-  --current-sentiment-glow: var(--sentiment-greed-glow);
-}
-
-/* Neutral sentiment (40 <= score < 60) */
-[data-sentiment="neutral"] {
-  --current-sentiment: var(--sentiment-neutral);
-  --current-sentiment-glow: var(--sentiment-neutral-glow);
-}
-
-/* Fear sentiment (score < 40) */
-[data-sentiment="fear"] {
-  --current-sentiment: var(--sentiment-fear);
-  --current-sentiment-glow: var(--sentiment-fear-glow);
-}
-
-/* Apply sentiment colors to gauge elements */
-[data-sentiment-glow="greed"] {
-  filter: drop-shadow(0 0 var(--glow-spread) var(--sentiment-greed-glow)) !important;
-}
-
-[data-sentiment-glow="neutral"] {
-  filter: drop-shadow(0 0 var(--glow-spread) var(--sentiment-neutral-glow)) !important;
-}
-
-[data-sentiment-glow="fear"] {
-  filter: drop-shadow(0 0 var(--glow-spread) var(--sentiment-fear-glow)) !important;
-}
-
-[data-sentiment-stroke="greed"] {
-  stroke: var(--sentiment-greed) !important;
-}
-
-[data-sentiment-stroke="neutral"] {
-  stroke: var(--sentiment-neutral) !important;
-}
-
-[data-sentiment-stroke="fear"] {
-  stroke: var(--sentiment-fear) !important;
-}
-
-/* Apply to gradient stops */
-[data-sentiment-gradient="greed"] stop {
-  stop-color: var(--sentiment-greed);
-}
-
-[data-sentiment-gradient="neutral"] stop {
-  stop-color: var(--sentiment-neutral);
-}
-
-[data-sentiment-gradient="fear"] stop {
-  stop-color: var(--sentiment-fear);
-}
-
-/* Apply to text elements */
-[data-sentiment-text="greed"] {
-  color: var(--sentiment-greed) !important;
-  text-shadow: 0 0 var(--glow-spread) var(--sentiment-greed-glow) !important;
-}
-
-[data-sentiment-text="neutral"] {
-  color: var(--sentiment-neutral) !important;
-  text-shadow: 0 0 var(--glow-spread) var(--sentiment-neutral-glow) !important;
-}
-
-[data-sentiment-text="fear"] {
-  color: var(--sentiment-fear) !important;
-  text-shadow: 0 0 var(--glow-spread) var(--sentiment-fear-glow) !important;
-}
-
-[data-sentiment-label="greed"] {
-  color: var(--sentiment-greed) !important;
-}
-
-[data-sentiment-label="neutral"] {
-  color: var(--sentiment-neutral) !important;
-}
-
-[data-sentiment-label="fear"] {
-  color: var(--sentiment-fear) !important;
-}
-
-/* ============ Input Styles ============ */
 .input-surface {
   background: var(--input-surface-bg);
   border-color: var(--input-surface-border);
@@ -1483,18 +1342,6 @@
   border-color: var(--home-divider-border);
 }
 
-.home-insight-card {
-  --home-insight-tone: hsl(var(--primary));
-}
-
-.home-insight-card .home-insight-title {
-  color: var(--home-insight-tone);
-}
-
-.home-insight-card .home-insight-body {
-  color: hsl(var(--secondary-text));
-}
-
 .home-board-pill {
   border: 1px solid var(--home-panel-border);
   background: hsl(214 36% 97% / 0.92);
@@ -1504,26 +1351,6 @@
 .home-board-status-badge {
   font-size: 11px;
   line-height: 1;
-}
-
-.home-strategy-card {
-  --home-strategy-tone: hsl(var(--primary));
-}
-
-.home-strategy-card .home-strategy-label {
-  color: hsl(var(--secondary-text));
-}
-
-.home-strategy-card .home-strategy-value {
-  color: var(--home-strategy-tone);
-}
-
-.home-news-title {
-  color: hsl(var(--foreground) / 0.78);
-}
-
-.home-news-snippet {
-  color: hsl(var(--secondary-text) / 0.9);
 }
 
 .home-trace-pre {
@@ -1542,14 +1369,6 @@
   border-color: hsl(var(--foreground) / 0.12);
   background: hsl(var(--foreground) / 0.05);
   color: hsl(var(--secondary-text));
-}
-
-.dark .home-news-title {
-  color: hsl(var(--foreground) / 0.88);
-}
-
-.dark .home-news-snippet {
-  color: hsl(var(--secondary-text) / 0.82);
 }
 
 .dark .home-trace-pre {
@@ -1899,6 +1718,66 @@
 
 .prose :where(li) {
   margin: 2px 0;
+}
+
+/* Full report: block rhythm, list markers and calmer quotes */
+.home-markdown-prose.prose :where(h1, h2, h3, h4) {
+  margin: 1.5rem 0 0.5rem;
+  color: hsl(var(--foreground));
+}
+
+.home-markdown-prose.prose > :first-child {
+  margin-top: 0;
+}
+
+.home-markdown-prose.prose :where(h1) {
+  font-size: 1.25rem;
+}
+
+.home-markdown-prose.prose :where(h2) {
+  font-size: 1.125rem;
+}
+
+.home-markdown-prose.prose :where(h3) {
+  font-size: 1rem;
+}
+
+.home-markdown-prose.prose :where(p, ul, ol, table, blockquote, pre) {
+  margin: 0.5rem 0;
+}
+
+.home-markdown-prose.prose :where(p) {
+  white-space: pre-line;
+}
+
+.home-markdown-prose.prose :where(p, li) {
+  line-height: 1.7;
+}
+
+.home-markdown-prose.prose :where(ul) {
+  list-style: disc;
+  padding-left: 1.25rem;
+}
+
+.home-markdown-prose.prose :where(ol) {
+  list-style: decimal;
+  padding-left: 1.5rem;
+}
+
+.home-markdown-prose.prose :where(table) {
+  font-size: 0.875rem;
+}
+
+.home-markdown-prose.prose :where(hr) {
+  margin: 1rem 0;
+}
+
+.home-markdown-prose.prose :where(blockquote) {
+  border-radius: var(--radius);
+}
+
+.home-markdown-prose.prose :where(blockquote > p) {
+  margin: 0;
 }
 
 /* =========================================

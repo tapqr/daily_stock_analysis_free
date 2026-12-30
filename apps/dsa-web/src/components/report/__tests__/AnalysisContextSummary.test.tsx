@@ -434,7 +434,7 @@ describe('ReportSummary analysis context placement', () => {
     expect(screen.getByText('日线未完成')).toBeInTheDocument();
     expect(screen.getAllByText('质量分 82/100 可用')[0]).toBeInTheDocument();
 
-    const strategy = screen.getByText('狙击点位');
+    const strategy = screen.getByText('策略点位');
     const news = screen.getByText('相关资讯');
     const diagnostics = screen.getByTestId('run-diagnostics');
     const contextSummary = screen.getByTestId('analysis-context-summary');
