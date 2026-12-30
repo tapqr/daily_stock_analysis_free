@@ -204,7 +204,7 @@ export const ScreeningResultsToolbar: React.FC<{
           aria-label={qcopy.sortLabel}
           value={sortKey}
           onChange={(e) => onSortKeyChange(e.target.value as CandidateSortKey)}
-          className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors focus:border-cyan"
+          className="h-8 w-40 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors focus:border-cyan"
         >
           <option value="default">{qcopy.sortDefault}</option>
           <option value="score_desc">{qcopy.sortScoreDesc}</option>

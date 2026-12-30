@@ -531,6 +531,92 @@
   box-shadow: var(--input-surface-shadow, var(--shadow-soft-card)), var(--input-surface-focus-ring);
 }
 
+/* ============ Select ============ */
+/* Every <select> shares one look; :not([multiple]) also lifts specificity above .input-surface. */
+select:not([multiple]) {
+  appearance: none;
+  overflow: hidden;
+  padding-right: 2.25rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237d8590' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 0.75rem center;
+  background-repeat: no-repeat;
+  background-size: 1rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+select:not(:disabled) {
+  cursor: pointer;
+}
+
+select option {
+  background-color: hsl(var(--elevated));
+  color: hsl(var(--foreground));
+}
+
+/* Browsers without customizable selects keep the system list for the opened menu. */
+@supports (appearance: base-select) {
+  select:not([multiple]),
+  select::picker(select) {
+    appearance: base-select;
+  }
+
+  select:not([multiple]) {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  select::picker-icon {
+    display: none;
+  }
+
+  select:not([multiple]):open {
+    border-color: hsl(var(--primary) / 0.6);
+  }
+
+  select::picker(select) {
+    min-width: anchor-size(width);
+    max-height: min(20rem, 60vh);
+    margin-block: 0.25rem;
+    padding: 0.25rem;
+    border: 1px solid hsl(var(--border));
+    border-radius: var(--radius);
+    background: hsl(var(--elevated));
+    box-shadow: 0 8px 24px hsl(0 0% 0% / 0.24);
+  }
+
+  select option {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-height: 2rem;
+    padding: 0.375rem 0.625rem;
+    border-radius: calc(var(--radius) - 2px);
+    background-color: transparent;
+    -webkit-text-fill-color: currentcolor;
+  }
+
+  select option:not(:disabled):is(:hover, :focus-visible) {
+    outline: none;
+    background-color: hsl(var(--foreground) / 0.08);
+  }
+
+  select option:checked {
+    background-color: hsl(var(--primary) / 0.14);
+    color: hsl(var(--primary));
+    font-weight: 500;
+  }
+
+  select option:disabled {
+    color: hsl(var(--muted-text));
+  }
+
+  select option::checkmark {
+    order: 1;
+    margin-left: auto;
+  }
+}
+
 /* ============ Badge Styles ============ */
 .badge {
   display: inline-flex;
